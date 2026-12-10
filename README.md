@@ -9,6 +9,17 @@
 [`docs/miro/screens/`](docs/miro/screens/). Продуктовая спецификация и сценарии —
 [`docs/PRODUCT.md`](docs/PRODUCT.md).
 
+## Демо в интернете
+
+- Приложение: <https://jewelcast-web-deploy.onrender.com>
+- Клиентская страница с моделью: <https://jewelcast-web-deploy.onrender.com/#/v/demo-link>
+- Демо-доступ дизайнера: `demo@jewelcast.local` / `jewelcast`
+
+Это бесплатный инстанс Render: после простоя он засыпает (первый запрос может
+занять до ~50 секунд), а локальные файлы и JSON-база сбрасываются при перезапуске.
+Демо-модель и ссылка `demo-link` создаются заново автоматически. Подробнее —
+[`docs/DEPLOY.md`](docs/DEPLOY.md).
+
 ## Что умеет
 
 **Кабинет дизайнера**
