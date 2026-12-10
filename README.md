@@ -1,16 +1,118 @@
-# React + Vite
+# JewelCast
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+Сервис для ювелиров: дизайнер загружает 3D-модель изделия и отправляет клиенту ссылку.
+Клиент открывает модель в металле без регистрации, крутит, замеряет, скачивает STL и
+техническую карту, оставляет правки точками прямо на изделии. Дизайнер видит просмотры,
+скачивания и комментарии, а экспорт умеет учитывать усадку металла.
 
-Currently, two official plugins are available:
+Сделано по Miro-доске проекта: см. [`docs/miro/board.md`](docs/miro/board.md) и
+[`docs/miro/screens/`](docs/miro/screens/). Продуктовая спецификация и сценарии —
+[`docs/PRODUCT.md`](docs/PRODUCT.md).
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Что умеет
 
-## React Compiler
+**Кабинет дизайнера**
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+- регистрация и вход, библиотека моделей с превью и статистикой;
+- загрузка STL: объём, габариты, полигоны, проверка герметичности сетки;
+- вес по металлу: серебро 925, золото 585/750, платина 950, воск;
+- публичная ссылка на модель без регистрации клиента;
+- аналитика: просмотры, скачивания STL и техкарты, гости, лента событий;
+- комментарии-правки: точка на модели + текст + рисунок; статус «решено»;
+- скачивание STL и техкарты, в том числе с учётом усадки;
+- отзыв ссылки и удаление модели.
 
-## Expanding the Oxlint configuration
+**Страница клиента**
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+- открывается по ссылке, без аккаунта;
+- 3D-просмотр в металле, режимы solid / wireframe / x-ray, сечение, линейка;
+- правки точками на модели с текстом и рисунком;
+- скачивание STL (опционально с компенсацией усадки) и техкарты PNG;
+- удаление модели «у себя» — у дизайнера копия остаётся.
+
+## Стек
+
+- React 19, Vite 8, React Router, Zustand, Tailwind CSS
+- three.js / @react-three/fiber / @react-three/drei
+- Node.js + Express, JSON-хранилище и файлы на диске (без внешней БД)
+
+## Запуск
+
+Нужен Node.js 22+.
+
+```bash
+npm install
+npm run dev:all
+```
+
+- приложение: http://localhost:5173
+- API: http://127.0.0.1:3001
+
+Если база пустая, сервер создаёт демо-доступ и модель:
+
+```
+demo@jewelcast.local
+jewelcast
+```
+
+Можно также зарегистрировать свой кабинет.
+
+Как показать прототип другу (публичный туннель или локальная сеть) — в
+[`docs/SHARING.md`](docs/SHARING.md). Быстрый вариант:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\share.ps1
+```
+
+### Продакшн-сборка
+
+```bash
+npm run build
+npm start
+```
+
+Express раздаёт `dist/` и API на одном порту (по умолчанию
+http://127.0.0.1:3001). Порт меняется переменной окружения `PORT`,
+адрес — `HOST`. Чтобы открыть приложение с телефона в той же сети:
+
+```powershell
+$env:HOST='0.0.0.0'; npm start
+```
+
+и зайти по адресу `http://<ip-компьютера>:3001`.
+
+## Структура
+
+```
+server/
+  index.js        API, авторизация, публичные ссылки, аналитика
+  db.js           JSON-хранилище (server/data/db.json)
+  seed.js         демо-пользователь и модель при пустой базе
+src/
+  pages/          Landing, Library, ModelWorkspace, PublicViewer
+  components/     общие компоненты и UI
+  components/viewer/  панели правок и аналитики, комментирование, скачивание
+  store.js        состояние вьюпорта (инструменты, материалы, сечения)
+  utils.js        объём, проверка сетки, вес, усадка, экспорт STL
+  thumbnail.js    превью модели для библиотеки
+docs/miro/        архив исходной Miro-доски (текст + скриншоты)
+```
+
+## Как это работает
+
+1. Дизайнер загружает STL. Браузер считает геометрию и делает превью, файл уходит на сервер.
+2. «Ссылка клиенту» создаёт токен; ссылка вида `/#/v/<token>`.
+3. Клиент открывает ссылку: сервер отдаёт метаданные и файл, каждый визит пишется в аналитику.
+4. Правка клиента — это точка в координатах модели, текст и при желании PNG-рисунок.
+5. Дизайнер видит метки на модели и ленту событий, может отметить правку решённой.
+6. Скачивание с усадкой масштабирует геометрию на `1 / (1 - s/100)` и пишет это в техкарту.
+7. «Удалить у себя» запоминает браузер клиента: для него ссылка больше не открывается,
+   модель дизайнера остаётся.
+
+## Ограничения прототипа
+
+- нет подтверждения email и восстановления пароля;
+- хранилище — JSON-файл и локальные файлы, рассчитано на один сервер;
+- «гость» определяется по ID в localStorage браузера, это не юридически строгая аналитика;
+- файлы передаются base64 в JSON (до 150 МБ), для больших объёмов лучше multipart/S3;
+- техкарта генерируется на клиенте и скачивается PNG, без PDF-подписи.

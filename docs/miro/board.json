@@ -1,0 +1,324 @@
+{
+  "board": {
+    "title": "JewelCast",
+    "id": "uXjVEFcN_UQ=",
+    "url": "https://miro.com/app/board/uXjVEFcN_UQ=/",
+    "owner": "fhrestonosow",
+    "capturedAt": "2026-12-09",
+    "capturedVia": "Miro accessibility outline (all 194 objects) + browser screenshots",
+    "objectsTotal": 194,
+    "penStrokes": 165
+  },
+  "items": [
+    {
+      "n": 77,
+      "type": "Text",
+      "text": "JEWELCAST СУЧКИ БЛЯ",
+      "role": "title",
+      "x": 1539,
+      "y": -215,
+      "w": 1594,
+      "h": 206
+    },
+    {
+      "n": 79,
+      "type": "Text",
+      "text": "КЛИЕНТ КАЛ",
+      "role": "actor",
+      "note": "ниже рукописная подпись «клиент (кал)»",
+      "x": -879,
+      "y": 315,
+      "w": 895,
+      "h": 206
+    },
+    {
+      "n": 84,
+      "type": "Text",
+      "text": "ДИЗАЙНЕр (ГЙе)",
+      "role": "actor",
+      "note": "ниже рукописная подпись «дизайнер (гей)»",
+      "x": 1429,
+      "y": 272,
+      "w": 1173,
+      "h": 206
+    },
+    {
+      "n": 123,
+      "type": "Text",
+      "text": "Сгенерировать ссылку",
+      "role": "designer-flow",
+      "note": "выше рукописный пункт «Загрузить модель»",
+      "x": 1429,
+      "y": 1044,
+      "w": 880,
+      "h": 114
+    },
+    {
+      "n": 125,
+      "type": "Text",
+      "text": "Вести учет созданных моделей (библиотек кароч)",
+      "role": "designer-flow",
+      "x": 1579,
+      "y": 1360,
+      "w": 1949,
+      "h": 114
+    },
+    {
+      "n": 127,
+      "type": "Text",
+      "text": "Открыл ссылку- сразу увидел модель  в металле, которую можно покрутить",
+      "role": "client-flow",
+      "x": -370,
+      "y": 1591,
+      "w": 1480,
+      "h": 229
+    },
+    {
+      "n": 128,
+      "type": "Text",
+      "text": "по одной кнопке скачивание модели",
+      "role": "client-flow",
+      "x": -558,
+      "y": 1954,
+      "w": 1451,
+      "h": 229
+    },
+    {
+      "n": 130,
+      "type": "Text",
+      "text": "по другой кнопке скачивание  тех карты",
+      "role": "client-flow",
+      "x": -1024,
+      "y": 2268,
+      "w": 1451,
+      "h": 343
+    },
+    {
+      "n": 149,
+      "type": "Text",
+      "text": "ЕБИ МЕНЯ",
+      "role": "client-flow",
+      "note": "эмоциональная пометка на доске",
+      "x": -1647,
+      "y": 2734,
+      "w": 1451,
+      "h": 114
+    },
+    {
+      "n": 150,
+      "type": "Text",
+      "text": "Для просмотра и скачивания регистрация не нужна",
+      "role": "client-flow",
+      "x": -1628,
+      "y": 2944,
+      "w": 1451,
+      "h": 343
+    },
+    {
+      "n": 158,
+      "type": "Text",
+      "text": "Клиент всегда может после скачивания  одной кнопкой удалить модель. По ссылке она больше недоступна, но у дизайнера в библиотеке остается",
+      "role": "client-flow",
+      "x": -1628,
+      "y": 3287,
+      "w": 1571,
+      "h": 457
+    },
+    {
+      "n": 134,
+      "type": "Text",
+      "text": "Видеть, кто просматривал и скачивал моделе2",
+      "role": "designer-features",
+      "x": 2892,
+      "y": 1765,
+      "w": 1840,
+      "h": 114
+    },
+    {
+      "n": 143,
+      "type": "Text",
+      "text": "Отправлять ссылку для просмотра",
+      "role": "designer-features",
+      "x": 2905,
+      "y": 2120,
+      "w": 1360,
+      "h": 114
+    },
+    {
+      "n": 145,
+      "type": "Text",
+      "text": "Замерять любые параметры",
+      "role": "designer-features",
+      "x": 2888,
+      "y": 2414,
+      "w": 1120,
+      "h": 114
+    },
+    {
+      "n": 161,
+      "type": "Text",
+      "text": "КИЛЛЕР ФИЧИ",
+      "role": "killer-features",
+      "x": 1391,
+      "y": 3173,
+      "w": 583,
+      "h": 114
+    },
+    {
+      "n": 169,
+      "type": "Text",
+      "text": "Интерактивные правки Клиент тыкает в любое место на модели, ему открывается текстовое окно. В нем можно писать и рисовать. Потом у дизайнера эти точки горят красным при  открытии модели, он на них нажимает и видит коментарий по конкретному меств",
+      "role": "killer-features",
+      "x": 1721,
+      "y": 3528,
+      "w": 1500,
+      "h": 914
+    },
+    {
+      "n": 179,
+      "type": "Text",
+      "text": "Экспорт с учетом усадки. Клиент, нажимая экспорт модели может поставить галочку на \"учесть усадку\" Тогда модель смасштабируется так, что б после литья ее размер был как в 3D. Lfyyst gj ecflrt vfnthbfkjd vk;yj yfqnb d bynthytnt bkb e ХУИИ",
+      "role": "killer-features",
+      "note": "часть текста набрана в неверной раскладке; сохранено как на доске",
+      "x": 2121,
+      "y": 4542,
+      "w": 1500,
+      "h": 800
+    },
+    {
+      "n": 182,
+      "type": "Text",
+      "text": "https://chat.deepseek.com/share/2r2ll2rn6s79fp2hje",
+      "role": "link",
+      "x": 3960,
+      "y": 5664,
+      "w": 3579,
+      "h": 206
+    },
+    {
+      "n": 180,
+      "type": "Embed",
+      "provider": "Netlify",
+      "text": "jewelcast-web",
+      "url": "https://jewelcast-web.netlify.app",
+      "x": 3923,
+      "y": 4399,
+      "w": 2150,
+      "h": 1085
+    },
+    {
+      "n": 181,
+      "type": "Embed",
+      "provider": "GitHub",
+      "text": "GitHub - fhrest/jewelcast-web",
+      "url": "https://github.com/fhrest/jewelcast-web",
+      "x": 6229,
+      "y": 3228,
+      "w": 1500,
+      "h": 2256
+    },
+    {
+      "n": 170,
+      "type": "Connection line",
+      "text": "solid Dark Gray curved line",
+      "x": 2888,
+      "y": 3986,
+      "w": 365,
+      "h": 223
+    },
+    {
+      "n": 183,
+      "type": "Image",
+      "text": "jewelcast-logo-dark.png",
+      "localFile": "public/jewelcast-logo-dark.png",
+      "x": 3035,
+      "y": 6237,
+      "w": 1983,
+      "h": 793
+    },
+    {
+      "n": 185,
+      "type": "Image",
+      "text": "icon-cut.png",
+      "localFile": "public/icon-cut.png",
+      "x": 6047,
+      "y": 6205,
+      "w": 32,
+      "h": 32
+    },
+    {
+      "n": 186,
+      "type": "Image",
+      "text": "icon-export.png",
+      "localFile": "public/icon-export.png",
+      "x": 6135,
+      "y": 6205,
+      "w": 32,
+      "h": 32
+    },
+    {
+      "n": 187,
+      "type": "Image",
+      "text": "icon-ruler.png",
+      "localFile": "public/icon-ruler.png",
+      "x": 6213,
+      "y": 6205,
+      "w": 32,
+      "h": 32
+    },
+    {
+      "n": 188,
+      "type": "Image",
+      "text": "icon-upload.png",
+      "localFile": "public/icon-upload.png",
+      "x": 6265,
+      "y": 6188,
+      "w": 32,
+      "h": 32
+    },
+    {
+      "n": 189,
+      "type": "Image",
+      "text": "icon-export2т.png",
+      "localFile": "public/icon-export2т.png",
+      "x": 5974,
+      "y": 6280,
+      "w": 128,
+      "h": 128
+    },
+    {
+      "n": 190,
+      "type": "Image",
+      "text": "icon-home.png",
+      "localFile": "public/icon-home.png",
+      "x": 6186,
+      "y": 6256,
+      "w": 128,
+      "h": 128
+    },
+    {
+      "n": 191,
+      "type": "Image",
+      "text": "jewelcast-logo.png",
+      "localFile": "public/jewelcast-logo.png",
+      "x": 3513,
+      "y": 6803,
+      "w": 2539,
+      "h": 1015
+    }
+  ],
+  "drawings": [
+    {
+      "description": "Рукописная схема: стрелки от JewelCast к «КЛИЕНТ» и «ДИЗАЙНЕР»",
+      "approxBounds": { "x": -1470, "y": 0, "w": 2800, "h": 2300 }
+    },
+    {
+      "description": "Набросок колец и подвесок красным маркером",
+      "approxBounds": { "x": 500, "y": 2135, "w": 2250, "h": 1760 }
+    },
+    {
+      "description": "Красный круг вокруг панели иконок и стрелка к логотипу",
+      "approxBounds": { "x": 5620, "y": 5980, "w": 1210, "h": 1400 }
+    }
+  ]
+}

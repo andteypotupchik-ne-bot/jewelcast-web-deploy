@@ -1,39 +1,59 @@
 import { useEffect } from 'react'
-import TopBar from './components/TopBar'
-import Viewport from './components/Viewport'
-import RightPanel from './components/RightPanel'
+import { HashRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { AuthProvider, useAuth } from './AuthContext'
+import Landing from './pages/Landing'
+import Library from './pages/Library'
+import ModelWorkspace from './pages/ModelWorkspace'
+import PublicViewer from './pages/PublicViewer'
 import { useStore } from './store'
-import CalcModal from './components/CalcModal'
+import { Spinner } from './components/ui/Bits'
+import ErrorBoundary from './components/ErrorBoundary'
 
-export default function App() {
-  const setActiveTool = useStore((state) => state.setActiveTool)
-  const clearMeasurements = useStore((state) => state.clearMeasurements)
-  const setClippingEnabled = useStore((state) => state.setClippingEnabled)
-  const setMeasureStart = useStore((state) => state.setMeasureStart)
+function RequireAuth({ children }) {
+  const { user, loading } = useAuth()
+  if (loading) {
+    return (
+      <div className="h-screen flex items-center justify-center bg-bg text-silver">
+        <Spinner className="w-6 h-6" />
+      </div>
+    )
+  }
+  if (!user) return <Navigate to="/" replace />
+  return children
+}
 
+function GlobalShortcuts() {
   useEffect(() => {
     const handleKeyDown = (event) => {
       if (event.key === 'Escape') {
-        setActiveTool('select')
-        clearMeasurements() 
-        setClippingEnabled(false)
-        setMeasureStart(null)
+        const store = useStore.getState()
+        store.setActiveTool('select')
+        store.clearMeasurements()
+        store.setClippingEnabled(false)
+        store.setMeasureStart(null)
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [setActiveTool, clearMeasurements, setClippingEnabled, setMeasureStart])
+  }, [])
+  return null
+}
 
+export default function App() {
   return (
-<div className="h-screen flex flex-col bg-bg relative"> {/* добавили relative */}
-      <TopBar />
-      <div className="flex-1 flex min-h-0">
-        <Viewport />
-        <div className="hidden md:block">
-          <RightPanel />
-        </div>
-      </div>
-      <CalcModal /> {/* <-- Вставили сюда */}
-    </div>
+    <HashRouter>
+      <AuthProvider>
+        <GlobalShortcuts />
+        <ErrorBoundary>
+        <Routes>
+          <Route path="/" element={<Landing />} />
+          <Route path="/library" element={<RequireAuth><Library /></RequireAuth>} />
+          <Route path="/model/:id" element={<RequireAuth><ModelWorkspace /></RequireAuth>} />
+          <Route path="/v/:token" element={<PublicViewer />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+        </ErrorBoundary>
+      </AuthProvider>
+    </HashRouter>
   )
 }

@@ -1,0 +1,45 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { api } from './api'
+
+const AuthContext = createContext(null)
+
+export function AuthProvider({ children }) {
+  const [user, setUser] = useState(undefined)
+
+  useEffect(() => {
+    let alive = true
+    api
+      .me()
+      .then((data) => alive && setUser(data.user || null))
+      .catch(() => alive && setUser(null))
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  const login = useCallback(async (email, password) => {
+    const data = await api.login({ email, password })
+    setUser(data.user)
+    return data.user
+  }, [])
+
+  const register = useCallback(async (payload) => {
+    const data = await api.register(payload)
+    setUser(data.user)
+    return data.user
+  }, [])
+
+  const logout = useCallback(async () => {
+    await api.logout().catch(() => {})
+    setUser(null)
+  }, [])
+
+  const value = useMemo(() => ({ user, loading: user === undefined, login, register, logout }), [user, login, register, logout])
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext)
+  if (!ctx) throw new Error('useAuth должен использоваться внутри AuthProvider')
+  return ctx
+}

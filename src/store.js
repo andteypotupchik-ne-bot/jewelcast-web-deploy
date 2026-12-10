@@ -9,7 +9,7 @@ export const useStore = create((set) => ({
   measureStart: null,
   setMeasureStart: (p) => set({ measureStart: p }),
   setModel: (url, name, stats, meshCheck) =>
-    set({ modelUrl: url, modelName: name, modelStats: stats, meshCheck }),
+    set({ modelUrl: url, modelName: name, modelStats: stats, meshCheck, measurements: [], measureStart: null }),
   clearModel: () =>
     set({ modelUrl: null, modelName: null, modelStats: null, meshCheck: null }),
 
@@ -49,6 +49,8 @@ export const useStore = create((set) => ({
     // Экспорт
   isExporting: false,
   setIsExporting: (val) => set({ isExporting: val }),
+  exportShrink: 0,
+  setExportShrink: (val) => set({ exportShrink: val }),
     // Модальное окно расчетов
   isCalcOpen: false,
   setIsCalcOpen: (val) => set({ isCalcOpen: val }),

@@ -1,0 +1,59 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { db, save, UPLOAD_DIR } from './db.js'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const ROOT = path.join(__dirname, '..')
+const DEMO_EMAIL = 'demo@jewelcast.local'
+const DEMO_PASSWORD = 'jewelcast'
+
+export function seedDemo() {
+  if (db.users.length > 0) return
+  const source = path.join(ROOT, 'public', 'test-model.stl')
+  if (!fs.existsSync(source)) return
+
+  const salt = crypto.randomBytes(16).toString('hex')
+  const passwordHash = crypto.scryptSync(DEMO_PASSWORD, salt, 64).toString('hex')
+  const user = {
+    id: 'demo-designer',
+    email: DEMO_EMAIL,
+    name: 'Анна Ювелир',
+    salt,
+    passwordHash,
+    createdAt: new Date().toISOString(),
+  }
+  db.users.push(user)
+
+  const id = 'demo-model'
+  const storedName = 'demo-model.stl'
+  fs.copyFileSync(source, path.join(UPLOAD_DIR, storedName))
+  db.models.push({
+    id,
+    ownerId: user.id,
+    ownerName: user.name,
+    name: 'Кольцо «Волна»',
+    fileName: 'test-model.stl',
+    storedName,
+    size: fs.statSync(source).size,
+    stats: {
+      volume: 16009.524386637995,
+      bbox: { x: 59.65543746948242, y: 9, z: 88.28696823120117 },
+      polygons: 1490,
+    },
+    meshCheck: { isWatertight: true, openEdges: 0, totalEdges: 2234 },
+    thumbnail: null,
+    shareToken: 'demo-link',
+    shareRevokedAt: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    comments: [],
+    events: [],
+    visitors: {},
+    deletedFor: {},
+    deletedAt: null,
+  })
+  save()
+  console.log(`Демо-доступ: ${DEMO_EMAIL} / ${DEMO_PASSWORD}`)
+}

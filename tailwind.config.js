@@ -6,6 +6,9 @@ export default {
   ],
   theme: {
     extend: {
+      screens: {
+        xs: '420px',
+      },
       colors: {
         bg: '#0E0E11',        // Темный фон
         panel: '#151518',     // Панели

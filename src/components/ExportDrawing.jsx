@@ -2,35 +2,43 @@ import { useEffect } from 'react'
 import { useThree } from '@react-three/fiber'
 import { useStore } from '../store'
 import * as THREE from 'three'
+import { shrinkFactor, scaledStats } from '../utils'
 
 export default function ExportDrawing({ geometry }) {
   const { gl } = useThree()
   const isExporting = useStore((s) => s.isExporting)
   const setIsExporting = useStore((s) => s.setIsExporting)
+  const exportShrink = useStore((s) => s.exportShrink)
   
-  const stats = useStore((s) => s.modelStats)
+  const rawStats = useStore((s) => s.modelStats)
   const modelName = useStore((s) => s.modelName)
   const material = useStore((s) => s.materials.find(m => m.id === s.activeMaterialId))
 
   useEffect(() => {
-    if (!isExporting || !geometry) return
+    if (!isExporting || !geometry || !rawStats) return
+
+    const factor = shrinkFactor(exportShrink)
+    const stats = scaledStats(rawStats, factor)
 
     // 1. Настройка сцены
     const drawScene = new THREE.Scene()
     drawScene.background = new THREE.Color('#ffffff')
 
+    const drawGeometry = geometry.clone()
+    if (factor !== 1) drawGeometry.scale(factor, factor, factor)
+
     const fillMaterial = new THREE.MeshBasicMaterial({ color: '#f8f8f8' })
-    const edges = new THREE.EdgesGeometry(geometry, 15)
+    const edges = new THREE.EdgesGeometry(drawGeometry, 15)
     const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: '#000000', linewidth: 1 }))
 
-    const mesh = new THREE.Mesh(geometry, fillMaterial)
+    const mesh = new THREE.Mesh(drawGeometry, fillMaterial)
     const group = new THREE.Group()
     group.add(mesh)
     group.add(line)
     drawScene.add(group)
 
-    geometry.computeBoundingBox()
-    const bb = geometry.boundingBox
+    drawGeometry.computeBoundingBox()
+    const bb = drawGeometry.boundingBox
     group.position.set(-(bb.min.x + bb.max.x)/2, -(bb.min.y + bb.max.y)/2, -(bb.min.z + bb.max.z)/2)
 
     const renderSize = 1000;
@@ -160,9 +168,9 @@ export default function ExportDrawing({ geometry }) {
         ctx.drawImage(img, dx, dy, dw, dh)
 
         ctx.fillStyle = '#7A7D85'
-        ctx.font = 'bold 40px Inter, sans-serif'
+        ctx.font = 'bold 38px Inter, sans-serif'
         ctx.textAlign = 'center'
-        ctx.fillText(label, x + w / 2, y + h - 20)
+        ctx.fillText(label, x + w / 2, y + h - 70)
         if (dimW > 0 && dimH > 0) {
           const modelRatio = 0.71; 
 
@@ -192,7 +200,7 @@ export default function ExportDrawing({ geometry }) {
         }
 
         if (label === 'ИЗОМЕТРИЯ') {
-          finalizeCanvas(ctx, canvas, stats, material, modelName, setIsExporting)
+          finalizeCanvas(ctx, canvas, stats, material, modelName, setIsExporting, exportShrink, factor)
         }
       }
       img.src = imgUrl
@@ -205,19 +213,19 @@ export default function ExportDrawing({ geometry }) {
     drawImageWithDims(urlFront, 0, halfH, halfW, halfH, 'ВИД СПЕРЕДИ', stats.bbox.x, stats.bbox.y)
     drawImageWithDims(urlIso, halfW, 0, halfW, halfH, 'ИЗОМЕТРИЯ', 0, 0)
 
-  }, [isExporting, geometry, gl, stats, material, modelName, setIsExporting])
+  }, [isExporting, geometry, gl, rawStats, material, modelName, setIsExporting, exportShrink])
 
   return null
 }
 
-function finalizeCanvas(ctx, canvas, stats, material, modelName, setIsExporting) {
+function finalizeCanvas(ctx, canvas, stats, material, modelName, setIsExporting, shrinkPct = 0, factor = 1) {
   const startX = canvas.width / 2 + 100
   const startY = canvas.height / 2 + 100
   
   ctx.fillStyle = '#1A1A1E'
   ctx.font = 'bold 60px Inter, sans-serif'
   ctx.textAlign = 'left'
-  ctx.fillText('ТЕХНИЧЕСКАЯ КАРТА', startX, startY)
+  ctx.fillText(shrinkPct > 0 ? 'ТЕХНИЧЕСКАЯ КАРТА · С УСАДКОЙ' : 'ТЕХНИЧЕСКАЯ КАРТА', startX, startY)
 
   ctx.font = '40px Inter, sans-serif'
   ctx.fillStyle = '#000000'
@@ -232,8 +240,18 @@ function finalizeCanvas(ctx, canvas, stats, material, modelName, setIsExporting)
   ctx.fillText(`Объем: ${stats.volume.toFixed(2)} мм³`, startX, lineY); lineY += 50
   ctx.fillText(`Габариты: ${stats.bbox.x.toFixed(1)} x ${stats.bbox.y.toFixed(1)} x ${stats.bbox.z.toFixed(1)} мм`, startX, lineY); lineY += 50
   ctx.fillText(`Материал: ${material.name} (${material.density} г/см³)`, startX, lineY); lineY += 50
-  ctx.fillText(`Усадка: ~${material.shrinkage}%`, startX, lineY); lineY += 50
-  ctx.fillText(`Коэфф. масштаба: x${(1 + material.shrinkage / 100).toFixed(3)}`, startX, lineY)
+  ctx.fillText(
+    shrinkPct > 0 ? `Усадка: ~${shrinkPct}% (учтена)` : `Усадка: ~${material.shrinkage}% (не учтена)`,
+    startX,
+    lineY,
+  ); lineY += 50
+  ctx.fillText(`Коэфф. масштаба: x${factor.toFixed(3)}`, startX, lineY)
+  if (shrinkPct > 0) {
+    lineY += 50
+    ctx.fillStyle = '#7A7D85'
+    ctx.font = '34px Inter, sans-serif'
+    ctx.fillText('Размеры и вес пересчитаны под литьё: после усадки изделие совпадёт с 3D-моделью.', startX, lineY)
+  }
 
   const logo = new Image()
   logo.onload = () => {
@@ -241,18 +259,20 @@ function finalizeCanvas(ctx, canvas, stats, material, modelName, setIsExporting)
     const logoH = 120
     const pad = 40 
     ctx.drawImage(logo, canvas.width - logoW - pad, canvas.height - logoH - pad, logoW, logoH)
-    downloadCanvas(canvas, setIsExporting)
+    downloadCanvas(canvas, setIsExporting, modelName, shrinkPct)
   }
   
-  logo.onerror = () => downloadCanvas(canvas, setIsExporting)
+  logo.onerror = () => downloadCanvas(canvas, setIsExporting, modelName, shrinkPct)
   logo.src = '/jewelcast-logo-dark.png'
 }
 
-function downloadCanvas(canvas, setIsExporting) {
+function downloadCanvas(canvas, setIsExporting, modelName, shrinkPct) {
   const finalUrl = canvas.toDataURL('image/png')
+  const safeName = String(modelName || 'model').replace(/[\\/:*?"<>|«»]/g, '').trim().replace(/\s+/g, '_') || 'model'
+  const suffix = shrinkPct > 0 ? `_cast_${shrinkPct}pct` : ''
   const a = document.createElement('a')
   a.href = finalUrl
-  a.download = `JewelCast_${Date.now()}.png`
+  a.download = `JewelCast_${safeName}${suffix}.png`
   a.click()
   setIsExporting(false)
 }

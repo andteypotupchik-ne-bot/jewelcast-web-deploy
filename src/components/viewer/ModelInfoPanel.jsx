@@ -1,0 +1,105 @@
+import { calculateWeight, shrinkFactor } from '../../utils'
+import { formatBytes, formatDate } from '../../api'
+import { Badge } from '../ui/Bits'
+import { CubeIcon, RulerIcon, MessageIcon } from '../ui/icons'
+
+export default function ModelInfoPanel({ model, material, onDownloadModel, onDownloadCard }) {
+  if (!model?.stats) return null
+  const weight = calculateWeight(model.stats.volume, material?.density || 10.4)
+  const factor = shrinkFactor(material?.shrinkage || 0)
+
+  return (
+    <div className="p-4 space-y-4">
+      <div className="bg-panelLight border border-border rounded-xl p-4 relative overflow-hidden">
+        <div className="absolute left-0 top-0 bottom-0 w-1 bg-silver" />
+        <div className="text-[10px] text-muted uppercase tracking-wider">Вес изделия</div>
+        <div className="flex items-baseline gap-1.5 mt-1">
+          <span className="text-3xl font-bold text-white">{weight.toFixed(2)}</span>
+          <span className="text-silver text-sm">г</span>
+        </div>
+        <div className="flex items-center justify-between mt-3 pt-3 border-t border-border/50 text-[11px]">
+          <span className="text-muted flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-full border border-white/10" style={{ backgroundColor: material?.color }} />
+            {material?.name}
+          </span>
+          <span className="text-silver">усадка ~{material?.shrinkage}%</span>
+        </div>
+      </div>
+
+      <div>
+        <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Геометрия</div>
+        <div className="space-y-0.5 text-xs">
+          <Row label="Объём" value={`${model.stats.volume.toFixed(2)} мм³`} />
+          <Row
+            label="Габариты"
+            value={`${model.stats.bbox.x.toFixed(1)} × ${model.stats.bbox.y.toFixed(1)} × ${model.stats.bbox.z.toFixed(1)} мм`}
+          />
+          <Row label="Полигоны" value={model.stats.polygons.toLocaleString('ru-RU')} />
+          <Row label="Под литьё" value={`${(model.stats.bbox.x * factor).toFixed(1)} × ${(model.stats.bbox.y * factor).toFixed(1)} × ${(model.stats.bbox.z * factor).toFixed(1)} мм`} />
+        </div>
+      </div>
+
+      <div>
+        <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Целостность</div>
+        <Row
+          label="Сетка"
+          value={model.meshCheck?.isWatertight ? 'Герметична' : `${model.meshCheck?.openEdges || 0} дыр`}
+          color={model.meshCheck?.isWatertight ? 'text-white' : 'text-danger'}
+          badge={model.meshCheck?.isWatertight ? 'OK' : 'WARN'}
+        />
+      </div>
+
+      <div>
+        <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Файл</div>
+        <div className="space-y-0.5 text-xs">
+          <Row label="Имя" value={model.fileName || '—'} />
+          <Row label="Размер" value={formatBytes(model.size)} />
+          <Row label="Загружена" value={formatDate(model.createdAt)} />
+          {model.ownerName && <Row label="Дизайнер" value={model.ownerName} />}
+        </div>
+      </div>
+
+      {(onDownloadModel || onDownloadCard) && (
+        <div className="grid grid-cols-2 gap-2 pt-1">
+          {onDownloadModel && (
+            <button
+              type="button"
+              onClick={onDownloadModel}
+              className="h-10 rounded-lg bg-silver text-bg text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:opacity-90 transition"
+            >
+              <CubeIcon className="w-4 h-4" /> Модель
+            </button>
+          )}
+          {onDownloadCard && (
+            <button
+              type="button"
+              onClick={onDownloadCard}
+              className="h-10 rounded-lg border border-border text-silver text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:border-silver/50 transition"
+            >
+              <RulerIcon className="w-4 h-4" /> Техкарта
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="text-[10px] text-muted flex items-center gap-1.5 pt-1">
+        <MessageIcon className="w-3 h-3" />
+        Правки на модели видны в соседней вкладке
+      </div>
+    </div>
+  )
+}
+
+function Row({ label, value, color = 'text-silver', badge }) {
+  return (
+    <div className="flex justify-between items-center py-1.5 border-b border-border/40 last:border-0 gap-3">
+      <span className="text-muted shrink-0">{label}</span>
+      <div className="flex items-center gap-1.5 min-w-0">
+        <span className={`${color} font-medium truncate`} title={value}>{value}</span>
+        {badge && (
+          <Badge tone={badge === 'OK' ? 'success' : 'danger'}>{badge}</Badge>
+        )}
+      </div>
+    </div>
+  )
+}

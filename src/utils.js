@@ -57,3 +57,84 @@ export function checkMesh(geometry) {
 export function calculateWeight(volumeMm3, density) {
   return (volumeMm3 * density) / 1000
 }
+
+export function shrinkFactor(percent) {
+  const p = Math.min(Math.max(Number(percent) || 0, 0), 25)
+  if (p <= 0) return 1
+  return 1 / (1 - p / 100)
+}
+
+export function scaledStats(stats, factor) {
+  if (!stats || factor === 1) return stats
+  return {
+    ...stats,
+    volume: stats.volume * factor ** 3,
+    bbox: {
+      x: stats.bbox.x * factor,
+      y: stats.bbox.y * factor,
+      z: stats.bbox.z * factor,
+    },
+  }
+}
+
+export function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 10_000)
+}
+
+export function geometryToBinarySTL(geometry, scale = 1) {
+  const geo = geometry.clone()
+  if (scale !== 1) geo.scale(scale, scale, scale)
+  const source = geo.index ? geo.toNonIndexed() : geo
+  const position = source.attributes.position
+  const triCount = Math.floor(position.count / 3)
+  const buffer = new ArrayBuffer(84 + triCount * 50)
+  const view = new DataView(buffer)
+
+  const header = 'JewelCast binary STL'
+  for (let i = 0; i < header.length; i++) view.setUint8(i, header.charCodeAt(i))
+  view.setUint32(80, triCount, true)
+
+  const a = new THREE.Vector3()
+  const b = new THREE.Vector3()
+  const c = new THREE.Vector3()
+  const ab = new THREE.Vector3()
+  const ac = new THREE.Vector3()
+  const normal = new THREE.Vector3()
+  let offset = 84
+
+  for (let i = 0; i < triCount; i++) {
+    a.fromBufferAttribute(position, i * 3)
+    b.fromBufferAttribute(position, i * 3 + 1)
+    c.fromBufferAttribute(position, i * 3 + 2)
+    ab.subVectors(b, a)
+    ac.subVectors(c, a)
+    normal.crossVectors(ab, ac).normalize()
+
+    view.setFloat32(offset, normal.x, true)
+    view.setFloat32(offset + 4, normal.y, true)
+    view.setFloat32(offset + 8, normal.z, true)
+    offset += 12
+    for (const v of [a, b, c]) {
+      view.setFloat32(offset, v.x, true)
+      view.setFloat32(offset + 4, v.y, true)
+      view.setFloat32(offset + 8, v.z, true)
+      offset += 12
+    }
+    view.setUint16(offset, 0, true)
+    offset += 2
+  }
+
+  return new Blob([buffer], { type: 'model/stl' })
+}
+
+export function downloadSTL(geometry, scale, filename) {
+  const blob = geometryToBinarySTL(geometry, scale)
+  downloadBlob(blob, filename)
+}

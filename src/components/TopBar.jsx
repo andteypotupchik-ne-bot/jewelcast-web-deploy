@@ -29,7 +29,7 @@ export default function TopBar() {
         const meshCheck = checkMesh(geometry)
         const url = URL.createObjectURL(file)
         setModel(url, file.name, stats, meshCheck)
-      } catch (err) { alert('Ошибка загрузки STL') }
+      } catch { alert('Ошибка загрузки STL') }
     }
     reader.readAsArrayBuffer(file)
   }

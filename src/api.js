@@ -1,0 +1,113 @@
+const VISITOR_KEY = 'jewelcast_visitor_id'
+
+function randomId() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID()
+  return `guest-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+}
+
+export function getVisitorId() {
+  let id = localStorage.getItem(VISITOR_KEY)
+  if (!id) {
+    id = randomId()
+    localStorage.setItem(VISITOR_KEY, id)
+  }
+  return id
+}
+
+export class ApiError extends Error {
+  constructor(message, status, data) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.data = data
+  }
+}
+
+async function request(path, options = {}) {
+  const { method = 'GET', body, headers = {}, raw = false } = options
+  const finalHeaders = { ...headers }
+  if (body !== undefined && !(body instanceof FormData)) {
+    finalHeaders['Content-Type'] = 'application/json'
+  }
+  const response = await fetch(path, {
+    method,
+    credentials: 'include',
+    headers: finalHeaders,
+    body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
+  })
+  if (raw) {
+    if (!response.ok) throw new ApiError('Ошибка запроса', response.status)
+    return response
+  }
+  let data = null
+  try {
+    data = await response.json()
+  } catch {
+    data = null
+  }
+  if (!response.ok) {
+    throw new ApiError(data?.message || 'Что-то пошло не так', response.status, data)
+  }
+  return data
+}
+
+function visitorHeaders() {
+  return { 'x-visitor-id': getVisitorId() }
+}
+
+export const api = {
+  me: () => request('/api/me'),
+  register: (payload) => request('/api/auth/register', { method: 'POST', body: payload }),
+  login: (payload) => request('/api/auth/login', { method: 'POST', body: payload }),
+  logout: () => request('/api/auth/logout', { method: 'POST' }),
+
+  listModels: () => request('/api/models'),
+  getModel: (id) => request(`/api/models/${id}`),
+  uploadModel: (payload) => request('/api/models', { method: 'POST', body: payload }),
+  renameModel: (id, name) => request(`/api/models/${id}`, { method: 'PATCH', body: { name } }),
+  deleteModel: (id) => request(`/api/models/${id}`, { method: 'DELETE' }),
+  shareModel: (id) => request(`/api/models/${id}/share`, { method: 'POST' }),
+  revokeShare: (id) => request(`/api/models/${id}/share/revoke`, { method: 'POST' }),
+  addDesignerComment: (id, payload) => request(`/api/models/${id}/comments`, { method: 'POST', body: payload }),
+  resolveComment: (id, commentId, resolved) =>
+    request(`/api/models/${id}/comments/${commentId}`, { method: 'PATCH', body: { resolved } }),
+
+  publicMeta: (token) => request(`/api/public/${token}`, { headers: visitorHeaders() }),
+  publicComment: (token, payload) =>
+    request(`/api/public/${token}/comments`, {
+      method: 'POST',
+      headers: visitorHeaders(),
+      body: { ...payload, visitorId: getVisitorId() },
+    }),
+  publicDelete: (token) =>
+    request(`/api/public/${token}/delete`, {
+      method: 'POST',
+      headers: visitorHeaders(),
+      body: { visitorId: getVisitorId() },
+    }),
+  publicEvent: (token, payload) =>
+    request(`/api/public/${token}/events`, {
+      method: 'POST',
+      headers: visitorHeaders(),
+      body: { ...payload, visitorId: getVisitorId() },
+    }),
+}
+
+export function formatBytes(bytes) {
+  if (!bytes) return '0 Б'
+  const units = ['Б', 'КБ', 'МБ', 'ГБ']
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
+  const value = bytes / 1024 ** i
+  return `${value.toFixed(value >= 10 || i === 0 ? 0 : 1)} ${units[i]}`
+}
+
+export function formatDate(value) {
+  if (!value) return ''
+  return new Date(value).toLocaleString('ru-RU', {
+    day: '2-digit',
+    month: '2-digit',
+    year: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
