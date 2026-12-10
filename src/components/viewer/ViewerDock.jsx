@@ -2,7 +2,13 @@ import { useState } from 'react'
 import { useStore } from '../../store'
 import { RulerIcon, MessageIcon, ScissorsIcon, HomeIcon, ChevronDownIcon } from '../ui/icons'
 
-export default function ViewerDock({ canComment = false, onOpenComments }) {
+const VIEW_MODES = [
+  { id: 'solid', icon: '●', label: 'solid' },
+  { id: 'wireframe', icon: '▦', label: 'сетка' },
+  { id: 'xray', icon: '◐', label: 'xray' },
+]
+
+export default function ViewerDock({ canComment = false }) {
   const activeTool = useStore((s) => s.activeTool)
   const setActiveTool = useStore((s) => s.setActiveTool)
   const clearMeasurements = useStore((s) => s.clearMeasurements)
@@ -21,9 +27,15 @@ export default function ViewerDock({ canComment = false, onOpenComments }) {
 
   const [materialOpen, setMaterialOpen] = useState(false)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
+  const mode = VIEW_MODES.find((m) => m.id === viewMode) || VIEW_MODES[0]
 
   const toolClass = (active) =>
     `w-9 h-9 rounded-lg flex items-center justify-center transition-colors ${
+      active ? 'bg-silver text-bg' : 'text-muted hover:text-white hover:bg-panelLight'
+    }`
+
+  const mobileToolClass = (active) =>
+    `w-10 h-10 rounded-lg flex items-center justify-center transition-colors ${
       active ? 'bg-silver text-bg' : 'text-muted hover:text-white hover:bg-panelLight'
     }`
 
@@ -41,37 +53,111 @@ export default function ViewerDock({ canComment = false, onOpenComments }) {
     setActiveTool(activeTool === 'comment' ? 'select' : 'comment')
   }
 
-  return (
-    <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-2 px-2 w-[calc(100%-16px)] max-w-[560px]">
-      {clippingEnabled && (
-        <div className="w-full bg-panel/95 backdrop-blur border border-border rounded-xl px-3 py-2.5 shadow-xl flex items-center gap-3">
-          <div className="flex items-center gap-1 bg-bg p-1 rounded-lg border border-border shrink-0">
-            {['x', 'y', 'z'].map((axis) => (
-              <button
-                key={axis}
-                onClick={() => { setClippingAxis(axis); setClippingHeight(0) }}
-                className={`w-7 h-7 flex items-center justify-center rounded text-[11px] uppercase font-bold ${
-                  clippingAxis === axis ? 'bg-silver text-bg' : 'text-muted hover:text-silver'
-                }`}
-              >
-                {axis}
-              </button>
-            ))}
-          </div>
-          <input
-            type="range"
-            min="-30"
-            max="30"
-            step="0.5"
-            value={clippingHeight}
-            onChange={(event) => setClippingHeight(Number(event.target.value))}
-            className="flex-1 accent-silver cursor-pointer"
-          />
-          <span className="text-xs text-silver w-9 text-right shrink-0">{clippingHeight.toFixed(1)}</span>
-        </div>
-      )}
+  const cycleViewMode = () => {
+    const index = VIEW_MODES.findIndex((m) => m.id === viewMode)
+    setViewMode(VIEW_MODES[(index + 1) % VIEW_MODES.length].id)
+  }
 
-      <div className="w-full bg-panel/95 backdrop-blur border border-border rounded-xl shadow-2xl px-2.5 py-2 flex items-center gap-1.5">
+  const materialMenu = materialOpen && (
+    <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-60 bg-panel border border-border rounded-lg shadow-2xl overflow-hidden z-30">
+      {materials.map((material) => (
+        <button
+          key={material.id}
+          type="button"
+          onClick={() => { setActiveMaterial(material.id); setMaterialOpen(false) }}
+          className={`w-full text-left px-3 py-2.5 text-xs flex items-center gap-2.5 transition-colors ${
+            material.id === activeMaterialId ? 'bg-panelLight text-white' : 'text-muted hover:text-silver'
+          }`}
+        >
+          <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: material.color }} />
+          <span className="flex-1">{material.name}</span>
+          <span className="text-[10px] text-muted">{material.shrinkage}%</span>
+        </button>
+      ))}
+    </div>
+  )
+
+  const clippingPanel = clippingEnabled && (
+    <div className="w-full bg-panel/95 backdrop-blur border border-border rounded-xl px-3 py-2.5 shadow-xl flex items-center gap-3">
+      <div className="flex items-center gap-1 bg-bg p-1 rounded-lg border border-border shrink-0">
+        {['x', 'y', 'z'].map((axis) => (
+          <button
+            key={axis}
+            onClick={() => { setClippingAxis(axis); setClippingHeight(0) }}
+            className={`w-7 h-7 flex items-center justify-center rounded text-[11px] uppercase font-bold ${
+              clippingAxis === axis ? 'bg-silver text-bg' : 'text-muted hover:text-silver'
+            }`}
+          >
+            {axis}
+          </button>
+        ))}
+      </div>
+      <input
+        type="range"
+        min="-30"
+        max="30"
+        step="0.5"
+        value={clippingHeight}
+        onChange={(event) => setClippingHeight(Number(event.target.value))}
+        className="flex-1 accent-silver cursor-pointer"
+      />
+      <span className="text-xs text-silver w-9 text-right shrink-0">{clippingHeight.toFixed(1)}</span>
+    </div>
+  )
+
+  return (
+    <div className="absolute bottom-3 md:bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-2 px-2 w-[calc(100%-16px)] max-w-[560px]">
+      {clippingPanel}
+      {materialMenu}
+
+      {/* Мобильная панель: крупные кнопки без лишних переключателей */}
+      <div className="md:hidden w-full bg-panel/95 backdrop-blur border border-border rounded-2xl shadow-2xl px-2 py-2 flex items-center justify-between gap-1">
+        <button type="button" onClick={toggleMeasure} className={mobileToolClass(activeTool === 'measure')} title="Линейка">
+          <RulerIcon className="w-5 h-5" />
+        </button>
+        {canComment && (
+          <button type="button" onClick={toggleComment} className={mobileToolClass(activeTool === 'comment')} title="Правка на модели">
+            <MessageIcon className="w-5 h-5" />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => { setClippingEnabled(!clippingEnabled); if (!clippingEnabled) setClippingHeight(0) }}
+          className={mobileToolClass(clippingEnabled)}
+          title="Сечение"
+        >
+          <ScissorsIcon className="w-5 h-5" />
+        </button>
+
+        <div className="w-px h-7 bg-border mx-0.5" />
+
+        <button
+          type="button"
+          onClick={cycleViewMode}
+          className={`${mobileToolClass(false)} flex-col gap-0.5`}
+          title={`Режим: ${mode.label}`}
+        >
+          <span className="text-base leading-none">{mode.icon}</span>
+          <span className="text-[8px] uppercase tracking-wide">{mode.label}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setMaterialOpen((open) => !open)}
+          className={`${mobileToolClass(false)} flex-col gap-1`}
+          title={activeMaterial?.name}
+        >
+          <span className="w-4 h-4 rounded-full border border-white/15" style={{ backgroundColor: activeMaterial?.color }} />
+          <span className="text-[8px] text-muted truncate max-w-[44px]">{activeMaterial?.name?.split(' ')[0]}</span>
+        </button>
+
+        <button type="button" onClick={resetCamera} className={mobileToolClass(false)} title="Сбросить камеру">
+          <HomeIcon className="w-5 h-5" />
+        </button>
+      </div>
+
+      {/* Десктопная панель */}
+      <div className="hidden md:flex w-full bg-panel/95 backdrop-blur border border-border rounded-xl shadow-2xl px-2.5 py-2 items-center gap-1.5">
         <button type="button" onClick={() => setActiveTool('select')} className={toolClass(activeTool === 'select')} title="Выбор">
           <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
             <path d="m5 3 6.5 17 2.5-6.5 6.5-2.5L5 3Z" />
@@ -100,17 +186,17 @@ export default function ViewerDock({ canComment = false, onOpenComments }) {
         <div className="w-px h-6 bg-border mx-1" />
 
         <div className="flex items-center gap-0.5 bg-bg p-0.5 rounded-lg border border-border">
-          {[{ id: 'solid', label: '●' }, { id: 'wireframe', label: '▦' }, { id: 'xray', label: '◐' }].map((mode) => (
+          {VIEW_MODES.map((item) => (
             <button
-              key={mode.id}
+              key={item.id}
               type="button"
-              onClick={() => setViewMode(mode.id)}
-              title={mode.id}
+              onClick={() => setViewMode(item.id)}
+              title={item.label}
               className={`w-7 h-7 rounded-md text-xs flex items-center justify-center transition-colors ${
-                viewMode === mode.id ? 'bg-silver text-bg' : 'text-muted hover:text-silver'
+                viewMode === item.id ? 'bg-silver text-bg' : 'text-muted hover:text-silver'
               }`}
             >
-              {mode.label}
+              {item.icon}
             </button>
           ))}
         </div>
@@ -125,35 +211,11 @@ export default function ViewerDock({ canComment = false, onOpenComments }) {
             <span className="truncate max-w-[84px] hidden sm:inline">{activeMaterial?.name}</span>
             <ChevronDownIcon className="w-3 h-3 text-muted" />
           </button>
-          {materialOpen && (
-            <div className="absolute bottom-full right-0 mb-2 w-56 bg-panel border border-border rounded-lg shadow-2xl overflow-hidden">
-              {materials.map((material) => (
-                <button
-                  key={material.id}
-                  type="button"
-                  onClick={() => { setActiveMaterial(material.id); setMaterialOpen(false) }}
-                  className={`w-full text-left px-3 py-2 text-xs flex items-center gap-2.5 transition-colors ${
-                    material.id === activeMaterialId ? 'bg-panelLight text-white' : 'text-muted hover:text-silver'
-                  }`}
-                >
-                  <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: material.color }} />
-                  <span className="flex-1">{material.name}</span>
-                  <span className="text-[10px] text-muted">{material.shrinkage}%</span>
-                </button>
-              ))}
-            </div>
-          )}
         </div>
 
         <button type="button" onClick={resetCamera} className="w-9 h-9 rounded-lg text-muted hover:text-white hover:bg-panelLight flex items-center justify-center" title="Сбросить камеру">
           <HomeIcon className="w-4 h-4" />
         </button>
-
-        {onOpenComments && (
-          <button type="button" onClick={onOpenComments} className="w-9 h-9 rounded-lg text-muted hover:text-white hover:bg-panelLight flex items-center justify-center lg:hidden" title="Комментарии">
-            <MessageIcon className="w-4 h-4" />
-          </button>
-        )}
       </div>
     </div>
   )

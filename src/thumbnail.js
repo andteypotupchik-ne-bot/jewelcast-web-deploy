@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
+import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
 export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height = 420) {
   let renderer = null
@@ -18,17 +19,18 @@ export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height =
     const envTexture = pmrem.fromScene(new RoomEnvironment(), 0.04).texture
     scene.environment = envTexture
 
-    const geo = geometry.clone()
-    geo.computeBoundingBox()
-    const bb = geo.boundingBox
+    const base = geometry.clone()
+    base.computeBoundingBox()
+    const bb = base.boundingBox
     const center = new THREE.Vector3()
     bb.getCenter(center)
-    geo.translate(-center.x, -center.y, -center.z)
+    base.translate(-center.x, -center.y, -center.z)
     const size = new THREE.Vector3()
     bb.getSize(size)
     const maxSide = Math.max(size.x, size.y, size.z) || 1
-    geo.scale(1.8 / maxSide, 1.8 / maxSide, 1.8 / maxSide)
-    geo.computeVertexNormals()
+    base.scale(1.8 / maxSide, 1.8 / maxSide, 1.8 / maxSide)
+    const geo = toCreasedNormals(base, THREE.MathUtils.degToRad(35))
+    geo.computeBoundingBox()
 
     const mesh = new THREE.Mesh(
       geo,

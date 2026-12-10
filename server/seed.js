@@ -10,7 +10,14 @@ const DEMO_EMAIL = 'demo@jewelcast.local'
 const DEMO_PASSWORD = 'jewelcast'
 
 export function seedDemo() {
-  if (db.users.length > 0) return
+  if (db.users.length > 0) {
+    const demo = db.models.find((m) => m.shareToken === 'demo-link')
+    if (demo && !demo.thumbnail) {
+      demo.thumbnail = '/demo-thumb.png'
+      save()
+    }
+    return
+  }
   const source = path.join(ROOT, 'public', 'test-model.stl')
   if (!fs.existsSync(source)) return
 
@@ -43,7 +50,7 @@ export function seedDemo() {
       polygons: 1490,
     },
     meshCheck: { isWatertight: true, openEdges: 0, totalEdges: 2234 },
-    thumbnail: null,
+    thumbnail: '/demo-thumb.png',
     shareToken: 'demo-link',
     shareRevokedAt: null,
     createdAt: new Date().toISOString(),

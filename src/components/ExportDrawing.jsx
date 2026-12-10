@@ -27,12 +27,28 @@ export default function ExportDrawing({ geometry }) {
     const drawGeometry = geometry.clone()
     if (factor !== 1) drawGeometry.scale(factor, factor, factor)
 
-    const fillMaterial = new THREE.MeshBasicMaterial({ color: '#f8f8f8' })
-    const edges = new THREE.EdgesGeometry(drawGeometry, 15)
-    const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: '#000000', linewidth: 1 }))
+    const fillMaterial = new THREE.MeshBasicMaterial({
+      color: '#e7e7e7',
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 2,
+      polygonOffsetUnits: 2,
+    })
+    const outlineMaterial = new THREE.MeshBasicMaterial({ color: '#111111', side: THREE.BackSide })
+    const edges = new THREE.EdgesGeometry(drawGeometry, 6)
+    const line = new THREE.LineSegments(
+      edges,
+      new THREE.LineBasicMaterial({ color: '#000000', transparent: false }),
+    )
+    line.renderOrder = 2
 
     const mesh = new THREE.Mesh(drawGeometry, fillMaterial)
+    mesh.renderOrder = 1
+    const outline = new THREE.Mesh(drawGeometry, outlineMaterial)
+    outline.scale.setScalar(1.004)
+
     const group = new THREE.Group()
+    group.add(outline)
     group.add(mesh)
     group.add(line)
     drawScene.add(group)
@@ -98,40 +114,44 @@ export default function ExportDrawing({ geometry }) {
     ctx.stroke()
 
        const drawDimension = (x1, y1, x2, y2, text, isVertical, extStart, extEnd) => {
-      // 1. Рисуем выносные линии (тонкие, от края до края)
+      // 1. Выносные линии: от контура модели до размерной линии и чуть дальше
       if (extStart && extEnd) {
-        ctx.strokeStyle = '#a0a0a0' // Светло-серый для выносных
-        ctx.lineWidth = 1.5
+        const overshoot = 24
+        ctx.strokeStyle = '#8a8a8a'
+        ctx.lineWidth = 2
         ctx.beginPath()
         if (isVertical) {
-          // Для вертикального размера (справа) - выносные идут от модели к размерной линии по горизонтали
-          ctx.moveTo(extStart, y1); ctx.lineTo(extEnd, y1); // от модели до линии
-          ctx.moveTo(extStart, y2); ctx.lineTo(extEnd, y2);
+          ctx.moveTo(extStart, y1); ctx.lineTo(extEnd + overshoot, y1)
+          ctx.moveTo(extStart, y2); ctx.lineTo(extEnd + overshoot, y2)
         } else {
-          // Для горизонтального (снизу) - выносные идут от модели к линии по вертикали
-          ctx.moveTo(x1, extStart); ctx.lineTo(x1, extEnd);
-          ctx.moveTo(x2, extStart); ctx.lineTo(x2, extEnd);
+          ctx.moveTo(x1, extStart); ctx.lineTo(x1, extEnd + overshoot)
+          ctx.moveTo(x2, extStart); ctx.lineTo(x2, extEnd + overshoot)
         }
         ctx.stroke()
       }
 
-      // 2. Рисуем саму размерную линию (жирную, со стрелочками)
+      // 2. Размерная линия
       ctx.strokeStyle = '#000000'
-      ctx.lineWidth = 3
+      ctx.lineWidth = 4
       ctx.beginPath()
       ctx.moveTo(x1, y1)
       ctx.lineTo(x2, y2)
       ctx.stroke()
 
-      // Засечки на концах
-      const drawTick = (x, y) => {
+      // Стрелки на концах, направлены наружу
+      const angle = Math.atan2(y2 - y1, x2 - x1)
+      const arrowSize = 28
+      ctx.fillStyle = '#000000'
+      const drawArrow = (x, y, a) => {
         ctx.beginPath()
-        if (isVertical) { ctx.moveTo(x - 15, y); ctx.lineTo(x + 15, y); } 
-        else { ctx.moveTo(x, y - 15); ctx.lineTo(x, y + 15); }
-        ctx.stroke()
+        ctx.moveTo(x, y)
+        ctx.lineTo(x + arrowSize * Math.cos(a + 0.32), y + arrowSize * Math.sin(a + 0.32))
+        ctx.lineTo(x + arrowSize * Math.cos(a - 0.32), y + arrowSize * Math.sin(a - 0.32))
+        ctx.closePath()
+        ctx.fill()
       }
-      drawTick(x1, y1)
-      drawTick(x2, y2)
+      drawArrow(x1, y1, angle)
+      drawArrow(x2, y2, angle + Math.PI)
 
       // 3. Текст
       ctx.fillStyle = '#000000'

@@ -2,6 +2,7 @@ import { useState, useMemo, useEffect, useCallback } from 'react'
 import { Canvas, useThree, useLoader } from '@react-three/fiber'
 import { OrbitControls, Center, Environment, Html, GizmoHelper, GizmoViewport } from '@react-three/drei'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
+import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import * as THREE from 'three'
 import { useStore } from '../store'
 import { analyzeGeometry, checkMesh } from '../utils'
@@ -201,9 +202,9 @@ function ModelViewer({
     const bb = g.boundingBox
     if (!bb) return g
     g.translate(-(bb.min.x + bb.max.x) / 2, -(bb.min.y + bb.max.y) / 2, -(bb.min.z + bb.max.z) / 2)
-    g.computeVertexNormals()
-    g.computeBoundingBox()
-    return g
+    const smoothed = toCreasedNormals(g, THREE.MathUtils.degToRad(35))
+    smoothed.computeBoundingBox()
+    return smoothed
   }, [geometry, isValid])
 
   const markerRadius = useMemo(() => {
@@ -340,10 +341,11 @@ function ModelViewer({
 function MeasurementLine({ start, end }) {
   const distance = start.distanceTo(end)
   const mid = new THREE.Vector3().addVectors(start, end).multiplyScalar(0.5)
+  const markerRadius = Math.min(Math.max(distance * 0.014, 0.12), 3)
 
   const lineGeometry = useMemo(() => {
     const points = []
-    const totalSegments = 30
+    const totalSegments = 32
     for (let i = 0; i <= totalSegments; i++) {
       if (i % 2 === 0) {
         const t1 = i / totalSegments
@@ -355,21 +357,32 @@ function MeasurementLine({ start, end }) {
     return new THREE.BufferGeometry().setFromPoints(points)
   }, [start, end])
 
+  const endpoint = (position) => (
+    <group position={position}>
+      <mesh renderOrder={30}>
+        <sphereGeometry args={[markerRadius, 20, 20]} />
+        <meshBasicMaterial color="#ffd166" depthTest={false} depthWrite={false} />
+      </mesh>
+      <mesh renderOrder={31}>
+        <sphereGeometry args={[markerRadius * 1.7, 16, 16]} />
+        <meshBasicMaterial color="#ffd166" wireframe depthTest={false} depthWrite={false} transparent opacity={0.65} />
+      </mesh>
+      <mesh renderOrder={32}>
+        <sphereGeometry args={[markerRadius * 0.45, 12, 12]} />
+        <meshBasicMaterial color="#0E0E11" depthTest={false} depthWrite={false} />
+      </mesh>
+    </group>
+  )
+
   return (
     <group>
-      <lineSegments geometry={lineGeometry}>
-        <lineBasicMaterial color="#C0C5CE" linewidth={1} transparent opacity={0.9} />
+      <lineSegments geometry={lineGeometry} renderOrder={29}>
+        <lineBasicMaterial color="#ffd166" depthTest={false} depthWrite={false} transparent opacity={1} />
       </lineSegments>
-      <group position={start}>
-        <mesh><sphereGeometry args={[0.08]} /><meshBasicMaterial color="#000000" /></mesh>
-        <mesh><sphereGeometry args={[0.1]} /><meshBasicMaterial color="#FFFFFF" wireframe={true} /></mesh>
-      </group>
-      <group position={end}>
-        <mesh><sphereGeometry args={[0.08]} /><meshBasicMaterial color="#000000" /></mesh>
-        <mesh><sphereGeometry args={[0.1]} /><meshBasicMaterial color="#FFFFFF" wireframe={true} /></mesh>
-      </group>
+      {endpoint(start)}
+      {endpoint(end)}
       <Html position={mid} center zIndexRange={[20, 0]}>
-        <div className="bg-bg border border-border text-text px-2 py-0.5 rounded text-xs font-bold whitespace-nowrap shadow-md">
+        <div className="bg-bg/95 border border-[#ffd166]/60 text-text px-2.5 py-1 rounded-md text-xs font-bold whitespace-nowrap shadow-xl">
           {distance.toFixed(2)} мм
         </div>
       </Html>
