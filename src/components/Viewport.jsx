@@ -192,6 +192,7 @@ function ModelViewer({
   const measureStart = useStore((s) => s.measureStart)
   const setMeasureStart = useStore((s) => s.setMeasureStart)
   const addMeasurement = useStore((s) => s.addMeasurement)
+  const smoothing = useStore((s) => s.smoothing)
 
   const isValid = geometry && geometry.attributes?.position?.count > 0
 
@@ -202,10 +203,14 @@ function ModelViewer({
     const bb = g.boundingBox
     if (!bb) return g
     g.translate(-(bb.min.x + bb.max.x) / 2, -(bb.min.y + bb.max.y) / 2, -(bb.min.z + bb.max.z) / 2)
-    const smoothed = toCreasedNormals(g, THREE.MathUtils.degToRad(35))
-    smoothed.computeBoundingBox()
-    return smoothed
-  }, [geometry, isValid])
+    if (smoothing) {
+      const smoothed = toCreasedNormals(g, THREE.MathUtils.degToRad(35))
+      smoothed.computeBoundingBox()
+      return smoothed
+    }
+    g.computeVertexNormals()
+    return g
+  }, [geometry, isValid, smoothing])
 
   const markerRadius = useMemo(() => {
     if (!centered?.boundingBox) return 0.25

@@ -13,6 +13,7 @@ import CommentsPanel from '../components/viewer/CommentsPanel'
 import AnalyticsPanel from '../components/viewer/AnalyticsPanel'
 import ModelInfoPanel from '../components/viewer/ModelInfoPanel'
 import ViewerDock from '../components/viewer/ViewerDock'
+import PartSwitcher from '../components/viewer/PartSwitcher'
 import { Badge, Spinner } from '../components/ui/Bits'
 import { downloadSTL, shrinkFactor } from '../utils'
 import {
@@ -36,11 +37,14 @@ export default function ModelWorkspace() {
   const setIsExporting = useStore((s) => s.setIsExporting)
   const setExportShrink = useStore((s) => s.setExportShrink)
   const setClippingEnabled = useStore((s) => s.setClippingEnabled)
+  const setSmoothing = useStore((s) => s.setSmoothing)
+  const smoothing = useStore((s) => s.smoothing)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
   const materials = useStore((s) => s.materials)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
 
   const [data, setData] = useState(null)
+  const [selectedPart, setSelectedPart] = useState('assembly')
   const [error, setError] = useState('')
   const [tab, setTab] = useState('info')
   const [panelOpen, setPanelOpen] = useState(false)
@@ -56,6 +60,15 @@ export default function ModelWorkspace() {
   const [busyCommentId, setBusyCommentId] = useState('')
 
   const model = data?.model
+  const parts = model?.parts || []
+  const activePart = selectedPart === 'assembly' ? null : parts.find((part) => part.id === selectedPart) || null
+  const activeStats = activePart?.stats || model?.stats
+  const activeMesh = activePart?.meshCheck || model?.meshCheck
+  const activePartName = activePart?.name || ''
+  const activeComments = useMemo(
+    () => (model?.comments || []).filter((comment) => (comment.partId || 'assembly') === selectedPart),
+    [model?.comments, selectedPart],
+  )
 
   const load = useCallback(async () => {
     try {
@@ -81,8 +94,25 @@ export default function ModelWorkspace() {
   }, [load])
 
   useEffect(() => {
+    setSelectedPart('assembly')
+  }, [id])
+
+  useEffect(() => {
     if (!model) return
-    setModel(`/api/models/${model.id}/model`, model.name, model.stats, model.meshCheck)
+    if (selectedPart !== 'assembly' && !(model.parts || []).some((part) => part.id === selectedPart)) {
+      setSelectedPart('assembly')
+      return
+    }
+    const part = selectedPart === 'assembly' ? null : (model.parts || []).find((item) => item.id === selectedPart)
+    const url = part
+      ? `/api/models/${model.id}/model?part=${encodeURIComponent(part.id)}`
+      : `/api/models/${model.id}/model`
+    setModel(
+      url,
+      part ? `${model.name} · ${part.name}` : model.name,
+      part?.stats || model.stats,
+      part?.meshCheck || model.meshCheck,
+    )
     return () => {
       clearModel()
       clearMeasurements()
@@ -91,9 +121,14 @@ export default function ModelWorkspace() {
       setClippingEnabled(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model?.id, selectedPart])
+
+  useEffect(() => {
+    if (model) setSmoothing(model.smoothing !== false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [model?.id])
 
-  const annotations = useMemo(() => model?.comments || [], [model?.comments])
+  const annotations = activeComments
 
   const openShare = async () => {
     try {
@@ -118,7 +153,7 @@ export default function ModelWorkspace() {
   const saveComment = async ({ text, sketch, point }) => {
     setSavingComment(true)
     try {
-      await api.addDesignerComment(model.id, { text, sketch, point })
+      await api.addDesignerComment(model.id, { text, sketch, point, partId: selectedPart })
       setCommentOpen(false)
       setCommentPoint(null)
       setActiveTool('select')
@@ -142,17 +177,35 @@ export default function ModelWorkspace() {
     }
   }
 
+  const toggleSmoothing = async (value) => {
+    const previous = smoothing
+    setSmoothing(value)
+    setData((prev) => prev && { ...prev, model: { ...prev.model, smoothing: value } })
+    try {
+      await api.updateModel(model.id, { smoothing: value })
+    } catch (err) {
+      setSmoothing(previous)
+      setData((prev) => prev && { ...prev, model: { ...prev.model, smoothing: previous } })
+      setError(err.message || 'Не удалось сохранить настройку')
+    }
+  }
+
   const downloadModel = async ({ shrinkPct }) => {
     setDownloading(true)
     try {
-      const response = await fetch(`/api/models/${model.id}/model`, { credentials: 'include' })
+      const partQuery = selectedPart === 'assembly' ? '' : `?part=${encodeURIComponent(selectedPart)}`
+      const response = await fetch(`/api/models/${model.id}/model${partQuery}`, { credentials: 'include' })
       if (!response.ok) throw new Error('Не удалось получить файл модели')
       const buffer = await response.arrayBuffer()
       const geometry = new STLLoader().parse(buffer)
       const factor = shrinkFactor(shrinkPct)
       const suffix = shrinkPct > 0 ? `_cast_${shrinkPct}pct` : ''
-      const base = (model.fileName || 'model.stl').replace(/\.stl$/i, '')
-      downloadSTL(geometry, factor, `${base}${suffix}.stl`)
+      const sourceName = activePart?.fileName || model.fileName || 'model.stl'
+      const partSuffix = activePart
+        ? `_${activePart.name.replace(/[\\/:*?"<>|«»]/g, '').trim().replace(/\s+/g, '_')}`
+        : ''
+      const base = sourceName.replace(/\.stl$/i, '')
+      downloadSTL(geometry, factor, `${base}${partSuffix}${suffix}.stl`)
       setDownload({ open: false, kind: 'model' })
     } catch (err) {
       setError(err.message || 'Ошибка скачивания')
@@ -214,7 +267,9 @@ export default function ModelWorkspace() {
           <div className="hidden sm:block h-6 w-px bg-border" />
           <div className="min-w-0">
             <div className="text-sm font-semibold text-white truncate max-w-[42vw] md:max-w-[320px]">{model.name}</div>
-            <div className="text-[10px] text-muted truncate">{model.fileName} · {formatDate(model.createdAt)}</div>
+            <div className="text-[10px] text-muted truncate">
+              {activePartName ? `Деталь: ${activePartName}` : model.fileName} · {formatDate(model.createdAt)}
+            </div>
           </div>
         </div>
 
@@ -274,7 +329,12 @@ export default function ModelWorkspace() {
             onAnnotationClick={(point) => { setCommentPoint(point); setCommentOpen(true) }}
             onSelectAnnotation={handleSelectComment}
           />
-          <ViewerDock canComment onOpenComments={() => setPanelOpen(true)} />
+          <PartSwitcher
+            parts={parts}
+            active={selectedPart}
+            onChange={(partId) => { setSelectedPart(partId); setSelectedComment(null) }}
+          />
+          <ViewerDock canComment />
         </div>
 
         <aside className="hidden lg:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
@@ -284,6 +344,11 @@ export default function ModelWorkspace() {
               <ModelInfoPanel
                 model={model}
                 material={activeMaterial}
+                stats={activeStats}
+                meshCheck={activeMesh}
+                partName={activePartName}
+                smoothing={smoothing}
+                onToggleSmoothing={toggleSmoothing}
                 onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                 onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
               />
@@ -331,6 +396,11 @@ export default function ModelWorkspace() {
                 <ModelInfoPanel
                   model={model}
                   material={activeMaterial}
+                  stats={activeStats}
+                  meshCheck={activeMesh}
+                  partName={activePartName}
+                  smoothing={smoothing}
+                  onToggleSmoothing={toggleSmoothing}
                   onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                   onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
                 />
@@ -374,7 +444,7 @@ export default function ModelWorkspace() {
         onClose={() => setDownload({ open: false, kind: download.kind })}
         onConfirm={download.kind === 'card' ? downloadCard : downloadModel}
         material={activeMaterial}
-        stats={model.stats}
+        stats={activeStats}
         kind={download.kind}
         busy={downloading}
       />

@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
-export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height = 420) {
+export function makeThumbnail(geometry, color = '#C0C5CE', smoothing = true, width = 560, height = 420) {
   let renderer = null
   try {
     const scene = new THREE.Scene()
@@ -29,7 +29,8 @@ export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height =
     bb.getSize(size)
     const maxSide = Math.max(size.x, size.y, size.z) || 1
     base.scale(1.8 / maxSide, 1.8 / maxSide, 1.8 / maxSide)
-    const geo = toCreasedNormals(base, THREE.MathUtils.degToRad(35))
+    const geo = smoothing ? toCreasedNormals(base, THREE.MathUtils.degToRad(35)) : base
+    if (!smoothing) geo.computeVertexNormals()
     geo.computeBoundingBox()
 
     const mesh = new THREE.Mesh(

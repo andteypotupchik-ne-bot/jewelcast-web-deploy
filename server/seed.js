@@ -12,9 +12,21 @@ const DEMO_PASSWORD = 'jewelcast'
 export function seedDemo() {
   if (db.users.length > 0) {
     const demo = db.models.find((m) => m.shareToken === 'demo-link')
-    if (demo && !demo.thumbnail) {
-      demo.thumbnail = '/demo-thumb.png'
-      save()
+    if (demo) {
+      let changed = false
+      if (!demo.thumbnail) {
+        demo.thumbnail = '/demo-thumb.png'
+        changed = true
+      }
+      if (demo.smoothing === undefined) {
+        demo.smoothing = true
+        changed = true
+      }
+      if (!Array.isArray(demo.parts)) {
+        demo.parts = []
+        changed = true
+      }
+      if (changed) save()
     }
     return
   }
@@ -50,6 +62,8 @@ export function seedDemo() {
       polygons: 1490,
     },
     meshCheck: { isWatertight: true, openEdges: 0, totalEdges: 2234 },
+    smoothing: true,
+    parts: [],
     thumbnail: '/demo-thumb.png',
     shareToken: 'demo-link',
     shareRevokedAt: null,

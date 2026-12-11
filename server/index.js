@@ -107,9 +107,35 @@ function publicModel(model, user) {
     shareRevokedAt: model.shareRevokedAt || null,
     commentsCount: (model.comments || []).length,
     counts: modelCounts(model),
+    smoothing: model.smoothing !== false,
+    partsCount: (model.parts || []).length,
+    parts: (model.parts || []).map((part) => ({
+      id: part.id,
+      name: part.name,
+      fileName: part.fileName,
+      size: part.size,
+      stats: part.stats,
+      meshCheck: part.meshCheck,
+    })),
     ownerId: model.ownerId,
     ownerName: user?.name || model.ownerName || null,
   }
+}
+
+function resolveModelFile(model, rawPartId) {
+  const partId = rawPartId ? String(rawPartId) : ''
+  if (partId && partId !== 'assembly') {
+    const part = (model.parts || []).find((p) => p.id === partId)
+    if (!part) return null
+    return { file: path.join(UPLOAD_DIR, part.storedName), fileName: part.fileName, part }
+  }
+  return { file: path.join(UPLOAD_DIR, model.storedName), fileName: model.fileName, part: null }
+}
+
+function resolvePartId(model, value) {
+  const partId = String(value || 'assembly')
+  if (partId === 'assembly') return 'assembly'
+  return (model.parts || []).some((p) => p.id === partId) ? partId : null
 }
 
 function modelCounts(model) {
@@ -166,6 +192,7 @@ function publicComment(comment) {
     id: comment.id,
     authorType: comment.authorType,
     authorName: comment.authorName,
+    partId: comment.partId || 'assembly',
     text: comment.text,
     point: comment.point,
     sketch: comment.sketch || null,
@@ -276,7 +303,7 @@ app.get('/api/models', requireUser, (req, res) => {
 })
 
 app.post('/api/models', requireUser, (req, res) => {
-  const { name, fileName, dataBase64, thumbnail, stats, meshCheck } = req.body || {}
+  const { name, fileName, dataBase64, thumbnail, stats, meshCheck, smoothing, parts } = req.body || {}
   const cleanName = String(name || fileName || 'Без названия').trim().slice(0, 160)
   const cleanFileName = String(fileName || 'model.stl').replace(/[\\/:*?"<>|]/g, '_').slice(0, 200)
   if (typeof dataBase64 !== 'string' || dataBase64.length < 100) {
@@ -286,9 +313,45 @@ app.post('/api/models', requireUser, (req, res) => {
   if (!buffer.length || buffer.length > 150 * 1024 * 1024) {
     return res.status(400).json({ error: 'bad_file', message: 'Файл пустой или слишком большой (макс. 150 МБ)' })
   }
+  const partInputs = Array.isArray(parts) ? parts : []
+  if (partInputs.length > 40) {
+    return res.status(400).json({ error: 'too_many_parts', message: 'Слишком много деталей (макс. 40)' })
+  }
   const id = crypto.randomUUID()
   const storedName = `${id}.stl`
   fs.writeFileSync(path.join(UPLOAD_DIR, storedName), buffer)
+
+  const savedParts = []
+  let totalSize = buffer.length
+  for (let index = 0; index < partInputs.length; index++) {
+    const part = partInputs[index] || {}
+    if (typeof part.dataBase64 !== 'string' || part.dataBase64.length < 100) continue
+    const partBuffer = Buffer.from(part.dataBase64, 'base64')
+    if (!partBuffer.length) continue
+    totalSize += partBuffer.length
+    if (totalSize > 200 * 1024 * 1024) {
+      return res.status(413).json({ error: 'too_large', message: 'Суммарный размер модели и деталей больше 200 МБ' })
+    }
+    const partId = crypto.randomUUID()
+    const partStoredName = `${id}-part-${partId}.stl`
+    fs.writeFileSync(path.join(UPLOAD_DIR, partStoredName), partBuffer)
+    const partFileName = String(part.fileName || `part-${index + 1}.stl`).replace(/[\\/:*?"<>|]/g, '_').slice(0, 200)
+    const partName = String(part.name || partFileName.replace(/\.stl$/i, '') || `Деталь ${index + 1}`).trim().slice(0, 160)
+    savedParts.push({
+      id: partId,
+      name: partName,
+      fileName: partFileName,
+      storedName: partStoredName,
+      size: partBuffer.length,
+      stats: sanitizeStats(part.stats),
+      meshCheck: {
+        isWatertight: Boolean(part.meshCheck?.isWatertight),
+        openEdges: Number(part.meshCheck?.openEdges) || 0,
+        totalEdges: Number(part.meshCheck?.totalEdges) || 0,
+      },
+    })
+  }
+
   const model = {
     id,
     ownerId: req.user.id,
@@ -303,6 +366,8 @@ app.post('/api/models', requireUser, (req, res) => {
       openEdges: Number(meshCheck?.openEdges) || 0,
       totalEdges: Number(meshCheck?.totalEdges) || 0,
     },
+    smoothing: smoothing !== false,
+    parts: savedParts,
     thumbnail: typeof thumbnail === 'string' && thumbnail.startsWith('data:image/') ? thumbnail.slice(0, 1_500_000) : null,
     shareToken: null,
     shareRevokedAt: null,
@@ -351,6 +416,7 @@ app.patch('/api/models/:id', requireUser, (req, res) => {
   if (!model) return res.status(404).json({ error: 'not_found' })
   const name = String(req.body?.name || '').trim()
   if (name) model.name = name.slice(0, 160)
+  if (typeof req.body?.smoothing === 'boolean') model.smoothing = req.body.smoothing
   model.updatedAt = new Date().toISOString()
   save()
   res.json({ model: publicModel(model, req.user) })
@@ -368,11 +434,12 @@ app.delete('/api/models/:id', requireUser, (req, res) => {
 app.get('/api/models/:id/model', requireUser, (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
-  const file = path.join(UPLOAD_DIR, model.storedName)
-  if (!fs.existsSync(file)) return res.status(404).json({ error: 'file_missing' })
+  const resolved = resolveModelFile(model, req.query.part)
+  if (!resolved) return res.status(404).json({ error: 'part_not_found' })
+  if (!fs.existsSync(resolved.file)) return res.status(404).json({ error: 'file_missing' })
   res.setHeader('Content-Type', 'model/stl')
-  res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(model.fileName || 'model.stl')}"`)
-  res.sendFile(file)
+  res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(resolved.fileName || 'model.stl')}"`)
+  res.sendFile(resolved.file)
 })
 
 app.post('/api/models/:id/share', requireUser, (req, res) => {
@@ -401,12 +468,15 @@ app.post('/api/models/:id/comments', requireUser, (req, res) => {
   const point = sanitizePoint(req.body?.point)
   const text = String(req.body?.text || '').trim().slice(0, 4000)
   const sketch = typeof req.body?.sketch === 'string' && req.body.sketch.startsWith('data:image/') ? req.body.sketch.slice(0, 2_000_000) : null
+  const partId = resolvePartId(model, req.body?.partId)
   if (!point) return res.status(400).json({ error: 'bad_point', message: 'Нет точки на модели' })
+  if (!partId) return res.status(400).json({ error: 'bad_part', message: 'Деталь не найдена' })
   if (!text && !sketch) return res.status(400).json({ error: 'empty', message: 'Добавьте текст или рисунок' })
   const comment = {
     id: crypto.randomUUID(),
     authorType: 'designer',
     authorName: req.user.name,
+    partId,
     text,
     point,
     sketch,
@@ -459,7 +529,16 @@ app.get('/api/public/:token', (req, res) => {
       thumbnail: model.thumbnail || null,
       createdAt: model.createdAt,
       ownerName: model.ownerName,
+      smoothing: model.smoothing !== false,
       fileUrl: `/api/public/${model.shareToken}/model`,
+      parts: (model.parts || []).map((part) => ({
+        id: part.id,
+        name: part.name,
+        fileName: part.fileName,
+        size: part.size,
+        stats: part.stats,
+        meshCheck: part.meshCheck,
+      })),
       comments: (model.comments || []).map(publicComment),
     },
     visitor: visitor ? { label: visitor.label } : null,
@@ -471,14 +550,15 @@ app.get('/api/public/:token/model', (req, res) => {
   if (!isLinkAlive(model)) return res.status(404).json({ error: 'not_found' })
   const visitorId = String(req.headers['x-visitor-id'] || req.query.vid || '').slice(0, 100)
   if (visitorId && model.deletedFor?.[visitorId]) return res.status(410).json({ error: 'deleted_for_visitor' })
-  const file = path.join(UPLOAD_DIR, model.storedName)
-  if (!fs.existsSync(file)) return res.status(404).json({ error: 'file_missing' })
+  const resolved = resolveModelFile(model, req.query.part)
+  if (!resolved) return res.status(404).json({ error: 'part_not_found' })
+  if (!fs.existsSync(resolved.file)) return res.status(404).json({ error: 'file_missing' })
   const asDownload = req.query.download === '1'
   res.setHeader('Content-Type', 'model/stl')
   if (asDownload) {
-    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(model.fileName || 'model.stl')}"`)
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(resolved.fileName || 'model.stl')}"`)
   }
-  res.sendFile(file)
+  res.sendFile(resolved.file)
 })
 
 app.post('/api/public/:token/events', (req, res) => {
@@ -511,7 +591,9 @@ app.post('/api/public/:token/comments', (req, res) => {
   const point = sanitizePoint(req.body?.point)
   const text = String(req.body?.text || '').trim().slice(0, 4000)
   const sketch = typeof req.body?.sketch === 'string' && req.body.sketch.startsWith('data:image/') ? req.body.sketch.slice(0, 2_000_000) : null
+  const partId = resolvePartId(model, req.body?.partId)
   if (!point) return res.status(400).json({ error: 'bad_point', message: 'Нет точки на модели' })
+  if (!partId) return res.status(400).json({ error: 'bad_part', message: 'Деталь не найдена' })
   if (!text && !sketch) return res.status(400).json({ error: 'empty', message: 'Добавьте текст или рисунок' })
   const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'])
   const comment = {
@@ -519,6 +601,7 @@ app.post('/api/public/:token/comments', (req, res) => {
     authorType: 'client',
     authorName: visitor?.label || 'Клиент',
     visitorId,
+    partId,
     text,
     point,
     sketch,

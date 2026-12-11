@@ -11,6 +11,7 @@ import CommentModal from '../components/viewer/CommentModal'
 import CommentsPanel from '../components/viewer/CommentsPanel'
 import ModelInfoPanel from '../components/viewer/ModelInfoPanel'
 import ViewerDock from '../components/viewer/ViewerDock'
+import PartSwitcher from '../components/viewer/PartSwitcher'
 import { Spinner } from '../components/ui/Bits'
 import { downloadSTL, shrinkFactor } from '../utils'
 import {
@@ -31,6 +32,8 @@ export default function PublicViewer() {
   const setIsExporting = useStore((s) => s.setIsExporting)
   const setExportShrink = useStore((s) => s.setExportShrink)
   const setClippingEnabled = useStore((s) => s.setClippingEnabled)
+  const setSmoothing = useStore((s) => s.setSmoothing)
+  const smoothing = useStore((s) => s.smoothing)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
   const materials = useStore((s) => s.materials)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
@@ -38,6 +41,7 @@ export default function PublicViewer() {
   const [state, setState] = useState('loading')
   const [meta, setMeta] = useState(null)
   const [comments, setComments] = useState([])
+  const [selectedPart, setSelectedPart] = useState('assembly')
   const [tab, setTab] = useState('info')
   const [panelOpen, setPanelOpen] = useState(false)
   const [download, setDownload] = useState({ open: false, kind: 'model' })
@@ -53,6 +57,15 @@ export default function PublicViewer() {
 
   const visitorLabel = meta?.visitor?.label || ''
   const model = meta?.model
+  const parts = model?.parts || []
+  const activePart = selectedPart === 'assembly' ? null : parts.find((part) => part.id === selectedPart) || null
+  const activeStats = activePart?.stats || model?.stats
+  const activeMesh = activePart?.meshCheck || model?.meshCheck
+  const activePartName = activePart?.name || ''
+  const activeComments = useMemo(
+    () => comments.filter((comment) => (comment.partId || 'assembly') === selectedPart),
+    [comments, selectedPart],
+  )
 
   const load = useCallback(async () => {
     try {
@@ -77,6 +90,7 @@ export default function PublicViewer() {
     setState('loading')
     setMeta(null)
     setComments([])
+    setSelectedPart('assembly')
     setSelectedComment(null)
     setError('')
     load()
@@ -84,7 +98,16 @@ export default function PublicViewer() {
 
   useEffect(() => {
     if (!model?.fileUrl) return
-    setModel(model.fileUrl, model.name, model.stats, model.meshCheck)
+    const part = selectedPart === 'assembly' ? null : (model.parts || []).find((item) => item.id === selectedPart)
+    const url = part
+      ? `/api/public/${token}/model?part=${encodeURIComponent(part.id)}`
+      : model.fileUrl
+    setModel(
+      url,
+      part ? `${model.name} · ${part.name}` : model.name,
+      part?.stats || model.stats,
+      part?.meshCheck || model.meshCheck,
+    )
     return () => {
       clearModel()
       clearMeasurements()
@@ -92,6 +115,11 @@ export default function PublicViewer() {
       setIsExporting(false)
       setClippingEnabled(false)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model?.fileUrl, selectedPart, token])
+
+  useEffect(() => {
+    if (model) setSmoothing(model.smoothing !== false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [model?.fileUrl])
 
@@ -101,12 +129,12 @@ export default function PublicViewer() {
     return () => clearTimeout(timer)
   }, [toast])
 
-  const annotations = useMemo(() => comments, [comments])
+  const annotations = activeComments
 
   const saveComment = async ({ text, sketch, point }) => {
     setSavingComment(true)
     try {
-      const result = await api.publicComment(token, { text, sketch, point })
+      const result = await api.publicComment(token, { text, sketch, point, partId: selectedPart })
       setComments((prev) => [...prev, result.comment])
       setCommentOpen(false)
       setCommentPoint(null)
@@ -124,7 +152,8 @@ export default function PublicViewer() {
   const downloadModel = async ({ shrinkPct }) => {
     setDownloading(true)
     try {
-      const response = await fetch(`/api/public/${token}/model`, {
+      const partQuery = selectedPart === 'assembly' ? '' : `?part=${encodeURIComponent(selectedPart)}`
+      const response = await fetch(`/api/public/${token}/model${partQuery}`, {
         credentials: 'include',
         headers: { 'x-visitor-id': getVisitorId() },
       })
@@ -133,8 +162,12 @@ export default function PublicViewer() {
       const geometry = new STLLoader().parse(buffer)
       const factor = shrinkFactor(shrinkPct)
       const suffix = shrinkPct > 0 ? `_cast_${shrinkPct}pct` : ''
-      const base = (model.fileName || 'model.stl').replace(/\.stl$/i, '')
-      downloadSTL(geometry, factor, `${base}${suffix}.stl`)
+      const sourceName = activePart?.fileName || model.fileName || 'model.stl'
+      const partSuffix = activePart
+        ? `_${activePart.name.replace(/[\\/:*?"<>|«»]/g, '').trim().replace(/\s+/g, '_')}`
+        : ''
+      const base = sourceName.replace(/\.stl$/i, '')
+      downloadSTL(geometry, factor, `${base}${partSuffix}${suffix}.stl`)
       await api.publicEvent(token, { type: 'download-model', shrinkPct }).catch(() => {})
       setDownload({ open: false, kind: 'model' })
       setToast('Модель скачана')
@@ -226,7 +259,7 @@ export default function PublicViewer() {
           <div className="min-w-0">
             <div className="text-sm font-semibold text-white truncate max-w-[40vw] md:max-w-[380px]">{model.name}</div>
             <div className="text-[10px] text-muted truncate">
-              {model.ownerName ? `Дизайнер: ${model.ownerName}` : 'Просмотр модели'}
+              {activePartName ? `Деталь: ${activePartName}` : model.ownerName ? `Дизайнер: ${model.ownerName}` : 'Просмотр модели'}
             </div>
           </div>
         </div>
@@ -274,10 +307,12 @@ export default function PublicViewer() {
             onAnnotationClick={(point) => { setCommentPoint(point); setCommentOpen(true) }}
             onSelectAnnotation={(comment) => { setSelectedComment(comment); setTab('comments'); setPanelOpen(true) }}
           />
-          <ViewerDock
-            canComment
-            onOpenComments={() => { setTab('comments'); setPanelOpen(true) }}
+          <PartSwitcher
+            parts={parts}
+            active={selectedPart}
+            onChange={(partId) => { setSelectedPart(partId); setSelectedComment(null) }}
           />
+          <ViewerDock canComment />
           <div className="absolute top-4 left-4 z-10 pointer-events-none">
             <div className="bg-panel/80 backdrop-blur border border-border rounded-lg px-3 py-1.5 text-[10px] text-muted">
               {visitorLabel || 'Гость'} · правки точками на модели
@@ -286,12 +321,17 @@ export default function PublicViewer() {
         </div>
 
         <aside className="hidden lg:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
-          <PanelTabs tab={tab} setTab={setTab} commentsCount={comments.length} />
+          <PanelTabs tab={tab} setTab={setTab} commentsCount={activeComments.length} />
           <div className="flex-1 min-h-0 overflow-y-auto">
             {tab === 'info' && (
               <ModelInfoPanel
                 model={model}
                 material={activeMaterial}
+                stats={activeStats}
+                meshCheck={activeMesh}
+                partName={activePartName}
+                smoothing={smoothing}
+                onToggleSmoothing={(value) => setSmoothing(value)}
                 onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                 onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
               />
@@ -325,12 +365,17 @@ export default function PublicViewer() {
                 <CloseIcon className="w-5 h-5" />
               </button>
             </div>
-            <PanelTabs tab={tab} setTab={setTab} commentsCount={comments.length} />
+            <PanelTabs tab={tab} setTab={setTab} commentsCount={activeComments.length} />
             <div className="flex-1 min-h-0 overflow-y-auto">
               {tab === 'info' && (
                 <ModelInfoPanel
                   model={model}
                   material={activeMaterial}
+                  stats={activeStats}
+                  meshCheck={activeMesh}
+                  partName={activePartName}
+                  smoothing={smoothing}
+                  onToggleSmoothing={(value) => setSmoothing(value)}
                   onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                   onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
                 />
@@ -353,7 +398,7 @@ export default function PublicViewer() {
         onClose={() => setDownload({ open: false, kind: download.kind })}
         onConfirm={download.kind === 'card' ? downloadCard : downloadModel}
         material={activeMaterial}
-        stats={model.stats}
+        stats={activeStats}
         kind={download.kind}
         busy={downloading}
       />

@@ -217,12 +217,13 @@ export default function Library() {
                 ) : (
                   <CubeIcon className="w-14 h-14 text-border" />
                 )}
-                <div className="absolute top-2.5 left-2.5 flex gap-1.5">
+                <div className="absolute top-2.5 left-2.5 flex flex-wrap gap-1.5">
                   {model.counts.comments > 0 && (
                     <Badge tone="danger">
                       {model.counts.comments} {plural(model.counts.comments, ['правка', 'правки', 'правок'])}
                     </Badge>
                   )}
+                  {model.partsCount > 0 && <Badge tone="silver">{model.partsCount} дет.</Badge>}
                   {model.shareRevokedAt && <Badge>ссылка отозвана</Badge>}
                 </div>
               </button>

@@ -3,16 +3,34 @@ import { formatBytes, formatDate } from '../../api'
 import { Badge } from '../ui/Bits'
 import { CubeIcon, RulerIcon, MessageIcon } from '../ui/icons'
 
-export default function ModelInfoPanel({ model, material, onDownloadModel, onDownloadCard }) {
+export default function ModelInfoPanel({
+  model,
+  material,
+  stats,
+  meshCheck,
+  smoothing,
+  onToggleSmoothing,
+  partName,
+  onDownloadModel,
+  onDownloadCard,
+}) {
   if (!model?.stats) return null
-  const weight = calculateWeight(model.stats.volume, material?.density || 10.4)
+  const displayStats = stats || model.stats
+  const displayMesh = meshCheck || model.meshCheck
+  const weight = calculateWeight(displayStats.volume, material?.density || 10.4)
   const factor = shrinkFactor(material?.shrinkage || 0)
 
   return (
     <div className="p-4 space-y-4">
+      {partName && (
+        <div className="text-[11px] text-silver bg-panelLight/50 border border-border rounded-lg px-3 py-2">
+          Деталь: <span className="font-semibold">{partName}</span>
+        </div>
+      )}
+
       <div className="bg-panelLight border border-border rounded-xl p-4 relative overflow-hidden">
         <div className="absolute left-0 top-0 bottom-0 w-1 bg-silver" />
-        <div className="text-[10px] text-muted uppercase tracking-wider">Вес изделия</div>
+        <div className="text-[10px] text-muted uppercase tracking-wider">{partName ? 'Вес детали' : 'Вес изделия'}</div>
         <div className="flex items-baseline gap-1.5 mt-1">
           <span className="text-3xl font-bold text-white">{weight.toFixed(2)}</span>
           <span className="text-silver text-sm">г</span>
@@ -26,16 +44,35 @@ export default function ModelInfoPanel({ model, material, onDownloadModel, onDow
         </div>
       </div>
 
+      <div className="flex items-center justify-between gap-3 bg-panelLight/40 border border-border rounded-xl px-3 py-2.5">
+        <div>
+          <div className="text-xs font-medium text-text">Сглаживание граней</div>
+          <div className="text-[10px] text-muted mt-0.5">Для сборки и всех деталей</div>
+        </div>
+        <button
+          type="button"
+          onClick={() => onToggleSmoothing?.(!smoothing)}
+          disabled={!onToggleSmoothing}
+          className={`h-8 px-3 rounded-lg text-[11px] font-semibold border transition-colors ${
+            smoothing
+              ? 'bg-silver text-bg border-silver'
+              : 'bg-bg text-silver border-border hover:border-silver/50'
+          } disabled:opacity-50`}
+        >
+          {smoothing ? 'Гладко' : 'Грани'}
+        </button>
+      </div>
+
       <div>
         <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Геометрия</div>
         <div className="space-y-0.5 text-xs">
-          <Row label="Объём" value={`${model.stats.volume.toFixed(2)} мм³`} />
+          <Row label="Объём" value={`${displayStats.volume.toFixed(2)} мм³`} />
           <Row
             label="Габариты"
-            value={`${model.stats.bbox.x.toFixed(1)} × ${model.stats.bbox.y.toFixed(1)} × ${model.stats.bbox.z.toFixed(1)} мм`}
+            value={`${displayStats.bbox.x.toFixed(1)} × ${displayStats.bbox.y.toFixed(1)} × ${displayStats.bbox.z.toFixed(1)} мм`}
           />
-          <Row label="Полигоны" value={model.stats.polygons.toLocaleString('ru-RU')} />
-          <Row label="Под литьё" value={`${(model.stats.bbox.x * factor).toFixed(1)} × ${(model.stats.bbox.y * factor).toFixed(1)} × ${(model.stats.bbox.z * factor).toFixed(1)} мм`} />
+          <Row label="Полигоны" value={displayStats.polygons.toLocaleString('ru-RU')} />
+          <Row label="Под литьё" value={`${(displayStats.bbox.x * factor).toFixed(1)} × ${(displayStats.bbox.y * factor).toFixed(1)} × ${(displayStats.bbox.z * factor).toFixed(1)} мм`} />
         </div>
       </div>
 
@@ -43,9 +80,9 @@ export default function ModelInfoPanel({ model, material, onDownloadModel, onDow
         <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Целостность</div>
         <Row
           label="Сетка"
-          value={model.meshCheck?.isWatertight ? 'Герметична' : `${model.meshCheck?.openEdges || 0} дыр`}
-          color={model.meshCheck?.isWatertight ? 'text-white' : 'text-danger'}
-          badge={model.meshCheck?.isWatertight ? 'OK' : 'WARN'}
+          value={displayMesh?.isWatertight ? 'Герметична' : `${displayMesh?.openEdges || 0} дыр`}
+          color={displayMesh?.isWatertight ? 'text-white' : 'text-danger'}
+          badge={displayMesh?.isWatertight ? 'OK' : 'WARN'}
         />
       </div>
 

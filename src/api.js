@@ -65,6 +65,7 @@ export const api = {
   getModel: (id) => request(`/api/models/${id}`),
   uploadModel: (payload) => request('/api/models', { method: 'POST', body: payload }),
   renameModel: (id, name) => request(`/api/models/${id}`, { method: 'PATCH', body: { name } }),
+  updateModel: (id, patch) => request(`/api/models/${id}`, { method: 'PATCH', body: patch }),
   deleteModel: (id) => request(`/api/models/${id}`, { method: 'DELETE' }),
   shareModel: (id) => request(`/api/models/${id}/share`, { method: 'POST' }),
   revokeShare: (id) => request(`/api/models/${id}/share/revoke`, { method: 'POST' }),
