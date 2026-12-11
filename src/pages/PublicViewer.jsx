@@ -32,8 +32,6 @@ export default function PublicViewer() {
   const setIsExporting = useStore((s) => s.setIsExporting)
   const setExportShrink = useStore((s) => s.setExportShrink)
   const setClippingEnabled = useStore((s) => s.setClippingEnabled)
-  const setSmoothing = useStore((s) => s.setSmoothing)
-  const smoothing = useStore((s) => s.smoothing)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
   const materials = useStore((s) => s.materials)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
@@ -117,11 +115,6 @@ export default function PublicViewer() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [model?.fileUrl, selectedPart, token])
-
-  useEffect(() => {
-    if (model) setSmoothing(model.smoothing !== false)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model?.fileUrl])
 
   useEffect(() => {
     if (!toast) return
@@ -330,8 +323,6 @@ export default function PublicViewer() {
                 stats={activeStats}
                 meshCheck={activeMesh}
                 partName={activePartName}
-                smoothing={smoothing}
-                onToggleSmoothing={(value) => setSmoothing(value)}
                 onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                 onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
               />
@@ -374,8 +365,6 @@ export default function PublicViewer() {
                   stats={activeStats}
                   meshCheck={activeMesh}
                   partName={activePartName}
-                  smoothing={smoothing}
-                  onToggleSmoothing={(value) => setSmoothing(value)}
                   onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                   onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
                 />

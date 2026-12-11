@@ -2,8 +2,8 @@ import { useState, useMemo, useEffect, useCallback } from 'react'
 import { Canvas, useThree, useLoader } from '@react-three/fiber'
 import { OrbitControls, Center, Environment, Html, GizmoHelper, GizmoViewport } from '@react-three/drei'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
-import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import * as THREE from 'three'
+import { applyAutoSmoothNormals } from '../smoothing'
 import { useStore } from '../store'
 import { analyzeGeometry, checkMesh } from '../utils'
 import ExportDrawing from './ExportDrawing'
@@ -192,7 +192,6 @@ function ModelViewer({
   const measureStart = useStore((s) => s.measureStart)
   const setMeasureStart = useStore((s) => s.setMeasureStart)
   const addMeasurement = useStore((s) => s.addMeasurement)
-  const smoothing = useStore((s) => s.smoothing)
 
   const isValid = geometry && geometry.attributes?.position?.count > 0
 
@@ -203,14 +202,10 @@ function ModelViewer({
     const bb = g.boundingBox
     if (!bb) return g
     g.translate(-(bb.min.x + bb.max.x) / 2, -(bb.min.y + bb.max.y) / 2, -(bb.min.z + bb.max.z) / 2)
-    if (smoothing) {
-      const smoothed = toCreasedNormals(g, THREE.MathUtils.degToRad(35))
-      smoothed.computeBoundingBox()
-      return smoothed
-    }
-    g.computeVertexNormals()
-    return g
-  }, [geometry, isValid, smoothing])
+    const smoothed = applyAutoSmoothNormals(g)
+    smoothed.computeBoundingBox()
+    return smoothed
+  }, [geometry, isValid])
 
   const markerRadius = useMemo(() => {
     if (!centered?.boundingBox) return 0.25

@@ -7,9 +7,7 @@ import { UploadIcon, PlusIcon, TrashIcon } from './ui/icons'
 
 export default function UploadModal({ open, onClose, onUploaded }) {
   const [prepared, setPrepared] = useState(null)
-  const [pendingFile, setPendingFile] = useState(null)
   const [parts, setParts] = useState([])
-  const [smoothing, setSmoothing] = useState(true)
   const [busy, setBusy] = useState(false)
   const [partsBusy, setPartsBusy] = useState(false)
   const [phase, setPhase] = useState('')
@@ -21,9 +19,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
   useEffect(() => {
     if (!open) {
       setPrepared(null)
-      setPendingFile(null)
       setParts([])
-      setSmoothing(true)
       setBusy(false)
       setPartsBusy(false)
       setPhase('')
@@ -38,31 +34,11 @@ export default function UploadModal({ open, onClose, onUploaded }) {
     setBusy(true)
     setPhase('Читаем сборку и считаем объём…')
     try {
-      const data = await prepareModelUpload(file, { smoothing, withThumbnail: true })
-      setPendingFile(file)
+      const data = await prepareModelUpload(file, { withThumbnail: true })
       setPrepared(data)
     } catch (err) {
       setError(err.message || 'Не удалось прочитать STL')
       setPrepared(null)
-      setPendingFile(null)
-    } finally {
-      setBusy(false)
-      setPhase('')
-    }
-  }
-
-  const changeSmoothing = async (value) => {
-    setSmoothing(value)
-    if (!prepared || !pendingFile) return
-    setBusy(true)
-    setPhase('Обновляем превью…')
-    setError('')
-    try {
-      const data = await prepareModelUpload(pendingFile, { smoothing: value, withThumbnail: true })
-      data.name = prepared.name
-      setPrepared(data)
-    } catch (err) {
-      setError(err.message || 'Не удалось обновить превью')
     } finally {
       setBusy(false)
       setPhase('')
@@ -77,7 +53,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
     try {
       const added = []
       for (const file of list) {
-        const data = await prepareModelUpload(file, { smoothing, withThumbnail: false })
+        const data = await prepareModelUpload(file, { withThumbnail: false })
         added.push({
           name: data.name,
           fileName: data.fileName,
@@ -107,7 +83,6 @@ export default function UploadModal({ open, onClose, onUploaded }) {
         thumbnail: prepared.thumbnail,
         stats: prepared.stats,
         meshCheck: prepared.meshCheck,
-        smoothing,
         parts,
       }
       const data = await api.uploadModel(payload)
@@ -121,27 +96,15 @@ export default function UploadModal({ open, onClose, onUploaded }) {
     }
   }
 
-  const smoothingSwitch = (
-    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-panelLight/40 border border-border rounded-xl p-3">
+  const smoothingNote = (
+    <div className="flex items-start gap-3 bg-panelLight/40 border border-border rounded-xl p-3">
+      <div className="w-2 h-2 rounded-full bg-silver mt-1.5 shrink-0" />
       <div>
-        <div className="text-xs font-semibold text-text">Отображение граней</div>
-        <div className="text-[11px] text-muted mt-0.5">Применяется ко всей сборке и всем деталям сразу</div>
-      </div>
-      <div className="flex items-center gap-0.5 bg-bg p-0.5 rounded-lg border border-border shrink-0">
-        <button
-          type="button"
-          onClick={() => changeSmoothing(true)}
-          className={`px-3 h-8 rounded-md text-[11px] transition-colors ${smoothing ? 'bg-silver text-bg font-semibold' : 'text-muted hover:text-silver'}`}
-        >
-          Сглаживание
-        </button>
-        <button
-          type="button"
-          onClick={() => changeSmoothing(false)}
-          className={`px-3 h-8 rounded-md text-[11px] transition-colors ${!smoothing ? 'bg-silver text-bg font-semibold' : 'text-muted hover:text-silver'}`}
-        >
-          Острые грани
-        </button>
+        <div className="text-xs font-semibold text-text">Сглаживание автоматическое</div>
+        <div className="text-[11px] text-muted mt-0.5 leading-relaxed">
+          По углу между гранями: сфера и кольцо будут плавными, камни, коробка и другие
+          острые рёбра останутся гранёными. Для всей сборки и деталей сразу.
+        </div>
       </div>
     </div>
   )
@@ -176,7 +139,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
       }
     >
       <div className="space-y-4">
-        {smoothingSwitch}
+        {smoothingNote}
 
         {!prepared && (
           <div
@@ -245,7 +208,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
               </div>
               <button
                 type="button"
-                onClick={() => { setPrepared(null); setPendingFile(null); setParts([]); setError('') }}
+                onClick={() => { setPrepared(null); setParts([]); setError('') }}
                 className="text-[11px] text-muted hover:text-silver underline underline-offset-2 transition-colors"
               >
                 Выбрать другую сборку

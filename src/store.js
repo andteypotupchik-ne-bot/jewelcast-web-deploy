@@ -27,9 +27,6 @@ export const useStore = create((set) => ({
   viewMode: 'solid',
   setViewMode: (mode) => set({ viewMode: mode }),
 
-  smoothing: true,
-  setSmoothing: (value) => set({ smoothing: Boolean(value) }),
-
   activeTool: 'select',
   setActiveTool: (tool) => set({ activeTool: tool }),
   

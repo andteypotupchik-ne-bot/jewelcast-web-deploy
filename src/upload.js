@@ -12,7 +12,7 @@ function readAsDataUrl(file) {
 }
 
 export async function prepareModelUpload(file, options = {}) {
-  const { smoothing = true, withThumbnail = true } = options
+  const { withThumbnail = true } = options
   if (!file) throw new Error('Файл не выбран')
   if (!file.name.toLowerCase().endsWith('.stl')) throw new Error('Поддерживаются только STL-файлы')
   if (file.size > 150 * 1024 * 1024) throw new Error('Файл больше 150 МБ')
@@ -24,7 +24,7 @@ export async function prepareModelUpload(file, options = {}) {
 
   const stats = analyzeGeometry(geometry)
   const meshCheck = checkMesh(geometry)
-  const thumbnail = withThumbnail ? makeThumbnail(geometry, '#C0C5CE', smoothing) : null
+  const thumbnail = withThumbnail ? makeThumbnail(geometry, '#C0C5CE') : null
   const dataUrl = await readAsDataUrl(file)
   const dataBase64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
 
@@ -37,6 +37,5 @@ export async function prepareModelUpload(file, options = {}) {
     thumbnail,
     stats,
     meshCheck,
-    smoothing,
   }
 }

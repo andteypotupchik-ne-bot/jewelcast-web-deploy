@@ -37,8 +37,6 @@ export default function ModelWorkspace() {
   const setIsExporting = useStore((s) => s.setIsExporting)
   const setExportShrink = useStore((s) => s.setExportShrink)
   const setClippingEnabled = useStore((s) => s.setClippingEnabled)
-  const setSmoothing = useStore((s) => s.setSmoothing)
-  const smoothing = useStore((s) => s.smoothing)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
   const materials = useStore((s) => s.materials)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
@@ -123,11 +121,6 @@ export default function ModelWorkspace() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [model?.id, selectedPart])
 
-  useEffect(() => {
-    if (model) setSmoothing(model.smoothing !== false)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model?.id])
-
   const annotations = activeComments
 
   const openShare = async () => {
@@ -174,19 +167,6 @@ export default function ModelWorkspace() {
       setError(err.message || 'Не удалось обновить правку')
     } finally {
       setBusyCommentId('')
-    }
-  }
-
-  const toggleSmoothing = async (value) => {
-    const previous = smoothing
-    setSmoothing(value)
-    setData((prev) => prev && { ...prev, model: { ...prev.model, smoothing: value } })
-    try {
-      await api.updateModel(model.id, { smoothing: value })
-    } catch (err) {
-      setSmoothing(previous)
-      setData((prev) => prev && { ...prev, model: { ...prev.model, smoothing: previous } })
-      setError(err.message || 'Не удалось сохранить настройку')
     }
   }
 
@@ -347,8 +327,6 @@ export default function ModelWorkspace() {
                 stats={activeStats}
                 meshCheck={activeMesh}
                 partName={activePartName}
-                smoothing={smoothing}
-                onToggleSmoothing={toggleSmoothing}
                 onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                 onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
               />
@@ -399,8 +377,6 @@ export default function ModelWorkspace() {
                   stats={activeStats}
                   meshCheck={activeMesh}
                   partName={activePartName}
-                  smoothing={smoothing}
-                  onToggleSmoothing={toggleSmoothing}
                   onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                   onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
                 />

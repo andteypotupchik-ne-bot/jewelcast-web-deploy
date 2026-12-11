@@ -8,8 +8,6 @@ export default function ModelInfoPanel({
   material,
   stats,
   meshCheck,
-  smoothing,
-  onToggleSmoothing,
   partName,
   onDownloadModel,
   onDownloadCard,
@@ -42,25 +40,6 @@ export default function ModelInfoPanel({
           </span>
           <span className="text-silver">усадка ~{material?.shrinkage}%</span>
         </div>
-      </div>
-
-      <div className="flex items-center justify-between gap-3 bg-panelLight/40 border border-border rounded-xl px-3 py-2.5">
-        <div>
-          <div className="text-xs font-medium text-text">Сглаживание граней</div>
-          <div className="text-[10px] text-muted mt-0.5">Для сборки и всех деталей</div>
-        </div>
-        <button
-          type="button"
-          onClick={() => onToggleSmoothing?.(!smoothing)}
-          disabled={!onToggleSmoothing}
-          className={`h-8 px-3 rounded-lg text-[11px] font-semibold border transition-colors ${
-            smoothing
-              ? 'bg-silver text-bg border-silver'
-              : 'bg-bg text-silver border-border hover:border-silver/50'
-          } disabled:opacity-50`}
-        >
-          {smoothing ? 'Гладко' : 'Грани'}
-        </button>
       </div>
 
       <div>
