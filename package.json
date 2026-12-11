@@ -21,6 +21,7 @@
     "@react-three/fiber": "^9.8.2",
     "autoprefixer": "^10.6.1",
     "express": "^5.3.0",
+    "pg": "^8.23.1",
     "postcss": "^8.5.31",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

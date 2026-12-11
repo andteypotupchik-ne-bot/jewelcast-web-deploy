@@ -3,7 +3,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { db, save, saveSoon, publicUser, UPLOAD_DIR } from './db.js'
+import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave } from './db.js'
+import { initPostgres } from './pg.js'
+import { saveUploadFile, ensureLocalFile } from './files.js'
 import { seedDemo } from './seed.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -127,9 +129,9 @@ function resolveModelFile(model, rawPartId) {
   if (partId && partId !== 'assembly') {
     const part = (model.parts || []).find((p) => p.id === partId)
     if (!part) return null
-    return { file: path.join(UPLOAD_DIR, part.storedName), fileName: part.fileName, part }
+    return { storedName: part.storedName, fileName: part.fileName, part }
   }
-  return { file: path.join(UPLOAD_DIR, model.storedName), fileName: model.fileName, part: null }
+  return { storedName: model.storedName, fileName: model.fileName, part: null }
 }
 
 function resolvePartId(model, value) {
@@ -302,7 +304,7 @@ app.get('/api/models', requireUser, (req, res) => {
   res.json({ models: models.map((m) => publicModel(m, req.user)), totals })
 })
 
-app.post('/api/models', requireUser, (req, res) => {
+app.post('/api/models', requireUser, async (req, res) => {
   const { name, fileName, dataBase64, thumbnail, stats, meshCheck, smoothing, parts } = req.body || {}
   const cleanName = String(name || fileName || 'Без названия').trim().slice(0, 160)
   const cleanFileName = String(fileName || 'model.stl').replace(/[\\/:*?"<>|]/g, '_').slice(0, 200)
@@ -319,7 +321,7 @@ app.post('/api/models', requireUser, (req, res) => {
   }
   const id = crypto.randomUUID()
   const storedName = `${id}.stl`
-  fs.writeFileSync(path.join(UPLOAD_DIR, storedName), buffer)
+  await saveUploadFile(storedName, buffer)
 
   const savedParts = []
   let totalSize = buffer.length
@@ -334,7 +336,7 @@ app.post('/api/models', requireUser, (req, res) => {
     }
     const partId = crypto.randomUUID()
     const partStoredName = `${id}-part-${partId}.stl`
-    fs.writeFileSync(path.join(UPLOAD_DIR, partStoredName), partBuffer)
+    await saveUploadFile(partStoredName, partBuffer)
     const partFileName = String(part.fileName || `part-${index + 1}.stl`).replace(/[\\/:*?"<>|]/g, '_').slice(0, 200)
     const partName = String(part.name || partFileName.replace(/\.stl$/i, '') || `Деталь ${index + 1}`).trim().slice(0, 160)
     savedParts.push({
@@ -381,6 +383,7 @@ app.post('/api/models', requireUser, (req, res) => {
   }
   db.models.push(model)
   save()
+  await flushRemoteSave()
   res.json({ model: publicModel(model, req.user) })
 })
 
@@ -431,15 +434,16 @@ app.delete('/api/models/:id', requireUser, (req, res) => {
   res.json({ ok: true })
 })
 
-app.get('/api/models/:id/model', requireUser, (req, res) => {
+app.get('/api/models/:id/model', requireUser, async (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
   const resolved = resolveModelFile(model, req.query.part)
   if (!resolved) return res.status(404).json({ error: 'part_not_found' })
-  if (!fs.existsSync(resolved.file)) return res.status(404).json({ error: 'file_missing' })
+  const localFile = await ensureLocalFile(resolved.storedName)
+  if (!localFile) return res.status(404).json({ error: 'file_missing' })
   res.setHeader('Content-Type', 'model/stl')
   res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(resolved.fileName || 'model.stl')}"`)
-  res.sendFile(resolved.file)
+  res.sendFile(localFile)
 })
 
 app.post('/api/models/:id/share', requireUser, (req, res) => {
@@ -545,20 +549,21 @@ app.get('/api/public/:token', (req, res) => {
   })
 })
 
-app.get('/api/public/:token/model', (req, res) => {
+app.get('/api/public/:token/model', async (req, res) => {
   const model = findModelByToken(req.params.token)
   if (!isLinkAlive(model)) return res.status(404).json({ error: 'not_found' })
   const visitorId = String(req.headers['x-visitor-id'] || req.query.vid || '').slice(0, 100)
   if (visitorId && model.deletedFor?.[visitorId]) return res.status(410).json({ error: 'deleted_for_visitor' })
   const resolved = resolveModelFile(model, req.query.part)
   if (!resolved) return res.status(404).json({ error: 'part_not_found' })
-  if (!fs.existsSync(resolved.file)) return res.status(404).json({ error: 'file_missing' })
+  const localFile = await ensureLocalFile(resolved.storedName)
+  if (!localFile) return res.status(404).json({ error: 'file_missing' })
   const asDownload = req.query.download === '1'
   res.setHeader('Content-Type', 'model/stl')
   if (asDownload) {
     res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(resolved.fileName || 'model.stl')}"`)
   }
-  res.sendFile(resolved.file)
+  res.sendFile(localFile)
 })
 
 app.post('/api/public/:token/events', (req, res) => {
@@ -655,7 +660,10 @@ app.use((error, req, res, next) => {
   })
 })
 
-seedDemo()
+await initPostgres()
+await hydrateFromPostgres()
+await seedDemo()
+await flushRemoteSave()
 
 app.listen(PORT, HOST, () => {
   console.log(`JewelCast API: http://${HOST}:${PORT}`)

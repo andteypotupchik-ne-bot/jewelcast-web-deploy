@@ -2,14 +2,15 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { db, save, UPLOAD_DIR } from './db.js'
+import { db, save } from './db.js'
+import { saveUploadFile } from './files.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(__dirname, '..')
 const DEMO_EMAIL = 'demo@jewelcast.local'
 const DEMO_PASSWORD = 'jewelcast'
 
-export function seedDemo() {
+export async function seedDemo() {
   if (db.users.length > 0) {
     const demo = db.models.find((m) => m.shareToken === 'demo-link')
     if (demo) {
@@ -47,7 +48,7 @@ export function seedDemo() {
 
   const id = 'demo-model'
   const storedName = 'demo-model.stl'
-  fs.copyFileSync(source, path.join(UPLOAD_DIR, storedName))
+  await saveUploadFile(storedName, fs.readFileSync(source))
   db.models.push({
     id,
     ownerId: user.id,

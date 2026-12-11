@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isPgReady, loadState, saveState } from './pg.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const DATA_DIR = path.join(__dirname, 'data')
@@ -31,17 +32,68 @@ function load() {
 
 export const db = load()
 
+function applyState(state) {
+  if (!state || typeof state !== 'object') return false
+  db.users = Array.isArray(state.users) ? state.users : []
+  db.sessions = state.sessions && typeof state.sessions === 'object' ? state.sessions : {}
+  db.models = Array.isArray(state.models) ? state.models : []
+  return true
+}
+
+export async function hydrateFromPostgres() {
+  if (!isPgReady()) return false
+  try {
+    const state = await loadState()
+    if (!state) {
+      applyState(EMPTY_DB)
+      console.log('Postgres: сохранённого состояния нет, будет создана демо-база')
+      return false
+    }
+    applyState(state)
+    console.log(`Postgres: загружено состояние — ${db.models.length} моделей, ${db.users.length} пользователей`)
+    return true
+  } catch (error) {
+    console.error('Не удалось загрузить состояние из Postgres:', error.message)
+    return false
+  }
+}
+
 let saveTimer = null
+let remoteTimer = null
+let remoteQueue = Promise.resolve()
+
 export function save() {
   ensureDirs()
   const tmp = `${DB_FILE}.tmp`
   fs.writeFileSync(tmp, JSON.stringify(db, null, 2))
   fs.renameSync(tmp, DB_FILE)
+  scheduleRemoteSave()
 }
 
 export function saveSoon() {
   clearTimeout(saveTimer)
   saveTimer = setTimeout(save, 150)
+}
+
+function scheduleRemoteSave() {
+  if (!isPgReady()) return
+  clearTimeout(remoteTimer)
+  remoteTimer = setTimeout(() => {
+    const snapshot = JSON.parse(JSON.stringify(db))
+    remoteQueue = remoteQueue
+      .then(() => saveState(snapshot))
+      .catch((error) => console.error('Postgres save failed:', error.message))
+  }, 400)
+}
+
+export async function flushRemoteSave() {
+  if (!isPgReady()) return
+  clearTimeout(remoteTimer)
+  const snapshot = JSON.parse(JSON.stringify(db))
+  remoteQueue = remoteQueue
+    .then(() => saveState(snapshot))
+    .catch((error) => console.error('Postgres flush failed:', error.message))
+  await remoteQueue
 }
 
 export function publicUser(user) {
