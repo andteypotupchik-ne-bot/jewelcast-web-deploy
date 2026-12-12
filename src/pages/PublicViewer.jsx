@@ -123,6 +123,7 @@ export default function PublicViewer() {
   }, [toast])
 
   const annotations = activeComments
+  const unresolvedCount = annotations.filter((comment) => !comment.resolved).length
 
   const saveComment = async ({ text, sketch, point }) => {
     setSavingComment(true)
@@ -286,9 +287,14 @@ export default function PublicViewer() {
           <button
             type="button"
             onClick={() => setPanelOpen(true)}
-            className="h-9 px-2.5 rounded-lg border border-border text-xs text-silver lg:hidden"
+            className="h-9 px-2.5 rounded-lg border border-border text-xs text-silver lg:hidden inline-flex items-center gap-1.5"
           >
             Панель
+            {unresolvedCount > 0 && (
+              <span className="min-w-[16px] h-4 px-1 rounded-full bg-danger text-white text-[9px] font-bold flex items-center justify-center">
+                {unresolvedCount}
+              </span>
+            )}
           </button>
         </div>
       </header>
@@ -307,14 +313,17 @@ export default function PublicViewer() {
           />
           <ViewerDock canComment />
           <div className="absolute top-4 left-4 z-10 pointer-events-none">
-            <div className="bg-panel/80 backdrop-blur border border-border rounded-lg px-3 py-1.5 text-[10px] text-muted">
-              {visitorLabel || 'Гость'} · правки точками на модели
+            <div className="bg-panel/80 backdrop-blur border border-border rounded-lg px-3 py-1.5 text-[10px] text-muted inline-flex items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+              <span className="text-silver/90 font-medium">{visitorLabel || 'Гость'}</span>
+              <span className="text-muted/60">·</span>
+              <span>правки точками на модели</span>
             </div>
           </div>
         </div>
 
         <aside className="hidden lg:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
-          <PanelTabs tab={tab} setTab={setTab} commentsCount={activeComments.length} />
+          <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} />
           <div className="flex-1 min-h-0 overflow-y-auto">
             {tab === 'info' && (
               <ModelInfoPanel
@@ -356,7 +365,7 @@ export default function PublicViewer() {
                 <CloseIcon className="w-5 h-5" />
               </button>
             </div>
-            <PanelTabs tab={tab} setTab={setTab} commentsCount={activeComments.length} />
+            <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} />
             <div className="flex-1 min-h-0 overflow-y-auto">
               {tab === 'info' && (
                 <ModelInfoPanel
@@ -428,20 +437,28 @@ export default function PublicViewer() {
         </p>
       </Modal>
 
-      {toast && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[80] text-xs text-silver bg-panel border border-border rounded-lg px-4 py-2 shadow-xl">
-          {toast}
+      {(toast || error) && (
+        <div className="fixed bottom-24 inset-x-0 z-[80] flex flex-col items-center gap-2 px-4 pointer-events-none">
+          {toast && (
+            <div className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg px-3.5 py-2 shadow-xl animate-fade-in inline-flex items-center gap-2">
+              <CheckIcon className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+              {toast}
+            </div>
+          )}
+          {error && (
+            <div className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-danger bg-panel border border-danger/40 rounded-lg pl-3.5 pr-2 py-2 shadow-xl animate-fade-in flex items-start gap-2">
+              <span className="flex-1 text-left leading-relaxed">{error}</span>
+              <button
+                type="button"
+                onClick={() => setError('')}
+                aria-label="Скрыть ошибку"
+                className="w-6 h-6 -mt-0.5 -mr-0.5 rounded-md text-danger/70 hover:text-danger hover:bg-danger/10 flex items-center justify-center transition-colors shrink-0"
+              >
+                <CloseIcon className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
-      )}
-
-      {error && (
-        <button
-          type="button"
-          onClick={() => setError('')}
-          className="fixed bottom-4 left-4 z-[80] max-w-sm text-left text-xs text-danger bg-panel border border-danger/40 rounded-lg px-3 py-2 shadow-xl"
-        >
-          {error}
-        </button>
       )}
     </div>
   )

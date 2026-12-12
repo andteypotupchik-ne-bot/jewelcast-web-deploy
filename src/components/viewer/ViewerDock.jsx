@@ -24,6 +24,7 @@ export default function ViewerDock({ canComment = false }) {
   const setActiveMaterial = useStore((s) => s.setActiveMaterial)
   const materials = useStore((s) => s.materials)
   const resetCamera = useStore((s) => s.resetCamera)
+  const measurements = useStore((s) => s.measurements)
 
   const [materialOpen, setMaterialOpen] = useState(false)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
@@ -105,15 +106,45 @@ export default function ViewerDock({ canComment = false }) {
     </div>
   )
 
+  const hint = activeTool === 'measure'
+    ? measurements.length > 0
+      ? `Замеров: ${measurements.length}. Кликните ещё две точки`
+      : 'Кликните две точки на модели'
+    : activeTool === 'comment'
+      ? 'Кликните по модели, чтобы оставить правку'
+      : ''
+
+  const hintBar = hint && !clippingEnabled && (
+    <div className="pointer-events-auto max-w-full bg-panel/90 backdrop-blur border border-border rounded-full pl-3 pr-2 py-1.5 text-[10px] text-silver shadow-xl flex items-center gap-2">
+      <span className="w-1.5 h-1.5 rounded-full bg-silver animate-pulse-soft shrink-0" />
+      <span className="truncate">{hint}</span>
+      {activeTool === 'measure' && measurements.length > 0 && (
+        <button
+          type="button"
+          onClick={clearMeasurements}
+          className="shrink-0 text-muted hover:text-white transition-colors underline underline-offset-2"
+        >
+          очистить
+        </button>
+      )}
+    </div>
+  )
+
   return (
     <div className="absolute bottom-3 md:bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-2 px-2 w-[calc(100%-16px)] max-w-[560px]">
       {clippingPanel}
+      {hintBar}
       {materialMenu}
 
       {/* Мобильная панель: крупные кнопки без лишних переключателей */}
       <div className="md:hidden w-full bg-panel/95 backdrop-blur border border-border rounded-2xl shadow-2xl px-2 py-2 flex items-center justify-between gap-1">
-        <button type="button" onClick={toggleMeasure} className={mobileToolClass(activeTool === 'measure')} title="Линейка">
+        <button type="button" onClick={toggleMeasure} className={`${mobileToolClass(activeTool === 'measure')} relative`} title="Линейка">
           <RulerIcon className="w-5 h-5" />
+          {measurements.length > 0 && (
+            <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-white text-[9px] font-bold flex items-center justify-center">
+              {measurements.length}
+            </span>
+          )}
         </button>
         {canComment && (
           <button type="button" onClick={toggleComment} className={mobileToolClass(activeTool === 'comment')} title="Правка на модели">
@@ -164,8 +195,13 @@ export default function ViewerDock({ canComment = false }) {
           </svg>
         </button>
 
-        <button type="button" onClick={toggleMeasure} className={toolClass(activeTool === 'measure')} title="Линейка">
+        <button type="button" onClick={toggleMeasure} className={`${toolClass(activeTool === 'measure')} relative`} title="Линейка">
           <RulerIcon className="w-4 h-4" />
+          {measurements.length > 0 && (
+            <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-white text-[9px] font-bold flex items-center justify-center">
+              {measurements.length}
+            </span>
+          )}
         </button>
 
         {canComment && (

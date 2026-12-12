@@ -35,6 +35,14 @@ export const EyeIcon = (props) => (
     <path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12Z" /><circle cx="12" cy="12" r="2.8" />
   </svg>
 )
+export const EyeOffIcon = (props) => (
+  <svg {...base} {...props}>
+    <path d="m3 3 18 18" />
+    <path d="M10.6 5.6A10.8 10.8 0 0 1 12 5.5c6.5 0 10 6.5 10 6.5a18 18 0 0 1-3.2 4.2" />
+    <path d="M6.1 6.1C3.5 8 2 12 2 12s3.5 6.5 10 6.5c1.7 0 3.2-.4 4.5-1.1" />
+    <path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" />
+  </svg>
+)
 export const DownloadIcon = (props) => (
   <svg {...base} {...props}>
     <path d="M12 4v12" /><path d="m7 11 5 5 5-5" /><path d="M5 20h14" />
@@ -82,6 +90,17 @@ export const ArrowLeftIcon = (props) => (
 )
 export const ChevronDownIcon = (props) => (
   <svg {...base} {...props}><path d="m6 9 6 6 6-6" /></svg>
+)
+export const SearchIcon = (props) => (
+  <svg {...base} {...props}>
+    <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
+  </svg>
+)
+export const SlidersIcon = (props) => (
+  <svg {...base} {...props}>
+    <path d="M4 6h10" /><path d="M18 6h2" /><path d="M4 12h4" /><path d="M12 12h8" />
+    <path d="M4 18h12" /><path d="M20 18h0" /><circle cx="16" cy="6" r="2" /><circle cx="10" cy="12" r="2" /><circle cx="18" cy="18" r="2" />
+  </svg>
 )
 export const ChartIcon = (props) => (
   <svg {...base} {...props}>

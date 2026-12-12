@@ -32,7 +32,7 @@ export const useStore = create((set) => ({
   
   measurements: [],
   addMeasurement: (m) => set((state) => ({ measurements: [...state.measurements, m] })),
-  clearMeasurements: () => set({ measurements: [] }),
+  clearMeasurements: () => set({ measurements: [], measureStart: null }),
 
   // Новые настройки для сечений
   // Новые настройки для сечений

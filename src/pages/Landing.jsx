@@ -3,6 +3,7 @@ import { Navigate, useNavigate } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import Logo from '../components/ui/Logo'
 import { Spinner } from '../components/ui/Bits'
+import { EyeIcon, EyeOffIcon } from '../components/ui/icons'
 
 const bullets = [
   {
@@ -66,7 +67,7 @@ export default function Landing() {
       <div className="relative max-w-6xl mx-auto px-5 md:px-8 py-6 md:py-10 flex flex-col min-h-screen">
         <header className="flex items-center justify-between">
           <Logo />
-          <div className="text-[11px] uppercase tracking-[0.2em] text-muted">Прототип сервиса литья</div>
+          <div className="text-[11px] uppercase tracking-[0.2em] text-muted">Сервис для ювелирных дизайнеров</div>
         </header>
 
         <main className="flex-1 grid lg:grid-cols-[1.15fr_0.85fr] gap-10 lg:gap-16 items-center py-10">
@@ -198,18 +199,33 @@ export default function Landing() {
 }
 
 function Field({ label, value, onChange, type = 'text', placeholder, autoComplete, required }) {
+  const [visible, setVisible] = useState(false)
+  const isPassword = type === 'password'
   return (
     <label className="block">
       <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">{label}</span>
-      <input
-        type={type}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        placeholder={placeholder}
-        autoComplete={autoComplete}
-        required={required}
-        className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition"
-      />
+      <div className="relative">
+        <input
+          type={isPassword && visible ? 'text' : type}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          placeholder={placeholder}
+          autoComplete={autoComplete}
+          required={required}
+          className={`w-full h-11 bg-bg border border-border rounded-lg px-3.5 ${isPassword ? 'pr-10' : ''} text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition`}
+        />
+        {isPassword && (
+          <button
+            type="button"
+            onClick={() => setVisible((current) => !current)}
+            aria-label={visible ? 'Скрыть пароль' : 'Показать пароль'}
+            title={visible ? 'Скрыть пароль' : 'Показать пароль'}
+            className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-md text-muted hover:text-silver hover:bg-panelLight flex items-center justify-center transition-colors"
+          >
+            {visible ? <EyeOffIcon className="w-4 h-4" /> : <EyeIcon className="w-4 h-4" />}
+          </button>
+        )}
+      </div>
     </label>
   )
 }
