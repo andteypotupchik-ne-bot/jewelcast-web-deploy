@@ -64,6 +64,15 @@ export default function PublicViewer() {
     () => comments.filter((comment) => (comment.partId || 'assembly') === selectedPart),
     [comments, selectedPart],
   )
+  const commentCounts = useMemo(() => {
+    const counts = {}
+    for (const comment of comments) {
+      if (comment.resolved) continue
+      const key = comment.partId || 'assembly'
+      counts[key] = (counts[key] || 0) + 1
+    }
+    return counts
+  }, [comments])
 
   const load = useCallback(async () => {
     try {
@@ -125,11 +134,18 @@ export default function PublicViewer() {
   const annotations = activeComments
   const unresolvedCount = annotations.filter((comment) => !comment.resolved).length
 
+  const startComment = () => {
+    setPanelOpen(false)
+    setTab('comments')
+    setActiveTool('comment')
+  }
+
   const saveComment = async ({ text, sketch, point }) => {
     setSavingComment(true)
     try {
       const result = await api.publicComment(token, { text, sketch, point, partId: selectedPart })
       setComments((prev) => [...prev, result.comment])
+      setSelectedComment(result.comment)
       setCommentOpen(false)
       setCommentPoint(null)
       setActiveTool('select')
@@ -303,12 +319,14 @@ export default function PublicViewer() {
         <div className="flex-1 flex flex-col min-w-0 relative">
           <Viewport
             annotations={annotations}
+            selectedAnnotationId={selectedComment?.id}
             onAnnotationClick={(point) => { setCommentPoint(point); setCommentOpen(true) }}
             onSelectAnnotation={(comment) => { setSelectedComment(comment); setTab('comments'); setPanelOpen(true) }}
           />
           <PartSwitcher
             parts={parts}
             active={selectedPart}
+            commentCounts={commentCounts}
             onChange={(partId) => { setSelectedPart(partId); setSelectedComment(null) }}
           />
           <ViewerDock canComment />
@@ -339,9 +357,14 @@ export default function PublicViewer() {
             {tab === 'comments' && (
               <CommentsPanel
                 comments={annotations}
+                allComments={comments}
+                activePartId={selectedPart}
+                activePartName={activePartName}
+                hasParts={parts.length > 0}
                 visitorLabel={visitorLabel}
                 selectedId={selectedComment?.id}
                 onSelect={setSelectedComment}
+                onStartComment={startComment}
               />
             )}
           </div>
@@ -360,7 +383,9 @@ export default function PublicViewer() {
           <button type="button" aria-label="Закрыть панель" className="absolute inset-0 bg-black/70" onClick={() => setPanelOpen(false)} />
           <div className="absolute right-0 top-0 h-full w-[min(92vw,380px)] bg-panel border-l border-border flex flex-col shadow-2xl">
             <div className="h-14 px-4 flex items-center justify-between border-b border-border shrink-0">
-              <span className="text-xs uppercase tracking-[0.16em] text-muted">Модель</span>
+              <span className="text-xs uppercase tracking-[0.16em] text-muted">
+                {tab === 'comments' ? 'Правки' : 'Модель'}
+              </span>
               <button type="button" onClick={() => setPanelOpen(false)} className="text-muted hover:text-white">
                 <CloseIcon className="w-5 h-5" />
               </button>
@@ -381,9 +406,14 @@ export default function PublicViewer() {
               {tab === 'comments' && (
                 <CommentsPanel
                   comments={annotations}
+                  allComments={comments}
+                  activePartId={selectedPart}
+                  activePartName={activePartName}
+                  hasParts={parts.length > 0}
                   visitorLabel={visitorLabel}
                   selectedId={selectedComment?.id}
                   onSelect={setSelectedComment}
+                  onStartComment={startComment}
                 />
               )}
             </div>
@@ -408,6 +438,8 @@ export default function PublicViewer() {
         point={commentPoint}
         saving={savingComment}
         title="Правка к модели"
+        partName={activePartName}
+        hasParts={parts.length > 0}
       />
 
       <Modal

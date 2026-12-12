@@ -13,6 +13,7 @@ export default function Viewport({
   annotations = [],
   onAnnotationClick = null,
   onSelectAnnotation = null,
+  selectedAnnotationId = null,
 }) {
   const modelUrl = useStore((s) => s.modelUrl)
   const viewMode = useStore((s) => s.viewMode)
@@ -116,6 +117,7 @@ export default function Viewport({
               annotations={annotations}
               onAnnotationClick={onAnnotationClick}
               onSelectAnnotation={onSelectAnnotation}
+              selectedAnnotationId={selectedAnnotationId}
             />
           ) : (
             <TestObject
@@ -183,6 +185,7 @@ function ModelViewer({
   annotations,
   onAnnotationClick,
   onSelectAnnotation,
+  selectedAnnotationId,
 }) {
   const geometry = useLoader(STLLoader, url)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
@@ -295,10 +298,11 @@ function ModelViewer({
 
       {annotations.map((annotation, index) => {
         const resolved = Boolean(annotation.resolved)
+        const selected = Boolean(selectedAnnotationId && annotation.id === selectedAnnotationId)
         const markerColor = resolved ? '#6b7280' : '#ff453a'
         const point = annotation.point || annotation
         return (
-          <group key={annotation.id || index} position={[point.x, point.y, point.z]}>
+          <group key={annotation.id || index} position={[point.x, point.y, point.z]} scale={selected ? 1.3 : 1}>
             <mesh
               onClick={(event) => {
                 event.stopPropagation()
@@ -309,7 +313,7 @@ function ModelViewer({
               <meshStandardMaterial
                 color={markerColor}
                 emissive={markerColor}
-                emissiveIntensity={resolved ? 0.15 : 0.55}
+                emissiveIntensity={selected ? 0.95 : resolved ? 0.15 : 0.55}
                 metalness={0.2}
                 roughness={0.35}
               />
@@ -325,7 +329,7 @@ function ModelViewer({
                   resolved
                     ? 'bg-panelLight text-muted border-border'
                     : 'bg-[#ff453a] text-white border-white/40'
-                }`}
+                } ${selected ? 'ring-2 ring-white/80 scale-110' : ''}`}
                 title={annotation.authorName ? `${annotation.authorName}: ${annotation.text || 'комментарий'}` : 'Комментарий'}
               >
                 {index + 1}

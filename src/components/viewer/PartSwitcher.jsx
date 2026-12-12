@@ -1,30 +1,44 @@
-export default function PartSwitcher({ parts = [], active = 'assembly', onChange, className = '' }) {
+export default function PartSwitcher({ parts = [], active = 'assembly', onChange, commentCounts = {}, className = '' }) {
   if (!parts.length) return null
+
+  const badge = (count) =>
+    count > 0 && (
+      <span className="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-white text-[9px] font-bold flex items-center justify-center border border-panel">
+        {count}
+      </span>
+    )
+
   return (
     <div className={`absolute z-20 left-1/2 -translate-x-1/2 top-16 md:top-4 max-w-[calc(100%-24px)] ${className}`}>
       <div className="bg-panel/95 backdrop-blur border border-border rounded-xl shadow-2xl px-1.5 py-1.5 flex items-center gap-1 overflow-x-auto">
         <button
           type="button"
           onClick={() => onChange?.('assembly')}
-          className={`h-8 px-3 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-colors ${
+          title={commentCounts.assembly ? `Активных правок: ${commentCounts.assembly}` : 'Вся сборка'}
+          className={`relative h-8 px-3 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-colors ${
             active === 'assembly' ? 'bg-silver text-bg' : 'text-muted hover:text-silver hover:bg-panelLight'
           }`}
         >
           Сборка
+          {badge(commentCounts.assembly || 0)}
         </button>
-        {parts.map((part, index) => (
-          <button
-            key={part.id || index}
-            type="button"
-            onClick={() => onChange?.(part.id)}
-            title={part.name}
-            className={`w-8 h-8 rounded-lg text-[11px] font-semibold shrink-0 transition-colors ${
-              active === part.id ? 'bg-silver text-bg' : 'text-muted hover:text-silver hover:bg-panelLight'
-            }`}
-          >
-            {index + 1}
-          </button>
-        ))}
+        {parts.map((part, index) => {
+          const count = commentCounts[part.id] || 0
+          return (
+            <button
+              key={part.id || index}
+              type="button"
+              onClick={() => onChange?.(part.id)}
+              title={`${part.name}${count ? ` · активных правок: ${count}` : ''}`}
+              className={`relative w-8 h-8 rounded-lg text-[11px] font-semibold shrink-0 transition-colors ${
+                active === part.id ? 'bg-silver text-bg' : 'text-muted hover:text-silver hover:bg-panelLight'
+              }`}
+            >
+              {index + 1}
+              {badge(count)}
+            </button>
+          )
+        })}
       </div>
     </div>
   )

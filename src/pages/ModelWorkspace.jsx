@@ -18,7 +18,7 @@ import { Badge, Spinner } from '../components/ui/Bits'
 import { downloadSTL, shrinkFactor } from '../utils'
 import {
   ArrowLeftIcon, LinkIcon, DownloadIcon, TrashIcon, MessageIcon, EyeIcon, ChartIcon,
-  CloseIcon, RulerIcon, HomeIcon,
+  CloseIcon, RulerIcon, HomeIcon, CheckIcon,
 } from '../components/ui/icons'
 
 const TABS = [
@@ -56,6 +56,7 @@ export default function ModelWorkspace() {
   const [savingComment, setSavingComment] = useState(false)
   const [selectedComment, setSelectedComment] = useState(null)
   const [busyCommentId, setBusyCommentId] = useState('')
+  const [toast, setToast] = useState('')
 
   const model = data?.model
   const parts = model?.parts || []
@@ -67,6 +68,15 @@ export default function ModelWorkspace() {
     () => (model?.comments || []).filter((comment) => (comment.partId || 'assembly') === selectedPart),
     [model?.comments, selectedPart],
   )
+  const commentCounts = useMemo(() => {
+    const counts = {}
+    for (const comment of model?.comments || []) {
+      if (comment.resolved) continue
+      const key = comment.partId || 'assembly'
+      counts[key] = (counts[key] || 0) + 1
+    }
+    return counts
+  }, [model?.comments])
 
   const load = useCallback(async () => {
     try {
@@ -90,6 +100,12 @@ export default function ModelWorkspace() {
     }, 20_000)
     return () => clearInterval(timer)
   }, [load])
+
+  useEffect(() => {
+    if (!toast) return
+    const timer = setTimeout(() => setToast(''), 3000)
+    return () => clearTimeout(timer)
+  }, [toast])
 
   useEffect(() => {
     setSelectedPart('assembly')
@@ -144,14 +160,24 @@ export default function ModelWorkspace() {
     setPanelOpen(true)
   }
 
+  const startComment = () => {
+    setPanelOpen(false)
+    setTab('comments')
+    setActiveTool('comment')
+  }
+
   const saveComment = async ({ text, sketch, point }) => {
     setSavingComment(true)
     try {
-      await api.addDesignerComment(model.id, { text, sketch, point, partId: selectedPart })
+      const result = await api.addDesignerComment(model.id, { text, sketch, point, partId: selectedPart })
       setCommentOpen(false)
       setCommentPoint(null)
       setActiveTool('select')
       await load()
+      if (result?.comment) setSelectedComment(result.comment)
+      setTab('comments')
+      setPanelOpen(true)
+      setToast('Правка добавлена — метка стоит на модели')
     } catch (err) {
       setError(err.message || 'Не удалось сохранить правку')
     } finally {
@@ -164,6 +190,7 @@ export default function ModelWorkspace() {
     try {
       await api.resolveComment(model.id, comment.id, !comment.resolved)
       await load()
+      setToast(comment.resolved ? 'Правка возвращена в работу' : 'Правка отмечена решённой')
     } catch (err) {
       setError(err.message || 'Не удалось обновить правку')
     } finally {
@@ -312,12 +339,14 @@ export default function ModelWorkspace() {
         <div className="flex-1 flex flex-col min-w-0 relative">
           <Viewport
             annotations={annotations}
+            selectedAnnotationId={selectedComment?.id}
             onAnnotationClick={(point) => { setCommentPoint(point); setCommentOpen(true) }}
             onSelectAnnotation={handleSelectComment}
           />
           <PartSwitcher
             parts={parts}
             active={selectedPart}
+            commentCounts={commentCounts}
             onChange={(partId) => { setSelectedPart(partId); setSelectedComment(null) }}
           />
           <ViewerDock canComment />
@@ -340,10 +369,15 @@ export default function ModelWorkspace() {
             {tab === 'comments' && (
               <CommentsPanel
                 comments={annotations}
+                allComments={model.comments || []}
+                activePartId={selectedPart}
+                activePartName={activePartName}
+                hasParts={parts.length > 0}
                 isDesigner
                 selectedId={selectedComment?.id}
                 onSelect={setSelectedComment}
                 onResolve={resolveComment}
+                onStartComment={startComment}
                 busyId={busyCommentId}
               />
             )}
@@ -359,7 +393,9 @@ export default function ModelWorkspace() {
           <button type="button" aria-label="Закрыть панель" className="absolute inset-0 bg-black/70" onClick={() => setPanelOpen(false)} />
           <div className="absolute right-0 top-0 h-full w-[min(92vw,380px)] bg-panel border-l border-border flex flex-col shadow-2xl">
             <div className="h-14 px-4 flex items-center justify-between border-b border-border shrink-0">
-              <span className="text-xs uppercase tracking-[0.16em] text-muted">Модель</span>
+              <span className="text-xs uppercase tracking-[0.16em] text-muted">
+                {tab === 'comments' ? 'Правки' : tab === 'analytics' ? 'Аналитика' : 'Модель'}
+              </span>
               <div className="flex items-center gap-1">
                 <button
                   type="button"
@@ -390,10 +426,15 @@ export default function ModelWorkspace() {
               {tab === 'comments' && (
                 <CommentsPanel
                   comments={annotations}
+                  allComments={model.comments || []}
+                  activePartId={selectedPart}
+                  activePartName={activePartName}
+                  hasParts={parts.length > 0}
                   isDesigner
                   selectedId={selectedComment?.id}
                   onSelect={setSelectedComment}
                   onResolve={resolveComment}
+                  onStartComment={startComment}
                   busyId={busyCommentId}
                 />
               )}
@@ -438,6 +479,8 @@ export default function ModelWorkspace() {
         point={commentPoint}
         saving={savingComment}
         title="Правка дизайнера"
+        partName={activePartName}
+        hasParts={parts.length > 0}
       />
 
       <Modal
@@ -466,19 +509,27 @@ export default function ModelWorkspace() {
         </p>
       </Modal>
 
-      {error && model && (
-        <div className="fixed bottom-24 inset-x-0 z-[80] flex justify-center px-4 pointer-events-none">
-          <div className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-danger bg-panel border border-danger/40 rounded-lg pl-3.5 pr-2 py-2 shadow-xl animate-fade-in flex items-start gap-2">
-            <span className="flex-1 text-left leading-relaxed">{error}</span>
-            <button
-              type="button"
-              onClick={() => setError('')}
-              aria-label="Скрыть ошибку"
-              className="w-6 h-6 -mt-0.5 -mr-0.5 rounded-md text-danger/70 hover:text-danger hover:bg-danger/10 flex items-center justify-center transition-colors shrink-0"
-            >
-              <CloseIcon className="w-3.5 h-3.5" />
-            </button>
-          </div>
+      {(toast || (error && model)) && (
+        <div className="fixed bottom-24 inset-x-0 z-[80] flex flex-col items-center gap-2 px-4 pointer-events-none">
+          {toast && (
+            <div className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg px-3.5 py-2 shadow-xl animate-fade-in inline-flex items-center gap-2">
+              <CheckIcon className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+              {toast}
+            </div>
+          )}
+          {error && model && (
+            <div className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-danger bg-panel border border-danger/40 rounded-lg pl-3.5 pr-2 py-2 shadow-xl animate-fade-in flex items-start gap-2">
+              <span className="flex-1 text-left leading-relaxed">{error}</span>
+              <button
+                type="button"
+                onClick={() => setError('')}
+                aria-label="Скрыть ошибку"
+                className="w-6 h-6 -mt-0.5 -mr-0.5 rounded-md text-danger/70 hover:text-danger hover:bg-danger/10 flex items-center justify-center transition-colors shrink-0"
+              >
+                <CloseIcon className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

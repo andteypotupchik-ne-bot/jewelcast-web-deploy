@@ -2,28 +2,25 @@ import { useEffect, useState } from 'react'
 import Modal from '../ui/Modal'
 import SketchPad from './SketchPad'
 import { Spinner } from '../ui/Bits'
+import { MessageIcon } from '../ui/icons'
 
-export default function CommentModal({ open, onClose, onSave, point, saving, title = 'Комментарий к модели' }) {
+export default function CommentModal({ open, onClose, onSave, point, saving, title = 'Комментарий к модели', partName = '', hasParts = false }) {
   const [text, setText] = useState('')
   const [sketch, setSketch] = useState(null)
-  const [error, setError] = useState('')
   const [padKey, setPadKey] = useState(0)
 
   useEffect(() => {
     if (open) {
       setText('')
       setSketch(null)
-      setError('')
       setPadKey((key) => key + 1)
     }
   }, [open])
 
+  const canSave = Boolean(text.trim() || sketch)
+
   const submit = async () => {
-    if (!text.trim() && !sketch) {
-      setError('Добавьте текст или рисунок')
-      return
-    }
-    setError('')
+    if (!canSave) return
     await onSave?.({ text: text.trim(), sketch, point })
   }
 
@@ -39,8 +36,8 @@ export default function CommentModal({ open, onClose, onSave, point, saving, tit
           <button
             type="button"
             onClick={submit}
-            disabled={saving}
-            className="flex-1 h-11 rounded-lg bg-[#ff453a] text-white text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+            disabled={saving || !canSave}
+            className="flex-1 h-11 rounded-lg bg-[#ff453a] text-white text-sm font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center justify-center gap-2"
           >
             {saving && <Spinner className="w-4 h-4" />}
             {saving ? 'Сохраняем…' : 'Оставить правку'}
@@ -57,6 +54,11 @@ export default function CommentModal({ open, onClose, onSave, point, saving, tit
       }
     >
       <div className="space-y-4">
+        <div className="inline-flex items-center gap-2 text-[11px] text-silver bg-panelLight/60 border border-border rounded-full px-3 py-1.5">
+          <MessageIcon className="w-3.5 h-3.5 text-[#ff453a]" />
+          {partName ? `Деталь: ${partName}` : hasParts ? 'Вся сборка' : 'Вся модель'}
+        </div>
+
         <label className="block">
           <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">Что поправить</span>
           <textarea
@@ -67,9 +69,18 @@ export default function CommentModal({ open, onClose, onSave, point, saving, tit
             placeholder="Например: сделайте шинку тоньше на 0,4 мм и добавьте каст под камень…"
             className="w-full bg-bg border border-border rounded-lg px-3 py-2.5 text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition resize-none"
           />
+          <span className="block text-[10px] text-muted mt-1.5">
+            Можно оставить только рисунок — без текста.
+          </span>
         </label>
+
         <SketchPad key={padKey} value={sketch} onChange={setSketch} disabled={saving} />
-        {error && <div className="text-xs text-danger">{error}</div>}
+
+        {!canSave && (
+          <div className="text-[11px] text-muted">
+            Добавьте текст или рисунок, чтобы сохранить правку.
+          </div>
+        )}
       </div>
     </Modal>
   )
