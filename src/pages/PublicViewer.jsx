@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
 import { useStore } from '../store'
-import { api, getVisitorId } from '../api'
+import { api, getVisitorId, setLinkPassword, getVisitorHeaders } from '../api'
+import { streamSSE } from '../sse'
 import Viewport from '../components/Viewport'
 import Logo from '../components/ui/Logo'
 import Modal from '../components/ui/Modal'
+import Tutorial from '../components/Tutorial'
 import DownloadModal from '../components/viewer/DownloadModal'
 import CommentModal from '../components/viewer/CommentModal'
 import CommentsPanel from '../components/viewer/CommentsPanel'
@@ -23,6 +25,35 @@ const TABS = [
   { id: 'comments', label: 'Правки', icon: MessageIcon },
 ]
 
+const PUBLIC_TOUR_KEY = 'jewelcast_public_tour_v1'
+const PUBLIC_TOUR_STEPS = [
+  {
+    target: 'client-view',
+    title: '3D-просмотр модели',
+    text: 'Вращайте изделие мышью или пальцем, приближайте колесом или жестом. Справа — вес, габариты и параметры модели.',
+  },
+  {
+    target: 'client-dock',
+    title: 'Инструменты просмотра',
+    text: 'Линейка, правки, сечение, режимы solid / сетка / x-ray, металл и сброс камеры — на нижней панели. Для правки включите иконку сообщения и кликните по изделию.',
+  },
+  {
+    target: 'client-download',
+    title: 'Скачать модель',
+    text: 'STL для печати или фрезеровки. Здесь же можно включить компенсацию усадки для литья.',
+  },
+  {
+    target: 'client-card',
+    title: 'Техническая карта',
+    text: 'PNG или PDF A4 с видами, размерами, весом и материалом — без регистрации.',
+  },
+  {
+    target: 'client-help',
+    title: 'Подсказки всегда рядом',
+    text: 'Запустить этот мини-туториал заново можно кнопкой с вопросительным знаком.',
+  },
+]
+
 export default function PublicViewer() {
   const { token } = useParams()
   const setModel = useStore((s) => s.setModel)
@@ -31,6 +62,7 @@ export default function PublicViewer() {
   const setActiveTool = useStore((s) => s.setActiveTool)
   const setIsExporting = useStore((s) => s.setIsExporting)
   const setExportShrink = useStore((s) => s.setExportShrink)
+  const setExportFormat = useStore((s) => s.setExportFormat)
   const setClippingEnabled = useStore((s) => s.setClippingEnabled)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
   const materials = useStore((s) => s.materials)
@@ -50,8 +82,20 @@ export default function PublicViewer() {
   const [commentOpen, setCommentOpen] = useState(false)
   const [savingComment, setSavingComment] = useState(false)
   const [selectedComment, setSelectedComment] = useState(null)
+  const [commentToDelete, setCommentToDelete] = useState(null)
+  const [deletingComment, setDeletingComment] = useState(false)
   const [error, setError] = useState('')
   const [toast, setToast] = useState('')
+  const [password, setPassword] = useState(() => {
+    try {
+      return sessionStorage.getItem(`jc_link_pw_${token}`) || ''
+    } catch {
+      return ''
+    }
+  })
+  const [passwordInput, setPasswordInput] = useState('')
+  const [passwordError, setPasswordError] = useState('')
+  const [tourOpen, setTourOpen] = useState(false)
 
   const visitorLabel = meta?.visitor?.label || ''
   const model = meta?.model
@@ -75,6 +119,7 @@ export default function PublicViewer() {
   }, [comments])
 
   const load = useCallback(async () => {
+    setLinkPassword(password)
     try {
       const result = await api.publicMeta(token)
       if (result.deleted) {
@@ -86,12 +131,23 @@ export default function PublicViewer() {
       setMeta(result)
       setComments(result.model.comments || [])
       setError('')
+      setPasswordError('')
       setState('ready')
     } catch (err) {
+      if (err.status === 401) {
+        setState('locked')
+        setPasswordError(err.data?.error === 'bad_password' ? 'Неверный пароль' : '')
+        try {
+          sessionStorage.removeItem(`jc_link_pw_${token}`)
+        } catch {
+          // ignore
+        }
+        return
+      }
       setError(err.message || 'Ссылка недействительна')
       setState(err.status === 404 ? 'missing' : 'error')
     }
-  }, [token])
+  }, [token, password])
 
   useEffect(() => {
     setState('loading')
@@ -100,22 +156,59 @@ export default function PublicViewer() {
     setSelectedPart('assembly')
     setSelectedComment(null)
     setError('')
+    setPasswordError('')
     load()
   }, [load])
 
+  const unlockLink = (event) => {
+    event.preventDefault()
+    const next = passwordInput.trim()
+    if (!next) {
+      setPasswordError('Введите пароль')
+      return
+    }
+    try {
+      sessionStorage.setItem(`jc_link_pw_${token}`, next)
+    } catch {
+      // ignore
+    }
+    setPasswordInput('')
+    if (next === password) load()
+    else setPassword(next)
+  }
+
   useEffect(() => {
     if (!model?.fileUrl) return
+    let cancelled = false
+    let objectUrl = null
     const part = selectedPart === 'assembly' ? null : (model.parts || []).find((item) => item.id === selectedPart)
-    const url = part
+    const baseUrl = part
       ? `/api/public/${token}/model?part=${encodeURIComponent(part.id)}`
       : model.fileUrl
-    setModel(
-      url,
-      part ? `${model.name} · ${part.name}` : model.name,
-      part?.stats || model.stats,
-      part?.meshCheck || model.meshCheck,
-    )
+    const loadPart = async () => {
+      try {
+        const response = await fetch(baseUrl, { credentials: 'include', headers: getVisitorHeaders() })
+        if (!response.ok) {
+          if (!cancelled) setError('Не удалось загрузить файл модели')
+          return
+        }
+        const blob = await response.blob()
+        if (cancelled) return
+        objectUrl = URL.createObjectURL(blob)
+        setModel(
+          objectUrl,
+          part ? `${model.name} · ${part.name}` : model.name,
+          part?.stats || model.stats,
+          part?.meshCheck || model.meshCheck,
+        )
+      } catch {
+        if (!cancelled) setError('Не удалось загрузить файл модели')
+      }
+    }
+    loadPart()
     return () => {
+      cancelled = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
       clearModel()
       clearMeasurements()
       setActiveTool('select')
@@ -123,7 +216,67 @@ export default function PublicViewer() {
       setClippingEnabled(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model?.fileUrl, selectedPart, token])
+  }, [model?.fileUrl, selectedPart, token, password])
+
+  useEffect(() => {
+    if (state !== 'ready' || !model?.fileUrl) return
+    const controller = new AbortController()
+    let refreshTimer = null
+    const handlePayload = (payload) => {
+      if (!payload || payload.kind === 'connected') return
+      clearTimeout(refreshTimer)
+      refreshTimer = setTimeout(() => load(), 220)
+      if (payload.kind === 'comment-updated' && payload.authorType === 'designer') {
+        setToast('Дизайнер обновил правку')
+      } else if (payload.kind === 'comment-added' && payload.authorType === 'designer') {
+        setToast('Дизайнер оставил правку')
+      } else if (payload.kind === 'event' && payload.event?.type === 'comment' && payload.event?.meta?.kind === 'designer') {
+        setToast('Дизайнер оставил правку')
+      }
+    }
+    const connect = async () => {
+      while (!controller.signal.aborted) {
+        try {
+          await streamSSE(`/api/public/${token}/stream`, {
+            headers: getVisitorHeaders(),
+            signal: controller.signal,
+            onMessage: handlePayload,
+          })
+        } catch (err) {
+          if (controller.signal.aborted) break
+          if ([401, 403, 404, 410].includes(err?.status)) {
+            load()
+            break
+          }
+        }
+        if (controller.signal.aborted) break
+        await new Promise((resolve) => setTimeout(resolve, 2000))
+      }
+    }
+    connect()
+    return () => {
+      clearTimeout(refreshTimer)
+      controller.abort()
+    }
+  }, [state, model?.fileUrl, token, password, load])
+
+  useEffect(() => {
+    if (state !== 'ready' || !model) return
+    try {
+      if (!localStorage.getItem(PUBLIC_TOUR_KEY)) setTourOpen(true)
+    } catch {
+      // ignore
+    }
+  }, [state, model])
+
+  const closeTour = () => {
+    setTourOpen(false)
+    try {
+      localStorage.setItem(PUBLIC_TOUR_KEY, '1')
+    } catch {
+      // ignore
+    }
+  }
 
   useEffect(() => {
     if (!toast) return
@@ -159,13 +312,33 @@ export default function PublicViewer() {
     }
   }
 
+  const deleteComment = async () => {
+    if (!commentToDelete) return
+    const target = commentToDelete
+    setDeletingComment(true)
+    try {
+      await api.publicDeleteComment(token, target.id)
+      setComments((prev) => prev.filter((comment) => comment.id !== target.id))
+      if (selectedComment?.id === target.id) setSelectedComment(null)
+      setCommentToDelete(null)
+      setToast('Правка удалена')
+    } catch (err) {
+      setError(err.message || 'Не удалось удалить правку')
+    } finally {
+      setDeletingComment(false)
+    }
+  }
+
   const downloadModel = async ({ shrinkPct }) => {
     setDownloading(true)
     try {
       const partQuery = selectedPart === 'assembly' ? '' : `?part=${encodeURIComponent(selectedPart)}`
       const response = await fetch(`/api/public/${token}/model${partQuery}`, {
         credentials: 'include',
-        headers: { 'x-visitor-id': getVisitorId() },
+        headers: {
+          'x-visitor-id': getVisitorId(),
+          ...(password ? { 'x-link-password': password } : {}),
+        },
       })
       if (!response.ok) throw new Error('Не удалось скачать модель')
       const buffer = await response.arrayBuffer()
@@ -188,11 +361,12 @@ export default function PublicViewer() {
     }
   }
 
-  const downloadCard = ({ shrinkPct }) => {
-    setExportShrink(shrinkPct)
+  const downloadCard = ({ format = 'png' } = {}) => {
+    setExportShrink(0)
+    setExportFormat(format)
     setIsExporting(true)
     setDownload({ open: false, kind: 'card' })
-    api.publicEvent(token, { type: 'download-card', shrinkPct }).catch(() => {})
+    api.publicEvent(token, { type: 'download-card', shrinkPct: 0 }).catch(() => {})
     setToast('Готовим техкарту — файл скачается автоматически')
   }
 
@@ -241,6 +415,43 @@ export default function PublicViewer() {
     )
   }
 
+  if (state === 'locked') {
+    return (
+      <div className="min-h-screen bg-bg text-text flex flex-col">
+        <header className="h-16 border-b border-border flex items-center justify-between px-4 md:px-6">
+          <span className="text-[10px] uppercase tracking-[0.18em] text-muted">Просмотр модели</span>
+          <Logo compact />
+        </header>
+        <div className="flex-1 flex items-center justify-center px-6">
+          <form onSubmit={unlockLink} className="w-full max-w-sm bg-panel border border-border rounded-2xl p-6 shadow-2xl">
+            <div className="w-12 h-12 rounded-full bg-panelLight border border-border text-silver flex items-center justify-center mx-auto">
+              <LinkIcon className="w-5 h-5" />
+            </div>
+            <h1 className="text-lg font-bold text-white text-center mt-4">Ссылка защищена паролем</h1>
+            <p className="text-xs text-muted text-center mt-2 leading-relaxed">
+              Введите пароль, который передал дизайнер, чтобы открыть модель.
+            </p>
+            <input
+              type="password"
+              value={passwordInput}
+              onChange={(event) => { setPasswordInput(event.target.value); setPasswordError('') }}
+              placeholder="Пароль"
+              autoFocus
+              className="mt-5 w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
+            />
+            {passwordError && <div className="mt-2 text-xs text-danger">{passwordError}</div>}
+            <button
+              type="submit"
+              className="mt-4 w-full h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+            >
+              Открыть модель
+            </button>
+          </form>
+        </div>
+      </div>
+    )
+  }
+
   if (state === 'missing' || state === 'error') {
     return (
       <div className="min-h-screen bg-bg text-text flex flex-col">
@@ -264,8 +475,6 @@ export default function PublicViewer() {
     <div className="h-screen flex flex-col bg-bg text-text overflow-hidden">
       <header className="relative z-30 h-16 bg-panel border-b border-border flex items-center justify-between gap-3 px-3 md:px-5 shrink-0">
         <div className="flex items-center gap-3 md:gap-4 min-w-0">
-          <Logo compact />
-          <div className="hidden sm:block h-6 w-px bg-border" />
           <div className="min-w-0">
             <div className="text-sm font-semibold text-white truncate max-w-[40vw] md:max-w-[380px]">{model.name}</div>
             <div className="text-[10px] text-muted truncate">
@@ -277,6 +486,7 @@ export default function PublicViewer() {
         <div className="flex items-center gap-1.5 md:gap-2">
           <button
             type="button"
+            data-tour="client-download"
             onClick={() => setDownload({ open: true, kind: 'model' })}
             className="h-9 px-2.5 md:px-3 rounded-lg bg-silver text-bg text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 transition"
           >
@@ -286,6 +496,7 @@ export default function PublicViewer() {
           </button>
           <button
             type="button"
+            data-tour="client-card"
             onClick={() => setDownload({ open: true, kind: 'card' })}
             title="Скачать техкарту"
             className="w-9 h-9 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center"
@@ -312,12 +523,24 @@ export default function PublicViewer() {
               </span>
             )}
           </button>
+          <button
+            type="button"
+            data-tour="client-help"
+            onClick={() => setTourOpen(true)}
+            title="Мини-туториал"
+            aria-label="Мини-туториал"
+            className="w-9 h-9 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center text-sm font-bold"
+          >
+            ?
+          </button>
+          <Logo compact className="ml-1" />
         </div>
       </header>
 
       <div className="flex-1 flex min-h-0 relative">
         <div className="flex-1 flex flex-col min-w-0 relative">
           <Viewport
+            tourId="client-view"
             annotations={annotations}
             selectedAnnotationId={selectedComment?.id}
             onAnnotationClick={(point) => { setCommentPoint(point); setCommentOpen(true) }}
@@ -329,7 +552,7 @@ export default function PublicViewer() {
             commentCounts={commentCounts}
             onChange={(partId) => { setSelectedPart(partId); setSelectedComment(null) }}
           />
-          <ViewerDock canComment />
+          <ViewerDock canComment tourId="client-dock" />
           <div className="absolute top-4 left-4 z-10 pointer-events-none">
             <div className="bg-panel/80 backdrop-blur border border-border rounded-lg px-3 py-1.5 text-[10px] text-muted inline-flex items-center gap-1.5">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
@@ -364,6 +587,7 @@ export default function PublicViewer() {
                 visitorLabel={visitorLabel}
                 selectedId={selectedComment?.id}
                 onSelect={setSelectedComment}
+                onDelete={setCommentToDelete}
                 onStartComment={startComment}
               />
             )}
@@ -413,6 +637,7 @@ export default function PublicViewer() {
                   visitorLabel={visitorLabel}
                   selectedId={selectedComment?.id}
                   onSelect={setSelectedComment}
+                  onDelete={setCommentToDelete}
                   onStartComment={startComment}
                 />
               )}
@@ -469,6 +694,33 @@ export default function PublicViewer() {
         </p>
       </Modal>
 
+      <Modal
+        open={Boolean(commentToDelete)}
+        onClose={() => setCommentToDelete(null)}
+        title="Удалить свою правку?"
+        subtitle={commentToDelete?.text ? `«${commentToDelete.text.slice(0, 80)}${commentToDelete.text.length > 80 ? '…' : ''}»` : 'Текст и рисунок будут удалены'}
+        footer={
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={deleteComment}
+              disabled={deletingComment}
+              className="flex-1 h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+            >
+              {deletingComment && <Spinner className="w-4 h-4" />}
+              Удалить правку
+            </button>
+            <button type="button" onClick={() => setCommentToDelete(null)} className="h-11 px-4 rounded-lg border border-border text-silver text-sm">
+              Отмена
+            </button>
+          </div>
+        }
+      >
+        <p className="text-sm text-muted leading-relaxed">
+          Метка на модели и комментарий исчезнут. Дизайнер больше не увидит эту правку.
+        </p>
+      </Modal>
+
       {(toast || error) && (
         <div className="fixed bottom-24 inset-x-0 z-[80] flex flex-col items-center gap-2 px-4 pointer-events-none">
           {toast && (
@@ -492,6 +744,8 @@ export default function PublicViewer() {
           )}
         </div>
       )}
+
+      <Tutorial open={tourOpen} steps={PUBLIC_TOUR_STEPS} onClose={closeTour} />
     </div>
   )
 }
@@ -499,8 +753,8 @@ export default function PublicViewer() {
 function PublicHeader({ minimal }) {
   return (
     <header className="h-16 border-b border-border flex items-center justify-between px-4 md:px-6">
+      {!minimal ? <span className="text-[10px] uppercase tracking-[0.18em] text-muted">Просмотр модели</span> : <span />}
       <Logo compact />
-      {!minimal && <span className="text-[10px] uppercase tracking-[0.18em] text-muted">Просмотр модели</span>}
     </header>
   )
 }

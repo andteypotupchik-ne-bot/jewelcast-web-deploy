@@ -7,11 +7,15 @@ export const AUTO_SMOOTH_ANGLE_DEG = 30
 
 // Дополнительно сохраняем крупные плоские грани (фасетки камней): даже если
 // соседние треугольники почти компланарны, вся грань остаётся плоской.
+// Но только если грань реально ограничена острыми рёбрами: иначе каждая
+// плоская ячейка тесселяции цилиндра (кольцо, шинка) превращается в фасетку.
 const COPLANAR_EPS_DEG = 0.08
 const MIN_PATCH_AREA_RATIO = 0.0004
+const MIN_SHARP_BORDER_RATIO = 0.5
 
 export function applyAutoSmoothNormals(geometry, angleDeg = AUTO_SMOOTH_ANGLE_DEG) {
-  const result = toCreasedNormals(geometry, THREE.MathUtils.degToRad(angleDeg))
+  const creaseAngle = THREE.MathUtils.degToRad(angleDeg)
+  const result = toCreasedNormals(geometry, creaseAngle)
   const position = result.attributes?.position
   const normal = result.attributes?.normal
   if (!position || !normal) return result
@@ -67,26 +71,35 @@ export function applyAutoSmoothNormals(geometry, angleDeg = AUTO_SMOOTH_ANGLE_DE
   }
 
   const coplanarDot = Math.cos(THREE.MathUtils.degToRad(COPLANAR_EPS_DEG))
+  const creaseDot = Math.cos(creaseAngle)
   const edgeMap = new Map()
+  const edgePairs = []
   for (let t = 0; t < triCount; t++) {
     for (let i = 0; i < 3; i++) {
-      const k1 = vertexKey(t * 3 + i)
-      const k2 = vertexKey(t * 3 + ((i + 1) % 3))
+      const ia = t * 3 + i
+      const ib = t * 3 + ((i + 1) % 3)
+      const k1 = vertexKey(ia)
+      const k2 = vertexKey(ib)
       const key = k1 < k2 ? `${k1}|${k2}` : `${k2}|${k1}`
       const other = edgeMap.get(key)
       if (other === undefined) {
-        edgeMap.set(key, t)
+        a.fromBufferAttribute(position, ia)
+        b.fromBufferAttribute(position, ib)
+        edgeMap.set(key, { tri: t, len: a.distanceTo(b) })
       } else {
+        edgePairs.push([other.tri, t, other.len])
         const dot =
-          faceNormals[t * 3] * faceNormals[other * 3] +
-          faceNormals[t * 3 + 1] * faceNormals[other * 3 + 1] +
-          faceNormals[t * 3 + 2] * faceNormals[other * 3 + 2]
-        if (dot >= coplanarDot) union(other, t)
+          faceNormals[t * 3] * faceNormals[other.tri * 3] +
+          faceNormals[t * 3 + 1] * faceNormals[other.tri * 3 + 1] +
+          faceNormals[t * 3 + 2] * faceNormals[other.tri * 3 + 2]
+        if (dot >= coplanarDot) union(other.tri, t)
       }
     }
   }
 
   const patchArea = new Float32Array(triCount)
+  const perimeter = new Float32Array(triCount)
+  const sharpPerimeter = new Float32Array(triCount)
   const patchTris = new Map()
   for (let t = 0; t < triCount; t++) {
     const root = find(t)
@@ -99,8 +112,30 @@ export function applyAutoSmoothNormals(geometry, angleDeg = AUTO_SMOOTH_ANGLE_DE
     list.push(t)
   }
 
+  for (const [t1, t2, len] of edgePairs) {
+    const r1 = find(t1)
+    const r2 = find(t2)
+    if (r1 === r2) continue
+    const dot =
+      faceNormals[t1 * 3] * faceNormals[t2 * 3] +
+      faceNormals[t1 * 3 + 1] * faceNormals[t2 * 3 + 1] +
+      faceNormals[t1 * 3 + 2] * faceNormals[t2 * 3 + 2]
+    const sharp = dot <= creaseDot + 1e-6
+    perimeter[r1] += len
+    perimeter[r2] += len
+    if (sharp) {
+      sharpPerimeter[r1] += len
+      sharpPerimeter[r2] += len
+    }
+  }
+
   for (const [root, tris] of patchTris) {
     if (patchArea[root] < minPatchArea) continue
+    // Фасетку камня делаем плоской только когда её контур в основном состоит
+    // из острых рёбер. Плоские ячейки гладкой поверхности (стенка кольца)
+    // остаются с усреднёнными нормалями и выглядят без полос.
+    if (perimeter[root] <= 0) continue
+    if (sharpPerimeter[root] / perimeter[root] < MIN_SHARP_BORDER_RATIO) continue
     // Средняя нормаль плоской грани
     let nx = 0
     let ny = 0

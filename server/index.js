@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave } from './db.js'
 import { initPostgres } from './pg.js'
 import { saveUploadFile, ensureLocalFile } from './files.js'
+import { sanitizeVisitorId, sanitizeImageDataUrl, decodeBase64Strict, looksLikeStl } from './validation.js'
 import { seedDemo } from './seed.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -18,32 +19,249 @@ const SESSION_TTL = 1000 * 60 * 60 * 24 * 30
 
 const app = express()
 app.disable('x-powered-by')
-app.use(express.json({ limit: '250mb' }))
+app.set('trust proxy', process.env.TRUST_PROXY === '1' || process.env.NODE_ENV === 'production' ? 1 : false)
+
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' blob:",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self' blob:",
+  "worker-src 'self' blob:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ')
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('X-Frame-Options', 'DENY')
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()')
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
+  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY)
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+  }
+  if (req.path.startsWith('/api')) res.setHeader('Cache-Control', 'no-store')
+  next()
+})
+
+// CSRF defense in depth: SameSite=Lax cookie + reject foreign Origin on mutating API calls
+app.use('/api', (req, res, next) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next()
+  const origin = req.headers.origin
+  if (origin) {
+    try {
+      const parsed = new URL(origin)
+      if (parsed.host !== req.headers.host) {
+        return res.status(403).json({ error: 'bad_origin', message: 'Запрос с недопустимого источника' })
+      }
+    } catch {
+      return res.status(403).json({ error: 'bad_origin', message: 'Некорректный Origin' })
+    }
+  }
+  next()
+})
+
+const jsonSmall = express.json({ limit: '4mb' })
+const jsonUpload = express.json({ limit: '280mb' })
+app.use((req, res, next) => {
+  // Большой JSON принимаем только у авторизованной загрузки модели (после requireUser)
+  if (req.method === 'POST' && req.path.replace(/\/+$/, '') === '/api/models') return next()
+  return jsonSmall(req, res, next)
+})
 
 /* ------------------------------- helpers ------------------------------- */
 
+const modelStreams = new Map()
+const userStreams = new Map()
+const rateBuckets = new Map()
+const DUMMY_PASSWORD_SALT = '00000000000000000000000000000000'
+const DUMMY_PASSWORD_HASH = crypto.scryptSync('dummy-password', DUMMY_PASSWORD_SALT, 64).toString('hex')
+
+function pruneRateBuckets(now) {
+  if (rateBuckets.size < 5000) return
+  for (const [key, bucket] of rateBuckets) {
+    if (now - bucket.startedAt > 60 * 60 * 1000) rateBuckets.delete(key)
+  }
+}
+
+function checkRateLimit(key, limit, windowMs) {
+  const now = Date.now()
+  pruneRateBuckets(now)
+  const bucket = rateBuckets.get(key)
+  if (!bucket || now - bucket.startedAt > windowMs) {
+    rateBuckets.set(key, { startedAt: now, count: 1 })
+    return true
+  }
+  bucket.count += 1
+  if (bucket.count > limit) return false
+  return true
+}
+
+function isRateLimited(key, limit, windowMs) {
+  const bucket = rateBuckets.get(key)
+  if (!bucket) return false
+  if (Date.now() - bucket.startedAt > windowMs) {
+    rateBuckets.delete(key)
+    return false
+  }
+  return bucket.count >= limit
+}
+
+function recordRateLimitFailure(key, windowMs) {
+  const now = Date.now()
+  pruneRateBuckets(now)
+  const bucket = rateBuckets.get(key)
+  if (!bucket || now - bucket.startedAt > windowMs) {
+    rateBuckets.set(key, { startedAt: now, count: 1 })
+    return
+  }
+  bucket.count += 1
+}
+
+function sessionKey(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex')
+}
+
+function pruneSessions() {
+  const now = Date.now()
+  for (const [key, session] of Object.entries(db.sessions)) {
+    // Удаляем истёкшие и устаревшие сессии, сохранённые в старом формате (без хеша токена)
+    if (!/^[0-9a-f]{64}$/.test(key) || now - new Date(session.createdAt).getTime() > SESSION_TTL) {
+      delete db.sessions[key]
+    }
+  }
+}
+
+function attachStream(map, key, req, res) {
+  res.setHeader('Content-Type', 'text/event-stream')
+  res.setHeader('Cache-Control', 'no-cache, no-transform')
+  res.setHeader('Connection', 'keep-alive')
+  res.setHeader('X-Accel-Buffering', 'no')
+  res.flushHeaders?.()
+  res.write('data: {"kind":"connected"}\n\n')
+  let set = map.get(key)
+  if (!set) {
+    set = new Set()
+    map.set(key, set)
+  }
+  set.add(res)
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': ping\n\n')
+    } catch {
+      // соединение уже закрыто
+    }
+  }, 25_000)
+  const cleanup = () => {
+    clearInterval(heartbeat)
+    set.delete(res)
+    if (set.size === 0) map.delete(key)
+  }
+  req.on('close', cleanup)
+  req.on('aborted', cleanup)
+}
+
+function broadcast(map, key, payload) {
+  const set = map.get(key)
+  if (!set || set.size === 0) return
+  const chunk = `data: ${JSON.stringify(payload)}\n\n`
+  for (const res of set) {
+    try {
+      res.write(chunk)
+    } catch {
+      set.delete(res)
+    }
+  }
+}
+
+function broadcastModel(model, payload) {
+  if (!model) return
+  const data = { ...payload, modelId: model.id, modelName: model.name }
+  broadcast(modelStreams, model.id, data)
+  if (model.ownerId) broadcast(userStreams, model.ownerId, data)
+}
+
+function subscribeUser(userId, req, res) {
+  attachStream(userStreams, userId, req, res)
+}
+
+/* --------------------------- public link access ------------------------- */
+
+function isLinkExpired(model) {
+  if (!model?.shareExpiresAt) return false
+  const time = new Date(model.shareExpiresAt).getTime()
+  return Number.isFinite(time) && time < Date.now()
+}
+
+function linkPasswordOk(req, model) {
+  if (!model?.sharePasswordHash || !model?.sharePasswordSalt) return true
+  const password = String(req.headers['x-link-password'] || '')
+  if (!password || password.length > 100) return false
+  return checkPassword(password, { salt: model.sharePasswordSalt, passwordHash: model.sharePasswordHash })
+}
+
+function checkPublicAccess(req, res, model) {
+  if (!isLinkAlive(model)) {
+    res.status(404).json({
+      error: 'not_found',
+      message: isLinkExpired(model) ? 'Срок действия ссылки истёк' : 'Ссылка недействительна или модель удалена',
+    })
+    return false
+  }
+  if (!model.sharePasswordHash) return true
+  const provided = String(req.headers['x-link-password'] || '')
+  if (!provided) {
+    res.status(401).json({ error: 'password_required', message: 'Ссылка защищена паролем' })
+    return false
+  }
+  const rateKey = `link-password:${model.id}:${req.ip}`
+  if (isRateLimited(rateKey, 25, 10 * 60 * 1000)) {
+    res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток ввода пароля. Попробуйте позже.' })
+    return false
+  }
+  if (!linkPasswordOk(req, model)) {
+    recordRateLimitFailure(rateKey, 10 * 60 * 1000)
+    res.status(401).json({ error: 'bad_password', message: 'Неверный пароль' })
+    return false
+  }
+  return true
+}
+
 function parseCookies(header = '') {
-  const out = {}
+  const out = Object.create(null)
   for (const part of header.split(';')) {
     const idx = part.indexOf('=')
     if (idx < 0) continue
     const key = part.slice(0, idx).trim()
     const value = part.slice(idx + 1).trim()
-    if (key) out[key] = decodeURIComponent(value)
+    if (!key) continue
+    try {
+      out[key] = decodeURIComponent(value)
+    } catch {
+      // некорректная cookie — игнорируем
+    }
   }
   return out
 }
 
 function createSession(userId) {
-  const token = crypto.randomBytes(24).toString('hex')
-  db.sessions[token] = { userId, createdAt: new Date().toISOString() }
+  const token = crypto.randomBytes(32).toString('hex')
+  pruneSessions()
+  db.sessions[sessionKey(token)] = { userId, createdAt: new Date().toISOString() }
   saveSoon()
   return token
 }
 
 function currentSession(req) {
-  const token = parseCookies(req.headers.cookie || '')[SESSION_COOKIE]
-  if (!token) return null
+  const raw = parseCookies(req.headers.cookie || '')[SESSION_COOKIE]
+  if (!raw) return null
+  const token = sessionKey(raw)
   const session = db.sessions[token]
   if (!session) return null
   if (Date.now() - new Date(session.createdAt).getTime() > SESSION_TTL) {
@@ -67,15 +285,19 @@ function requireUser(req, res, next) {
   next()
 }
 
+function cookieSecureFlag() {
+  return process.env.COOKIE_SECURE === '1' || process.env.NODE_ENV === 'production' ? '; Secure' : ''
+}
+
 function setSessionCookie(res, token) {
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL / 1000)}`,
+    `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL / 1000)}${cookieSecureFlag()}`,
   )
 }
 
 function clearSessionCookie(res) {
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`)
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${cookieSecureFlag()}`)
 }
 
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
@@ -84,10 +306,27 @@ function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
 }
 
 function checkPassword(password, user) {
+  if (!user?.salt || !user?.passwordHash) return false
   const { hash } = hashPassword(password, user.salt)
   const a = Buffer.from(hash, 'hex')
   const b = Buffer.from(user.passwordHash, 'hex')
   return a.length === b.length && crypto.timingSafeEqual(a, b)
+}
+
+function verifyLoginPassword(password, user) {
+  if (!user) {
+    checkPassword(password, { salt: DUMMY_PASSWORD_SALT, passwordHash: DUMMY_PASSWORD_HASH })
+    return false
+  }
+  return checkPassword(password, user)
+}
+
+function setDeletedFor(model, visitorId) {
+  model.deletedFor = model.deletedFor || {}
+  const keys = Object.keys(model.deletedFor)
+  if (!Object.prototype.hasOwnProperty.call(model.deletedFor, visitorId) && keys.length >= 5000) return false
+  model.deletedFor[visitorId] = new Date().toISOString()
+  return true
 }
 
 function normalizeEmail(value) {
@@ -107,6 +346,10 @@ function publicModel(model, user) {
     updatedAt: model.updatedAt,
     shareToken: model.shareToken || null,
     shareRevokedAt: model.shareRevokedAt || null,
+    shareExpiresAt: model.shareExpiresAt || null,
+    shareHasPassword: Boolean(model.sharePasswordHash),
+    shareAlive: isLinkAlive(model),
+    portfolioVisible: Boolean(model.portfolioVisible),
     commentsCount: (model.comments || []).length,
     counts: modelCounts(model),
     smoothing: model.smoothing !== false,
@@ -151,18 +394,22 @@ function modelCounts(model) {
   }
 }
 
-function ensureVisitor(model, visitorId, userAgent) {
+function ensureVisitor(model, rawVisitorId, userAgent, referrer = '') {
+  const visitorId = sanitizeVisitorId(rawVisitorId)
   if (!visitorId) return null
   const visitors = model.visitors || (model.visitors = {})
-  let visitor = visitors[visitorId]
+  let visitor = Object.prototype.hasOwnProperty.call(visitors, visitorId) ? visitors[visitorId] : null
   if (!visitor) {
-    const number = Object.keys(visitors).length + 1
+    const keys = Object.keys(visitors)
+    if (keys.length >= 5000) return null
+    const number = keys.length + 1
     visitor = visitors[visitorId] = {
       id: visitorId,
       label: `Гость ${number}`,
       firstSeen: new Date().toISOString(),
       lastSeen: new Date().toISOString(),
       userAgent: String(userAgent || '').slice(0, 400),
+      referrer: String(referrer || '').slice(0, 400),
     }
   }
   visitor.lastSeen = new Date().toISOString()
@@ -171,14 +418,26 @@ function ensureVisitor(model, visitorId, userAgent) {
 
 function addEvent(model, visitorId, type, meta = {}) {
   const events = model.events || (model.events = [])
-  events.push({
+  const event = {
     id: crypto.randomUUID(),
     visitorId: visitorId || null,
     type,
     at: new Date().toISOString(),
     ...meta,
-  })
+  }
+  events.push(event)
   if (events.length > 2000) events.splice(0, events.length - 2000)
+  broadcastModel(model, {
+    kind: 'event',
+    event: {
+      id: event.id,
+      type: event.type,
+      at: event.at,
+      visitorId: event.visitorId,
+      visitorLabel: model.visitors?.[event.visitorId]?.label || (event.visitorId ? 'Гость' : 'Дизайнер'),
+      meta: event.kind || event.shrinkPct ? { kind: event.kind || null, shrinkPct: event.shrinkPct ?? null } : null,
+    },
+  })
 }
 
 function findModelByToken(token) {
@@ -186,7 +445,7 @@ function findModelByToken(token) {
 }
 
 function isLinkAlive(model) {
-  return Boolean(model && model.shareToken && !model.shareRevokedAt && !model.deletedAt)
+  return Boolean(model && model.shareToken && !model.shareRevokedAt && !model.deletedAt && !isLinkExpired(model))
 }
 
 function publicComment(comment) {
@@ -200,6 +459,8 @@ function publicComment(comment) {
     sketch: comment.sketch || null,
     createdAt: comment.createdAt,
     resolved: Boolean(comment.resolved),
+    reply: comment.reply || null,
+    repliedAt: comment.repliedAt || null,
   }
 }
 
@@ -231,14 +492,18 @@ function sanitizeStats(stats) {
 /* -------------------------------- auth --------------------------------- */
 
 app.post('/api/auth/register', (req, res) => {
-  const email = normalizeEmail(req.body?.email)
-  const name = String(req.body?.name || '').trim()
+  const email = normalizeEmail(req.body?.email).slice(0, 254)
+  const name = String(req.body?.name || '').trim().slice(0, 60)
   const password = String(req.body?.password || '')
+  if (!checkRateLimit(`register:${req.ip}`, 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ error: 'bad_email', message: 'Укажите корректный email' })
   }
   if (name.length < 2) return res.status(400).json({ error: 'bad_name', message: 'Укажите имя' })
-  if (password.length < 6) return res.status(400).json({ error: 'bad_password', message: 'Пароль минимум 6 символов' })
+  if (password.length < 8) return res.status(400).json({ error: 'bad_password', message: 'Пароль минимум 8 символов' })
+  if (password.length > 200) return res.status(400).json({ error: 'bad_password', message: 'Пароль слишком длинный' })
   if (db.users.some((u) => u.email === email)) {
     return res.status(409).json({ error: 'email_taken', message: 'Такой email уже зарегистрирован' })
   }
@@ -247,6 +512,9 @@ app.post('/api/auth/register', (req, res) => {
     id: crypto.randomUUID(),
     email,
     name,
+    avatar: null,
+    portfolio: '',
+    portfolioLink: '',
     salt,
     passwordHash: hash,
     createdAt: new Date().toISOString(),
@@ -259,10 +527,19 @@ app.post('/api/auth/register', (req, res) => {
 })
 
 app.post('/api/auth/login', (req, res) => {
-  const email = normalizeEmail(req.body?.email)
+  const email = normalizeEmail(req.body?.email).slice(0, 254)
   const password = String(req.body?.password || '')
+  if (
+    !checkRateLimit(`login-ip:${req.ip}`, 100, 10 * 60 * 1000) ||
+    !checkRateLimit(`login:${req.ip}:${email}`, 20, 10 * 60 * 1000)
+  ) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток входа. Попробуйте позже.' })
+  }
+  if (!password || password.length > 200) {
+    return res.status(401).json({ error: 'bad_credentials', message: 'Неверный email или пароль' })
+  }
   const user = db.users.find((u) => u.email === email)
-  if (!user || !checkPassword(password, user)) {
+  if (!verifyLoginPassword(password, user)) {
     return res.status(401).json({ error: 'bad_credentials', message: 'Неверный email или пароль' })
   }
   const token = createSession(user.id)
@@ -285,6 +562,82 @@ app.get('/api/me', (req, res) => {
   res.json({ user: publicUser(currentUser(req)) })
 })
 
+app.patch('/api/me', requireUser, (req, res) => {
+  const body = req.body || {}
+  let nextName = req.user.name
+  if (typeof body.name === 'string') {
+    nextName = body.name.trim().slice(0, 60)
+    if (nextName.length < 2) {
+      return res.status(400).json({ error: 'bad_name', message: 'Ник должен быть не короче 2 символов' })
+    }
+  }
+  let nextAvatar = req.user.avatar || null
+  if (Object.prototype.hasOwnProperty.call(body, 'avatar')) {
+    if (body.avatar === null || body.avatar === '') {
+      nextAvatar = null
+    } else if (typeof body.avatar === 'string' && body.avatar.startsWith('data:image/')) {
+      if (body.avatar.length > 1_500_000) {
+        return res.status(413).json({ error: 'avatar_too_large', message: 'Аватар слишком большой' })
+      }
+      const cleanAvatar = sanitizeImageDataUrl(body.avatar)
+      if (!cleanAvatar) return res.status(400).json({ error: 'bad_avatar', message: 'Поддерживаются PNG, JPEG и WebP' })
+      nextAvatar = cleanAvatar
+    } else {
+      return res.status(400).json({ error: 'bad_avatar', message: 'Некорректный файл аватара' })
+    }
+  }
+  let nextPortfolio = req.user.portfolio || ''
+  if (typeof body.portfolio === 'string') nextPortfolio = body.portfolio.trim().slice(0, 2000)
+  let nextPortfolioLink = req.user.portfolioLink || ''
+  if (Object.prototype.hasOwnProperty.call(body, 'portfolioLink')) {
+    const raw = String(body.portfolioLink || '').trim()
+    if (raw && !/^https?:\/\//i.test(raw)) {
+      return res.status(400).json({ error: 'bad_link', message: 'Ссылка должна начинаться с http:// или https://' })
+    }
+    nextPortfolioLink = raw.slice(0, 300)
+  }
+  req.user.name = nextName
+  req.user.avatar = nextAvatar
+  req.user.portfolio = nextPortfolio
+  req.user.portfolioLink = nextPortfolioLink
+  for (const model of db.models) {
+    if (model.ownerId === req.user.id) model.ownerName = nextName
+  }
+  save()
+  res.json({ user: publicUser(req.user) })
+})
+
+app.post('/api/me/password', requireUser, (req, res) => {
+  if (!checkRateLimit(`password-change:${req.ip}:${req.user.id}`, 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  const current = String(req.body?.currentPassword || '')
+  const next = String(req.body?.newPassword || '')
+  if (!current || current.length > 200 || !checkPassword(current, req.user)) {
+    return res.status(400).json({ error: 'bad_current_password', message: 'Неверный текущий пароль' })
+  }
+  if (next.length < 8) {
+    return res.status(400).json({ error: 'bad_password', message: 'Новый пароль минимум 8 символов' })
+  }
+  if (next.length > 200) {
+    return res.status(400).json({ error: 'bad_password', message: 'Пароль слишком длинный' })
+  }
+  const { salt, hash } = hashPassword(next)
+  req.user.salt = salt
+  req.user.passwordHash = hash
+  // Завершаем остальные сессии пользователя, текущую оставляем
+  const currentToken = currentSession(req)?.token
+  for (const [token, session] of Object.entries(db.sessions)) {
+    if (session.userId === req.user.id && token !== currentToken) delete db.sessions[token]
+  }
+  save()
+  res.json({ ok: true })
+})
+
+app.get('/api/stream', requireUser, (req, res) => {
+  subscribeUser(req.user.id, req, res)
+})
+
 /* ------------------------------- models -------------------------------- */
 
 app.get('/api/models', requireUser, (req, res) => {
@@ -304,36 +657,51 @@ app.get('/api/models', requireUser, (req, res) => {
   res.json({ models: models.map((m) => publicModel(m, req.user)), totals })
 })
 
-app.post('/api/models', requireUser, async (req, res) => {
+app.post('/api/models', requireUser, jsonUpload, async (req, res) => {
   const { name, fileName, dataBase64, thumbnail, stats, meshCheck, smoothing, parts } = req.body || {}
-  const cleanName = String(name || fileName || 'Без названия').trim().slice(0, 160)
+  const cleanName = String(name || fileName || 'Без названия').trim().slice(0, 160) || 'Без названия'
   const cleanFileName = String(fileName || 'model.stl').replace(/[\\/:*?"<>|]/g, '_').slice(0, 200)
-  if (typeof dataBase64 !== 'string' || dataBase64.length < 100) {
-    return res.status(400).json({ error: 'no_file', message: 'Не передан файл модели' })
+  const decoded = decodeBase64Strict(dataBase64, 150 * 1024 * 1024)
+  if (decoded.error === 'too_large') {
+    return res.status(413).json({ error: 'bad_file', message: 'Файл слишком большой (макс. 150 МБ)' })
   }
-  const buffer = Buffer.from(dataBase64, 'base64')
-  if (!buffer.length || buffer.length > 150 * 1024 * 1024) {
-    return res.status(400).json({ error: 'bad_file', message: 'Файл пустой или слишком большой (макс. 150 МБ)' })
+  if (!decoded.buffer) {
+    return res.status(400).json({ error: 'no_file', message: 'Не передан корректный файл модели' })
+  }
+  const buffer = decoded.buffer
+  if (!looksLikeStl(buffer)) {
+    return res.status(400).json({ error: 'bad_file', message: 'Файл не похож на STL' })
   }
   const partInputs = Array.isArray(parts) ? parts : []
   if (partInputs.length > 40) {
     return res.status(400).json({ error: 'too_many_parts', message: 'Слишком много деталей (макс. 40)' })
   }
+
+  const decodedParts = []
+  let totalSize = buffer.length
+  for (let index = 0; index < partInputs.length; index++) {
+    const part = partInputs[index] || {}
+    if (typeof part.dataBase64 !== 'string' || part.dataBase64.length < 100) continue
+    const decodedPart = decodeBase64Strict(part.dataBase64, 150 * 1024 * 1024)
+    if (decodedPart.error === 'too_large') {
+      return res.status(413).json({ error: 'too_large', message: 'Деталь слишком большая' })
+    }
+    if (!decodedPart.buffer || !looksLikeStl(decodedPart.buffer)) {
+      return res.status(400).json({ error: 'bad_file', message: `Деталь ${index + 1} не похожа на STL` })
+    }
+    totalSize += decodedPart.buffer.length
+    if (totalSize > 200 * 1024 * 1024) {
+      return res.status(413).json({ error: 'too_large', message: 'Суммарный размер модели и деталей больше 200 МБ' })
+    }
+    decodedParts.push({ part, index, buffer: decodedPart.buffer })
+  }
+
   const id = crypto.randomUUID()
   const storedName = `${id}.stl`
   await saveUploadFile(storedName, buffer)
 
   const savedParts = []
-  let totalSize = buffer.length
-  for (let index = 0; index < partInputs.length; index++) {
-    const part = partInputs[index] || {}
-    if (typeof part.dataBase64 !== 'string' || part.dataBase64.length < 100) continue
-    const partBuffer = Buffer.from(part.dataBase64, 'base64')
-    if (!partBuffer.length) continue
-    totalSize += partBuffer.length
-    if (totalSize > 200 * 1024 * 1024) {
-      return res.status(413).json({ error: 'too_large', message: 'Суммарный размер модели и деталей больше 200 МБ' })
-    }
+  for (const { part, index, buffer: partBuffer } of decodedParts) {
     const partId = crypto.randomUUID()
     const partStoredName = `${id}-part-${partId}.stl`
     await saveUploadFile(partStoredName, partBuffer)
@@ -370,9 +738,13 @@ app.post('/api/models', requireUser, async (req, res) => {
     },
     smoothing: smoothing !== false,
     parts: savedParts,
-    thumbnail: typeof thumbnail === 'string' && thumbnail.startsWith('data:image/') ? thumbnail.slice(0, 1_500_000) : null,
+    thumbnail: sanitizeImageDataUrl(thumbnail),
+    portfolioVisible: false,
     shareToken: null,
     shareRevokedAt: null,
+    shareExpiresAt: null,
+    sharePasswordSalt: null,
+    sharePasswordHash: null,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     comments: [],
@@ -394,7 +766,7 @@ app.get('/api/models/:id', requireUser, (req, res) => {
   const events = (model.events || [])
     .slice()
     .reverse()
-    .slice(0, 100)
+    .slice(0, 500)
     .map((e) => ({
       id: e.id,
       type: e.type,
@@ -420,9 +792,17 @@ app.patch('/api/models/:id', requireUser, (req, res) => {
   const name = String(req.body?.name || '').trim()
   if (name) model.name = name.slice(0, 160)
   if (typeof req.body?.smoothing === 'boolean') model.smoothing = req.body.smoothing
+  if (typeof req.body?.portfolioVisible === 'boolean') model.portfolioVisible = req.body.portfolioVisible
   model.updatedAt = new Date().toISOString()
   save()
+  broadcastModel(model, { kind: 'model-updated' })
   res.json({ model: publicModel(model, req.user) })
+})
+
+app.get('/api/models/:id/stream', requireUser, (req, res) => {
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found' })
+  attachStream(modelStreams, model.id, req, res)
 })
 
 app.delete('/api/models/:id', requireUser, (req, res) => {
@@ -449,13 +829,51 @@ app.get('/api/models/:id/model', requireUser, async (req, res) => {
 app.post('/api/models/:id/share', requireUser, (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
-  if (!model.shareToken || model.shareRevokedAt) {
-    model.shareToken = crypto.randomBytes(10).toString('hex')
+  if (!model.shareToken || model.shareRevokedAt || isLinkExpired(model)) {
+    model.shareToken = crypto.randomBytes(20).toString('hex')
     model.shareRevokedAt = null
+    if (isLinkExpired(model)) model.shareExpiresAt = null
   }
   model.updatedAt = new Date().toISOString()
   save()
-  res.json({ token: model.shareToken })
+  res.json({ token: model.shareToken, shareExpiresAt: model.shareExpiresAt || null, shareHasPassword: Boolean(model.sharePasswordHash) })
+})
+
+app.patch('/api/models/:id/share', requireUser, (req, res) => {
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found' })
+  if (!model.shareToken) return res.status(400).json({ error: 'no_link', message: 'Сначала создайте ссылку' })
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'expiresAt')) {
+    const raw = req.body.expiresAt
+    if (!raw) {
+      model.shareExpiresAt = null
+    } else {
+      const time = new Date(raw).getTime()
+      if (!Number.isFinite(time)) return res.status(400).json({ error: 'bad_expires', message: 'Некорректная дата окончания' })
+      model.shareExpiresAt = new Date(time).toISOString()
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'password')) {
+    const raw = req.body.password
+    if (raw === null || raw === '') {
+      model.sharePasswordSalt = null
+      model.sharePasswordHash = null
+    } else {
+      const password = String(raw)
+      if (password.length < 4) return res.status(400).json({ error: 'bad_password', message: 'Пароль на ссылку минимум 4 символа' })
+      if (password.length > 100) return res.status(400).json({ error: 'bad_password', message: 'Пароль на ссылку слишком длинный' })
+      const { salt, hash } = hashPassword(password)
+      model.sharePasswordSalt = salt
+      model.sharePasswordHash = hash
+    }
+  }
+  model.updatedAt = new Date().toISOString()
+  save()
+  res.json({
+    ok: true,
+    shareExpiresAt: model.shareExpiresAt || null,
+    shareHasPassword: Boolean(model.sharePasswordHash),
+  })
 })
 
 app.post('/api/models/:id/share/revoke', requireUser, (req, res) => {
@@ -471,7 +889,7 @@ app.post('/api/models/:id/comments', requireUser, (req, res) => {
   if (!model) return res.status(404).json({ error: 'not_found' })
   const point = sanitizePoint(req.body?.point)
   const text = String(req.body?.text || '').trim().slice(0, 4000)
-  const sketch = typeof req.body?.sketch === 'string' && req.body.sketch.startsWith('data:image/') ? req.body.sketch.slice(0, 2_000_000) : null
+  const sketch = sanitizeImageDataUrl(req.body?.sketch, 2_000_000)
   const partId = resolvePartId(model, req.body?.partId)
   if (!point) return res.status(400).json({ error: 'bad_point', message: 'Нет точки на модели' })
   if (!partId) return res.status(400).json({ error: 'bad_part', message: 'Деталь не найдена' })
@@ -499,20 +917,44 @@ app.patch('/api/models/:id/comments/:commentId', requireUser, (req, res) => {
   const comment = (model.comments || []).find((c) => c.id === req.params.commentId)
   if (!comment) return res.status(404).json({ error: 'not_found' })
   if (typeof req.body?.resolved === 'boolean') comment.resolved = req.body.resolved
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'reply')) {
+    const raw = String(req.body.reply || '').trim().slice(0, 2000)
+    comment.reply = raw || null
+    comment.repliedAt = raw ? new Date().toISOString() : null
+  }
   save()
+  broadcastModel(model, { kind: 'comment-updated', commentId: comment.id, authorType: 'designer' })
   res.json({ comment: publicComment(comment) })
+})
+
+app.delete('/api/models/:id/comments/:commentId', requireUser, (req, res) => {
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found' })
+  const index = (model.comments || []).findIndex((c) => c.id === req.params.commentId)
+  if (index < 0) return res.status(404).json({ error: 'not_found' })
+  model.comments.splice(index, 1)
+  model.updatedAt = new Date().toISOString()
+  save()
+  broadcastModel(model, { kind: 'comment-deleted', commentId: req.params.commentId, authorType: 'designer' })
+  res.json({ ok: true })
 })
 
 /* ------------------------------- public -------------------------------- */
 
+app.get('/api/public/:token/stream', (req, res) => {
+  const model = findModelByToken(req.params.token)
+  if (!checkPublicAccess(req, res, model)) return
+  attachStream(modelStreams, model.id, req, res)
+})
+
 app.get('/api/public/:token', (req, res) => {
   const model = findModelByToken(req.params.token)
-  if (!isLinkAlive(model)) {
-    return res.status(404).json({ error: 'not_found', message: 'Ссылка недействительна или модель удалена' })
-  }
-  const visitorId = String(req.headers['x-visitor-id'] || req.query.vid || '').slice(0, 100)
-  const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'])
-  if (visitor && model.deletedFor?.[visitorId]) {
+  if (!checkPublicAccess(req, res, model)) return
+  const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
+  const visitorId = sanitizeVisitorId(rawVisitor)
+  if (rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
+  if (visitorId && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
     return res.json({ deleted: true, model: { name: model.name } })
   }
   if (visitor) {
@@ -551,9 +993,13 @@ app.get('/api/public/:token', (req, res) => {
 
 app.get('/api/public/:token/model', async (req, res) => {
   const model = findModelByToken(req.params.token)
-  if (!isLinkAlive(model)) return res.status(404).json({ error: 'not_found' })
-  const visitorId = String(req.headers['x-visitor-id'] || req.query.vid || '').slice(0, 100)
-  if (visitorId && model.deletedFor?.[visitorId]) return res.status(410).json({ error: 'deleted_for_visitor' })
+  if (!checkPublicAccess(req, res, model)) return
+  const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
+  const visitorId = sanitizeVisitorId(rawVisitor)
+  if (rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (visitorId && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
+    return res.status(410).json({ error: 'deleted_for_visitor' })
+  }
   const resolved = resolveModelFile(model, req.query.part)
   if (!resolved) return res.status(404).json({ error: 'part_not_found' })
   const localFile = await ensureLocalFile(resolved.storedName)
@@ -568,19 +1014,25 @@ app.get('/api/public/:token/model', async (req, res) => {
 
 app.post('/api/public/:token/events', (req, res) => {
   const model = findModelByToken(req.params.token)
-  if (!isLinkAlive(model)) return res.status(404).json({ error: 'not_found' })
-  const visitorId = String(req.body?.visitorId || '').slice(0, 100)
+  if (!checkPublicAccess(req, res, model)) return
+  if (!checkRateLimit(`public-events:${model.id}:${req.ip}`, 400, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много событий. Попробуйте позже.' })
+  }
+  const visitorId = sanitizeVisitorId(req.body?.visitorId || req.headers['x-visitor-id'])
+  if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
   const type = String(req.body?.type || '')
   if (!['download-model', 'download-card', 'measure', 'view'].includes(type)) {
     return res.status(400).json({ error: 'bad_type' })
   }
-  ensureVisitor(model, visitorId, req.headers['user-agent'])
+  ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
   if (type === 'view') {
     const lastView = (model.events || []).filter((e) => e.type === 'view' && e.visitorId === visitorId).at(-1)
     if (lastView && Date.now() - new Date(lastView.at).getTime() < 60_000) return res.json({ ok: true })
   }
+  const rawShrink = Number(req.body?.shrinkPct)
+  const shrinkPct = Number.isFinite(rawShrink) && rawShrink >= 0 && rawShrink <= 25 ? rawShrink : null
   addEvent(model, visitorId, type, {
-    shrinkPct: Number.isFinite(Number(req.body?.shrinkPct)) ? Number(req.body.shrinkPct) : null,
+    shrinkPct,
     kind: req.body?.kind ? String(req.body.kind).slice(0, 40) : null,
   })
   save()
@@ -589,18 +1041,21 @@ app.post('/api/public/:token/events', (req, res) => {
 
 app.post('/api/public/:token/comments', (req, res) => {
   const model = findModelByToken(req.params.token)
-  if (!isLinkAlive(model)) return res.status(404).json({ error: 'not_found' })
-  const visitorId = String(req.body?.visitorId || '').slice(0, 100)
-  if (!visitorId) return res.status(400).json({ error: 'no_visitor' })
-  if (model.deletedFor?.[visitorId]) return res.status(410).json({ error: 'deleted_for_visitor' })
+  if (!checkPublicAccess(req, res, model)) return
+  if (!checkRateLimit(`public-comment:${req.ip}:${model.id}`, 60, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много правок подряд. Попробуйте позже.' })
+  }
+  const visitorId = sanitizeVisitorId(req.body?.visitorId)
+  if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) return res.status(410).json({ error: 'deleted_for_visitor' })
   const point = sanitizePoint(req.body?.point)
   const text = String(req.body?.text || '').trim().slice(0, 4000)
-  const sketch = typeof req.body?.sketch === 'string' && req.body.sketch.startsWith('data:image/') ? req.body.sketch.slice(0, 2_000_000) : null
+  const sketch = sanitizeImageDataUrl(req.body?.sketch, 2_000_000)
   const partId = resolvePartId(model, req.body?.partId)
   if (!point) return res.status(400).json({ error: 'bad_point', message: 'Нет точки на модели' })
   if (!partId) return res.status(400).json({ error: 'bad_part', message: 'Деталь не найдена' })
   if (!text && !sketch) return res.status(400).json({ error: 'empty', message: 'Добавьте текст или рисунок' })
-  const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'])
+  const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
   const comment = {
     id: crypto.randomUUID(),
     authorType: 'client',
@@ -612,6 +1067,8 @@ app.post('/api/public/:token/comments', (req, res) => {
     sketch,
     createdAt: new Date().toISOString(),
     resolved: false,
+    reply: null,
+    repliedAt: null,
   }
   model.comments.push(comment)
   addEvent(model, visitorId, 'comment', { kind: 'client' })
@@ -619,17 +1076,67 @@ app.post('/api/public/:token/comments', (req, res) => {
   res.json({ comment: publicComment(comment), visitor: visitor ? { label: visitor.label } : null })
 })
 
+app.delete('/api/public/:token/comments/:commentId', (req, res) => {
+  const model = findModelByToken(req.params.token)
+  if (!checkPublicAccess(req, res, model)) return
+  const visitorId = sanitizeVisitorId(req.body?.visitorId || req.headers['x-visitor-id'])
+  if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) return res.status(410).json({ error: 'deleted_for_visitor' })
+  const index = (model.comments || []).findIndex((c) => c.id === req.params.commentId)
+  if (index < 0) return res.status(404).json({ error: 'not_found' })
+  if (model.comments[index].visitorId !== visitorId) {
+    return res.status(403).json({ error: 'forbidden', message: 'Можно удалить только свою правку' })
+  }
+  model.comments.splice(index, 1)
+  model.updatedAt = new Date().toISOString()
+  save()
+  broadcastModel(model, { kind: 'comment-deleted', commentId: req.params.commentId, authorType: 'client' })
+  res.json({ ok: true })
+})
+
 app.post('/api/public/:token/delete', (req, res) => {
   const model = findModelByToken(req.params.token)
-  if (!isLinkAlive(model)) return res.status(404).json({ error: 'not_found' })
-  const visitorId = String(req.body?.visitorId || '').slice(0, 100)
-  if (!visitorId) return res.status(400).json({ error: 'no_visitor' })
-  model.deletedFor = model.deletedFor || {}
-  model.deletedFor[visitorId] = new Date().toISOString()
-  ensureVisitor(model, visitorId, req.headers['user-agent'])
+  if (!checkPublicAccess(req, res, model)) return
+  const visitorId = sanitizeVisitorId(req.body?.visitorId || req.headers['x-visitor-id'])
+  if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (!setDeletedFor(model, visitorId)) {
+    return res.status(429).json({ error: 'too_many_visitors', message: 'Слишком много гостей для этой ссылки' })
+  }
+  ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
   addEvent(model, visitorId, 'delete')
   save()
   res.json({ ok: true })
+})
+
+app.get('/api/portfolio/:userId', (req, res) => {
+  const user = db.users.find((item) => item.id === req.params.userId)
+  if (!user) return res.status(404).json({ error: 'not_found', message: 'Дизайнер не найден' })
+  const models = db.models
+    .filter((m) => m.ownerId === user.id && !m.deletedAt && m.portfolioVisible)
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .map((m) => ({
+      id: m.id,
+      name: m.name,
+      fileName: m.fileName,
+      thumbnail: m.thumbnail || null,
+      size: m.size,
+      stats: m.stats,
+      createdAt: m.createdAt,
+      shareToken: isLinkAlive(m) ? m.shareToken : null,
+      shareHasPassword: Boolean(m.sharePasswordHash),
+    }))
+  const pub = publicUser(user)
+  res.json({
+    designer: {
+      id: pub.id,
+      name: pub.name,
+      avatar: pub.avatar,
+      portfolio: pub.portfolio,
+      portfolioLink: pub.portfolioLink,
+      createdAt: pub.createdAt,
+    },
+    models,
+  })
 })
 
 /* ------------------------------ static --------------------------------- */
@@ -651,13 +1158,15 @@ if (fs.existsSync(DIST)) {
 }
 
 app.use((error, req, res, next) => {
-  console.error(error)
   if (res.headersSent) return next(error)
-  const status = error?.type === 'entity.too.large' ? 413 : 500
-  res.status(status).json({
-    error: status === 413 ? 'too_large' : 'server_error',
-    message: status === 413 ? 'Файл слишком большой' : 'Внутренняя ошибка сервера',
-  })
+  if (error?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'too_large', message: 'Файл слишком большой' })
+  }
+  if (error?.type === 'entity.parse.failed' || error instanceof SyntaxError) {
+    return res.status(400).json({ error: 'bad_json', message: 'Некорректный JSON' })
+  }
+  console.error(error)
+  res.status(500).json({ error: 'server_error', message: 'Внутренняя ошибка сервера' })
 })
 
 await initPostgres()

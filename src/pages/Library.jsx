@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import { api, formatDate } from '../api'
@@ -6,11 +6,55 @@ import Logo from '../components/ui/Logo'
 import Modal from '../components/ui/Modal'
 import UploadModal from '../components/UploadModal'
 import ShareModal from '../components/ShareModal'
+import ProfileModal from '../components/ProfileModal'
+import Tutorial from '../components/Tutorial'
 import { Badge, Spinner } from '../components/ui/Bits'
 import {
   UploadIcon, PlusIcon, LinkIcon, TrashIcon, EyeIcon, DownloadIcon, MessageIcon,
-  CubeIcon, LogoutIcon, UserIcon, ChartIcon, SearchIcon, ChevronDownIcon, CloseIcon,
+  CubeIcon, LogoutIcon, UserIcon, SearchIcon, ChevronDownIcon, CloseIcon, ClockIcon,
 } from '../components/ui/icons'
+
+const TOUR_KEY = 'jewelcast_tour_v1'
+
+function linkActive(model) {
+  if (!model) return false
+  if (!model.shareToken || model.shareRevokedAt) return false
+  if (model.shareExpiresAt && new Date(model.shareExpiresAt).getTime() < Date.now()) return false
+  if (typeof model.shareAlive === 'boolean') return model.shareAlive
+  return true
+}
+const TOUR_STEPS = [
+  {
+    target: 'stats',
+    title: 'Сводка по библиотеке',
+    text: 'Здесь видно, сколько у вас моделей, просмотров, скачиваний и правок.',
+  },
+  {
+    target: 'upload',
+    title: 'Загрузка 3D-модели',
+    text: 'Нажмите «Загрузить модель» и выберите STL. JewelCast посчитает объём, вес, габариты и сделает превью.',
+  },
+  {
+    target: 'filters',
+    title: 'Поиск и фильтры',
+    text: 'Ищите модель по названию или файлу, фильтруйте по правкам и статусу ссылки.',
+  },
+  {
+    target: 'models',
+    title: 'Карточки моделей',
+    text: 'Откройте модель, чтобы смотреть 3D, правки и аналитику. Кнопка-ссылка создаёт ссылку клиенту, корзина удаляет модель.',
+  },
+  {
+    target: 'profile',
+    title: 'Профиль',
+    text: 'Нажмите на свой профиль, чтобы сменить ник и поставить аватар.',
+  },
+  {
+    target: 'help',
+    title: 'Обучение всегда под рукой',
+    text: 'Запустить этот мини-туториал заново можно кнопкой с вопросительным знаком.',
+  },
+]
 
 const SORTS = [
   { id: 'newest', label: 'Сначала новые' },
@@ -39,8 +83,14 @@ export default function Library() {
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState('newest')
   const [filter, setFilter] = useState('all')
+  const [profileOpen, setProfileOpen] = useState(false)
+  const [tourOpen, setTourOpen] = useState(false)
+  const [notifications, setNotifications] = useState([])
+  const [unread, setUnread] = useState(0)
+  const [notifOpen, setNotifOpen] = useState(false)
+  const [liveToast, setLiveToast] = useState('')
 
-  const load = async () => {
+  const load = useCallback(async () => {
     try {
       const result = await api.listModels()
       setData(result)
@@ -48,23 +98,90 @@ export default function Library() {
     } catch (err) {
       setError(err.message || 'Не удалось загрузить библиотеку')
     }
-  }
+  }, [])
 
   useEffect(() => {
     load()
-  }, [])
+  }, [load])
+
+  useEffect(() => {
+    if (!liveToast) return
+    const timer = setTimeout(() => setLiveToast(''), 3400)
+    return () => clearTimeout(timer)
+  }, [liveToast])
+
+  useEffect(() => {
+    const source = new EventSource('/api/stream')
+    let refreshTimer = null
+    const scheduleLoad = () => {
+      clearTimeout(refreshTimer)
+      refreshTimer = setTimeout(() => load(), 240)
+    }
+    source.onmessage = (event) => {
+      let payload
+      try {
+        payload = JSON.parse(event.data)
+      } catch {
+        return
+      }
+      if (!payload || payload.kind === 'connected') return
+      scheduleLoad()
+      if (payload.kind === 'event' && payload.event) {
+        const ev = payload.event
+        if (ev.meta?.kind === 'designer') return
+        const who = ev.visitorLabel || 'Гость'
+        const modelName = payload.modelName || 'модель'
+        let text = ''
+        if (ev.type === 'view') text = `${who} открыл «${modelName}»`
+        else if (ev.type === 'download-model') text = `${who} скачал STL «${modelName}»`
+        else if (ev.type === 'download-card') text = `${who} скачал техкарту «${modelName}»`
+        else if (ev.type === 'comment') text = `${who} оставил правку в «${modelName}»`
+        if (!text) return
+        const item = {
+          id: ev.id || `${Date.now()}-${Math.random()}`,
+          text,
+          at: ev.at,
+          modelId: payload.modelId,
+        }
+        setNotifications((prev) => [item, ...prev].slice(0, 30))
+        setUnread((value) => value + 1)
+        setLiveToast(text)
+      }
+    }
+    return () => {
+      clearTimeout(refreshTimer)
+      source.close()
+    }
+  }, [load])
+
+  useEffect(() => {
+    if (!data) return
+    try {
+      if (!localStorage.getItem(TOUR_KEY)) setTourOpen(true)
+    } catch {
+      // localStorage недоступен — просто не показываем авто-туториал
+    }
+  }, [data])
+
+  const closeTour = () => {
+    setTourOpen(false)
+    try {
+      localStorage.setItem(TOUR_KEY, '1')
+    } catch {
+      // ignore
+    }
+  }
 
   const models = data?.models || []
   const totals = data?.totals
 
   const filteredModels = useMemo(() => {
     const search = query.trim().toLowerCase()
-    const alive = (model) => Boolean(model.shareToken && !model.shareRevokedAt)
     const list = models.filter((model) => {
       if (search && !`${model.name} ${model.fileName}`.toLowerCase().includes(search)) return false
       if (filter === 'comments' && !(model.counts?.comments > 0)) return false
-      if (filter === 'live' && !alive(model)) return false
-      if (filter === 'draft' && alive(model)) return false
+      if (filter === 'live' && !linkActive(model)) return false
+      if (filter === 'draft' && linkActive(model)) return false
       return true
     })
     const sorted = [...list]
@@ -79,8 +196,8 @@ export default function Library() {
     () => ({
       all: models.length,
       comments: models.filter((model) => model.counts?.comments > 0).length,
-      live: models.filter((model) => model.shareToken && !model.shareRevokedAt).length,
-      draft: models.filter((model) => !model.shareToken || model.shareRevokedAt).length,
+      live: models.filter((model) => linkActive(model)).length,
+      draft: models.filter((model) => !linkActive(model)).length,
     }),
     [models],
   )
@@ -91,12 +208,19 @@ export default function Library() {
     setBusyId(model.id)
     try {
       let token = model.shareToken
-      if (!token || model.shareRevokedAt) {
+      if (!linkActive(model)) {
         const result = await api.shareModel(model.id)
         token = result.token
         setData((prev) => prev && {
           ...prev,
-          models: prev.models.map((m) => (m.id === model.id ? { ...m, shareToken: token, shareRevokedAt: null } : m)),
+          models: prev.models.map((m) => (m.id === model.id ? {
+            ...m,
+            shareToken: token,
+            shareRevokedAt: null,
+            shareExpiresAt: result.shareExpiresAt ?? null,
+            shareHasPassword: Boolean(result.shareHasPassword),
+            shareAlive: true,
+          } : m)),
         })
       }
       setShare({ open: true, token, modelName: model.name, id: model.id })
@@ -128,29 +252,88 @@ export default function Library() {
 
   const stats = useMemo(
     () => [
-      { icon: CubeIcon, label: 'моделей', value: formatNumber(models.length) },
-      { icon: EyeIcon, label: 'просмотров', value: formatNumber(totals?.views ?? 0) },
-      { icon: DownloadIcon, label: 'скачиваний', value: formatNumber(totals?.downloads ?? 0) },
-      { icon: MessageIcon, label: 'комментариев', value: formatNumber(totals?.comments ?? 0) },
+      { icon: CubeIcon, label: plural(models.length, ['модель', 'модели', 'моделей']), value: formatNumber(models.length) },
+      { icon: EyeIcon, label: plural(totals?.views ?? 0, ['просмотр', 'просмотра', 'просмотров']), value: formatNumber(totals?.views ?? 0) },
+      { icon: DownloadIcon, label: plural(totals?.downloads ?? 0, ['скачивание', 'скачивания', 'скачиваний']), value: formatNumber(totals?.downloads ?? 0) },
+      { icon: MessageIcon, label: plural(totals?.comments ?? 0, ['правка', 'правки', 'правок']), value: formatNumber(totals?.comments ?? 0) },
     ],
     [models.length, totals],
   )
 
+  const userInitial = user?.name?.trim()?.[0] || ''
+
   return (
     <div className="min-h-screen bg-bg text-text">
       <header className="sticky top-0 z-30 bg-panel/90 backdrop-blur border-b border-border">
-        <div className="max-w-6xl mx-auto h-16 px-4 md:px-6 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-4 min-w-0">
-            <Logo compact />
-            <div className="hidden sm:block h-6 w-px bg-border" />
-            <div className="hidden sm:block text-[11px] uppercase tracking-[0.18em] text-muted truncate">
-              Кабинет дизайнера
-            </div>
+        <div className="max-w-6xl mx-auto h-16 px-4 md:px-6 flex items-center justify-between gap-3">
+          <div className="hidden sm:block text-[11px] uppercase tracking-[0.18em] text-muted truncate">
+            Кабинет дизайнера
           </div>
 
-          <div className="flex items-center gap-2 md:gap-3">
+          <div className="flex items-center gap-2 md:gap-3 ml-auto">
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => { setNotifOpen((open) => !open); setUnread(0) }}
+                title="Уведомления"
+                aria-label="Уведомления"
+                className="relative w-9 h-9 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center"
+              >
+                <ClockIcon className="w-4 h-4" />
+                {unread > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#ff453a] text-white text-[9px] font-bold flex items-center justify-center">
+                    {unread > 9 ? '9+' : unread}
+                  </span>
+                )}
+              </button>
+              {notifOpen && (
+                <div className="absolute right-0 top-11 w-[min(88vw,340px)] bg-panel border border-border rounded-xl shadow-2xl z-50 overflow-hidden">
+                  <div className="flex items-center justify-between px-3 py-2 border-b border-border">
+                    <span className="text-[10px] uppercase tracking-[0.16em] text-muted">Уведомления</span>
+                    <button
+                      type="button"
+                      onClick={() => setNotifications([])}
+                      className="text-[10px] text-muted hover:text-silver transition-colors"
+                    >
+                      Очистить
+                    </button>
+                  </div>
+                  <div className="max-h-72 overflow-y-auto p-1.5 space-y-1">
+                    {notifications.length === 0 ? (
+                      <div className="px-3 py-6 text-center text-[11px] text-muted">
+                        Пока тихо. Здесь появятся просмотры, скачивания и правки клиентов.
+                      </div>
+                    ) : notifications.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setNotifOpen(false)
+                          if (item.modelId) navigate(`/model/${item.modelId}`)
+                        }}
+                        className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-panelLight/70 transition-colors"
+                      >
+                        <div className="text-[11px] text-silver leading-snug">{item.text}</div>
+                        <div className="text-[10px] text-muted mt-0.5">{formatDate(item.at)}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
             <button
               type="button"
+              data-tour="help"
+              onClick={() => setTourOpen(true)}
+              title="Мини-туториал"
+              aria-label="Мини-туториал"
+              className="w-9 h-9 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center text-sm font-bold"
+            >
+              ?
+            </button>
+            <button
+              type="button"
+              data-tour="upload"
               onClick={() => setUploadOpen(true)}
               className="h-9 px-3 md:px-4 rounded-lg bg-silver text-bg text-xs md:text-sm font-semibold hover:opacity-90 transition inline-flex items-center gap-2"
             >
@@ -160,29 +343,34 @@ export default function Library() {
             </button>
             <button
               type="button"
+              data-tour="profile"
+              onClick={() => setProfileOpen(true)}
+              title="Открыть профиль"
+              className="flex items-center gap-2 md:pl-3 md:pr-2 md:py-1 md:-my-1 md:rounded-lg md:border-l md:border-border hover:bg-panelLight/60 transition-colors text-left"
+            >
+              <span className="w-9 h-9 md:w-8 md:h-8 rounded-full overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-[11px] font-bold uppercase shrink-0">
+                {user?.avatar ? (
+                  <img src={user.avatar} alt="Аватар" className="w-full h-full object-cover" />
+                ) : userInitial ? (
+                  <span>{userInitial}</span>
+                ) : (
+                  <UserIcon className="w-4 h-4 md:w-3.5 md:h-3.5" />
+                )}
+              </span>
+              <span className="hidden md:block leading-tight min-w-0">
+                <span className="block text-xs text-text font-medium max-w-[140px] truncate">{user?.name}</span>
+                <span className="block text-[10px] text-muted max-w-[140px] truncate">{user?.email}</span>
+              </span>
+            </button>
+            <button
+              type="button"
               onClick={handleLogout}
               title="Выйти"
-              className="md:hidden w-9 h-9 rounded-lg border border-border text-muted hover:text-white transition flex items-center justify-center"
+              className="w-9 h-9 md:w-8 md:h-8 rounded-lg border border-border text-muted hover:text-white hover:border-silver/40 transition flex items-center justify-center"
             >
               <LogoutIcon className="w-4 h-4" />
             </button>
-            <div className="hidden md:flex items-center gap-2 pl-3 border-l border-border">
-              <div className="w-7 h-7 rounded-full bg-panelLight border border-border flex items-center justify-center text-silver text-[11px] font-bold uppercase">
-                {user?.name?.trim()?.[0] || <UserIcon className="w-3.5 h-3.5" />}
-              </div>
-              <div className="leading-tight">
-                <div className="text-xs text-text font-medium max-w-[140px] truncate">{user?.name}</div>
-                <div className="text-[10px] text-muted max-w-[140px] truncate">{user?.email}</div>
-              </div>
-              <button
-                type="button"
-                onClick={handleLogout}
-                title="Выйти"
-                className="ml-1 w-8 h-8 rounded-lg border border-border text-muted hover:text-white hover:border-silver/40 transition flex items-center justify-center"
-              >
-                <LogoutIcon className="w-4 h-4" />
-              </button>
-            </div>
+            <Logo compact />
           </div>
         </div>
       </header>
@@ -191,11 +379,8 @@ export default function Library() {
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
           <div>
             <h1 className="text-2xl md:text-3xl font-bold text-white tracking-tight">Библиотека моделей</h1>
-            <p className="text-sm text-muted mt-2 max-w-2xl">
-              Загрузите STL и получите ссылку для клиента. Просмотры, скачивания и правки собираются по каждой модели.
-            </p>
           </div>
-          <div className="grid grid-cols-4 gap-2 md:gap-3">
+          <div data-tour="stats" className="grid grid-cols-4 gap-2 md:gap-3 rounded-xl">
             {stats.map((stat) => (
               <div key={stat.label} className="bg-panel border border-border rounded-xl px-3 py-2.5 min-w-[74px]">
                 <stat.icon className="w-4 h-4 text-silver/70" />
@@ -210,7 +395,7 @@ export default function Library() {
           <div className="mt-6 text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">{error}</div>
         )}
 
-        <div className="mt-8 flex flex-col gap-3">
+        <div data-tour="filters" className="mt-8 flex flex-col gap-3 rounded-xl">
           <div className="flex flex-col sm:flex-row gap-2">
             <div className="relative flex-1">
               <SearchIcon className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
@@ -280,6 +465,7 @@ export default function Library() {
           </div>
         </div>
 
+        <div data-tour="models" className="rounded-2xl">
         {!data && !error && (
           <div className="mt-4 grid sm:grid-cols-2 lg:grid-cols-3 gap-4" aria-hidden="true">
             {Array.from({ length: 6 }).map((_, index) => (
@@ -329,7 +515,7 @@ export default function Library() {
 
         <div className="mt-4 grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {filteredModels.map((model) => {
-            const linkAlive = Boolean(model.shareToken && !model.shareRevokedAt)
+            const linkAlive = linkActive(model)
             return (
             <article
               key={model.id}
@@ -416,26 +602,46 @@ export default function Library() {
             )
           })}
         </div>
-
-        <div className="mt-10 grid md:grid-cols-3 gap-3 text-xs text-muted">
-          <InfoCard icon={LinkIcon} title="Ссылка без регистрации" text="Клиент открывает модель сразу — без аккаунта и приложения." />
-          <InfoCard icon={MessageIcon} title="Правки точками" text="Клик по модели оставляет комментарий или рисунок в этом месте." />
-          <InfoCard icon={ChartIcon} title="Аналитика" text="Видно, кто смотрел, скачивал и оставлял правки." />
         </div>
       </main>
 
+      {liveToast && (
+        <div className="fixed bottom-5 inset-x-0 z-[90] flex justify-center px-4 pointer-events-none">
+          <div className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg px-3.5 py-2 shadow-xl animate-fade-in inline-flex items-center gap-2">
+            <ClockIcon className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+            {liveToast}
+          </div>
+        </div>
+      )}
+
       <UploadModal open={uploadOpen} onClose={() => setUploadOpen(false)} onUploaded={load} />
+      <ProfileModal open={profileOpen} onClose={() => setProfileOpen(false)} />
+      <Tutorial open={tourOpen} steps={TOUR_STEPS} onClose={closeTour} />
       <ShareModal
         open={share.open}
         onClose={() => setShare({ open: false, token: '', modelName: '', id: '' })}
         token={share.token}
+        modelId={share.id}
         modelName={share.modelName}
+        shareExpiresAt={models.find((m) => m.id === share.id)?.shareExpiresAt}
+        shareHasPassword={models.find((m) => m.id === share.id)?.shareHasPassword}
+        onShareSettings={(settings) => {
+          setData((prev) => prev && {
+            ...prev,
+            models: prev.models.map((m) => (m.id === share.id ? {
+              ...m,
+              shareExpiresAt: settings.shareExpiresAt ?? null,
+              shareHasPassword: Boolean(settings.shareHasPassword),
+              shareAlive: !(settings.shareExpiresAt && new Date(settings.shareExpiresAt).getTime() < Date.now()),
+            } : m)),
+          })
+        }}
         onRevoke={async () => {
           try {
             await api.revokeShare(share.id)
             setData((prev) => prev && {
               ...prev,
-              models: prev.models.map((m) => (m.id === share.id ? { ...m, shareRevokedAt: new Date().toISOString() } : m)),
+              models: prev.models.map((m) => (m.id === share.id ? { ...m, shareRevokedAt: new Date().toISOString(), shareAlive: false } : m)),
             })
             setShare({ open: false, token: '', modelName: '', id: '' })
           } catch (err) {
@@ -490,18 +696,4 @@ function plural(count, forms) {
 
 function formatNumber(value) {
   return Number(value || 0).toLocaleString('ru-RU')
-}
-
-function InfoCard({ icon: Icon, title, text }) {
-  return (
-    <div className="bg-panel border border-border rounded-xl p-4 flex gap-3">
-      <div className="w-8 h-8 rounded-lg bg-panelLight border border-border flex items-center justify-center text-silver shrink-0">
-        <Icon className="w-4 h-4" />
-      </div>
-      <div>
-        <div className="text-xs font-semibold text-text">{title}</div>
-        <div className="text-[11px] text-muted mt-1 leading-relaxed">{text}</div>
-      </div>
-    </div>
-  )
 }

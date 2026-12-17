@@ -1,12 +1,58 @@
 import { useState, useMemo, useEffect, useCallback } from 'react'
 import { Canvas, useThree, useLoader } from '@react-three/fiber'
-import { OrbitControls, Center, Environment, Html, GizmoHelper, GizmoViewport } from '@react-three/drei'
+import { OrbitControls, Center, Html, GizmoHelper, GizmoViewport } from '@react-three/drei'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import * as THREE from 'three'
 import { applyAutoSmoothNormals } from '../smoothing'
 import { useStore } from '../store'
 import { analyzeGeometry, checkMesh } from '../utils'
 import ExportDrawing from './ExportDrawing'
+
+const smoothedCache = new Map()
+const SMOOTHED_CACHE_LIMIT = 8
+
+function getSmoothedGeometry(geometry, cacheKey) {
+  if (!geometry?.attributes?.position?.count) return null
+  if (cacheKey && smoothedCache.has(cacheKey)) return smoothedCache.get(cacheKey)
+  const g = geometry.clone()
+  g.computeBoundingBox()
+  const bb = g.boundingBox
+  if (bb) {
+    g.translate(-(bb.min.x + bb.max.x) / 2, -(bb.min.y + bb.max.y) / 2, -(bb.min.z + bb.max.z) / 2)
+  }
+  const smoothed = applyAutoSmoothNormals(g)
+  smoothed.computeBoundingBox()
+  if (cacheKey) {
+    smoothedCache.set(cacheKey, smoothed)
+    if (smoothedCache.size > SMOOTHED_CACHE_LIMIT) {
+      const oldest = smoothedCache.keys().next().value
+      smoothedCache.delete(oldest)
+    }
+  }
+  return smoothed
+}
+
+function StudioEnvironment() {
+  const { gl, scene } = useThree()
+  useEffect(() => {
+    const pmrem = new THREE.PMREMGenerator(gl)
+    const envScene = new RoomEnvironment()
+    const renderTarget = pmrem.fromScene(envScene, 0.04)
+    scene.environment = renderTarget.texture
+    return () => {
+      scene.environment = null
+      renderTarget.dispose()
+      pmrem.dispose()
+      envScene.traverse((object) => {
+        object.geometry?.dispose?.()
+        if (Array.isArray(object.material)) object.material.forEach((material) => material.dispose?.())
+        else object.material?.dispose?.()
+      })
+    }
+  }, [gl, scene])
+  return null
+}
 
 export default function Viewport({
   allowDrop = false,
@@ -14,6 +60,7 @@ export default function Viewport({
   onAnnotationClick = null,
   onSelectAnnotation = null,
   selectedAnnotationId = null,
+  tourId = null,
 }) {
   const modelUrl = useStore((s) => s.modelUrl)
   const viewMode = useStore((s) => s.viewMode)
@@ -65,6 +112,7 @@ export default function Viewport({
 
   return (
     <div
+      data-tour={tourId || undefined}
       className="flex-1 bg-bg relative min-h-0"
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -97,13 +145,19 @@ export default function Viewport({
 
       <Canvas
         camera={{ position: [50, 40, 50], fov: 45 }}
-        gl={{ localClippingEnabled: true, preserveDrawingBuffer: true }}
+        gl={{
+          localClippingEnabled: true,
+          preserveDrawingBuffer: true,
+          toneMapping: THREE.ACESFilmicToneMapping,
+          toneMappingExposure: 1.05,
+        }}
         className={activeTool === 'comment' ? 'cursor-crosshair' : ''}
       >
-        <ambientLight intensity={0.5} />
+        <ambientLight intensity={0.45} />
         <directionalLight position={[10, 10, 10]} intensity={2} />
         <directionalLight position={[-10, -10, -5]} intensity={1} />
-        <Environment preset="city" />
+        <directionalLight position={[0, 18, 0]} intensity={0.55} />
+        <StudioEnvironment />
 
         <Center>
           {modelUrl ? (
@@ -190,7 +244,8 @@ function ModelViewer({
   const geometry = useLoader(STLLoader, url)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
   const materials = useStore((s) => s.materials)
-  const color = materials.find((m) => m.id === activeMaterialId)?.color || '#C0C5CE'
+  const activeMaterial = materials.find((m) => m.id === activeMaterialId)
+  const color = activeMaterial?.color || '#C0C5CE'
 
   const measureStart = useStore((s) => s.measureStart)
   const setMeasureStart = useStore((s) => s.setMeasureStart)
@@ -200,15 +255,8 @@ function ModelViewer({
 
   const centered = useMemo(() => {
     if (!isValid) return null
-    const g = geometry.clone()
-    g.computeBoundingBox()
-    const bb = g.boundingBox
-    if (!bb) return g
-    g.translate(-(bb.min.x + bb.max.x) / 2, -(bb.min.y + bb.max.y) / 2, -(bb.min.z + bb.max.z) / 2)
-    const smoothed = applyAutoSmoothNormals(g)
-    smoothed.computeBoundingBox()
-    return smoothed
-  }, [geometry, isValid])
+    return getSmoothedGeometry(geometry, `${url}:${geometry.uuid}`)
+  }, [geometry, isValid, url])
 
   const markerRadius = useMemo(() => {
     if (!centered?.boundingBox) return 0.25
@@ -266,7 +314,15 @@ function ModelViewer({
       mainMat = <meshStandardMaterial color={color} transparent={true} opacity={0.2} metalness={1} roughness={0.1} {...clipProps} />
       break
     default:
-      mainMat = <meshStandardMaterial color={color} metalness={1} roughness={0.2} envMapIntensity={1.5} {...clipProps} />
+      mainMat = (
+        <meshStandardMaterial
+          color={color}
+          metalness={activeMaterial?.metalness ?? 1}
+          roughness={activeMaterial?.roughness ?? 0.2}
+          envMapIntensity={activeMaterial?.envMapIntensity ?? 1.5}
+          {...clipProps}
+        />
+      )
   }
 
   return (

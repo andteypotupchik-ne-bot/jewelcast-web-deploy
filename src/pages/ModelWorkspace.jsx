@@ -36,6 +36,7 @@ export default function ModelWorkspace() {
   const setActiveTool = useStore((s) => s.setActiveTool)
   const setIsExporting = useStore((s) => s.setIsExporting)
   const setExportShrink = useStore((s) => s.setExportShrink)
+  const setExportFormat = useStore((s) => s.setExportFormat)
   const setClippingEnabled = useStore((s) => s.setClippingEnabled)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
   const materials = useStore((s) => s.materials)
@@ -55,6 +56,7 @@ export default function ModelWorkspace() {
   const [commentOpen, setCommentOpen] = useState(false)
   const [savingComment, setSavingComment] = useState(false)
   const [selectedComment, setSelectedComment] = useState(null)
+  const [commentToDelete, setCommentToDelete] = useState(null)
   const [busyCommentId, setBusyCommentId] = useState('')
   const [toast, setToast] = useState('')
 
@@ -103,9 +105,46 @@ export default function ModelWorkspace() {
 
   useEffect(() => {
     if (!toast) return
-    const timer = setTimeout(() => setToast(''), 3000)
+    const timer = setTimeout(() => setToast(''), 3200)
     return () => clearTimeout(timer)
   }, [toast])
+
+  useEffect(() => {
+    if (!model?.id) return
+    const source = new EventSource(`/api/models/${model.id}/stream`)
+    let refreshTimer = null
+    const scheduleRefresh = () => {
+      clearTimeout(refreshTimer)
+      refreshTimer = setTimeout(() => load(), 220)
+    }
+    source.onmessage = (event) => {
+      let payload
+      try {
+        payload = JSON.parse(event.data)
+      } catch {
+        return
+      }
+      if (!payload || payload.kind === 'connected') return
+      scheduleRefresh()
+      if (payload.kind === 'event' && payload.event) {
+        const ev = payload.event
+        if (ev.meta?.kind === 'designer') return
+        const who = ev.visitorLabel || 'Гость'
+        if (ev.type === 'view') setToast(`${who} открыл модель`)
+        else if (ev.type === 'download-model') setToast(`${who} скачал STL`)
+        else if (ev.type === 'download-card') setToast(`${who} скачал техкарту`)
+        else if (ev.type === 'comment') setToast(`${who} оставил правку`)
+      } else if (payload.kind === 'comment-added' && payload.authorType === 'client') {
+        setToast('Клиент оставил новую правку')
+      } else if (payload.kind === 'comment-updated' && payload.authorType === 'client') {
+        setToast('Клиент обновил правку')
+      }
+    }
+    return () => {
+      clearTimeout(refreshTimer)
+      source.close()
+    }
+  }, [model?.id, load])
 
   useEffect(() => {
     setSelectedPart('assembly')
@@ -143,10 +182,21 @@ export default function ModelWorkspace() {
   const openShare = async () => {
     try {
       let token = model.shareToken
-      if (!token || model.shareRevokedAt) {
+      const linkExpired = model.shareExpiresAt && new Date(model.shareExpiresAt).getTime() < Date.now()
+      if (!model.shareAlive || linkExpired) {
         const result = await api.shareModel(model.id)
         token = result.token
-        setData((prev) => ({ ...prev, model: { ...prev.model, shareToken: token, shareRevokedAt: null } }))
+        setData((prev) => ({
+          ...prev,
+          model: {
+            ...prev.model,
+            shareToken: token,
+            shareRevokedAt: null,
+            shareExpiresAt: result.shareExpiresAt ?? null,
+            shareHasPassword: Boolean(result.shareHasPassword),
+            shareAlive: true,
+          },
+        }))
       }
       setShare({ open: true, token })
     } catch (err) {
@@ -198,6 +248,47 @@ export default function ModelWorkspace() {
     }
   }
 
+  const replyComment = async (comment, reply) => {
+    setBusyCommentId(comment.id)
+    try {
+      await api.updateComment(model.id, comment.id, { reply })
+      await load()
+      setToast(reply ? 'Ответ сохранён' : 'Ответ удалён')
+    } catch (err) {
+      setError(err.message || 'Не удалось сохранить ответ')
+    } finally {
+      setBusyCommentId('')
+    }
+  }
+
+  const togglePortfolio = async () => {
+    try {
+      const next = !model.portfolioVisible
+      await api.updateModel(model.id, { portfolioVisible: next })
+      await load()
+      setToast(next ? 'Модель добавлена в портфолио' : 'Модель скрыта из портфолио')
+    } catch (err) {
+      setError(err.message || 'Не удалось обновить портфолио')
+    }
+  }
+
+  const deleteComment = async () => {
+    if (!commentToDelete) return
+    const target = commentToDelete
+    setBusyCommentId(target.id)
+    try {
+      await api.deleteComment(model.id, target.id)
+      if (selectedComment?.id === target.id) setSelectedComment(null)
+      setCommentToDelete(null)
+      await load()
+      setToast('Правка удалена')
+    } catch (err) {
+      setError(err.message || 'Не удалось удалить правку')
+    } finally {
+      setBusyCommentId('')
+    }
+  }
+
   const downloadModel = async ({ shrinkPct }) => {
     setDownloading(true)
     try {
@@ -222,8 +313,9 @@ export default function ModelWorkspace() {
     }
   }
 
-  const downloadCard = ({ shrinkPct }) => {
-    setExportShrink(shrinkPct)
+  const downloadCard = ({ format = 'png' } = {}) => {
+    setExportShrink(0)
+    setExportFormat(format)
     setIsExporting(true)
     setDownload({ open: false, kind: 'card' })
   }
@@ -271,8 +363,6 @@ export default function ModelWorkspace() {
           >
             <ArrowLeftIcon className="w-4 h-4" />
           </button>
-          <div className="hidden sm:block"><Logo compact /></div>
-          <div className="hidden sm:block h-6 w-px bg-border" />
           <div className="min-w-0">
             <div className="text-sm font-semibold text-white truncate max-w-[42vw] md:max-w-[320px]">{model.name}</div>
             <div className="text-[10px] text-muted truncate">
@@ -332,6 +422,7 @@ export default function ModelWorkspace() {
               </span>
             )}
           </button>
+          <Logo compact className="ml-1" />
         </div>
       </header>
 
@@ -362,6 +453,7 @@ export default function ModelWorkspace() {
                 stats={activeStats}
                 meshCheck={activeMesh}
                 partName={activePartName}
+                onTogglePortfolio={togglePortfolio}
                 onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                 onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
               />
@@ -377,12 +469,14 @@ export default function ModelWorkspace() {
                 selectedId={selectedComment?.id}
                 onSelect={setSelectedComment}
                 onResolve={resolveComment}
+                onDelete={setCommentToDelete}
+                onReply={replyComment}
                 onStartComment={startComment}
                 busyId={busyCommentId}
               />
             )}
             {tab === 'analytics' && (
-              <AnalyticsPanel counts={model.counts} events={model.events} visitors={model.visitors} />
+              <AnalyticsPanel counts={model.counts} events={model.events} visitors={model.visitors} modelName={model.name} />
             )}
           </div>
         </aside>
@@ -419,6 +513,7 @@ export default function ModelWorkspace() {
                   stats={activeStats}
                   meshCheck={activeMesh}
                   partName={activePartName}
+                  onTogglePortfolio={togglePortfolio}
                   onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                   onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
                 />
@@ -434,12 +529,14 @@ export default function ModelWorkspace() {
                   selectedId={selectedComment?.id}
                   onSelect={setSelectedComment}
                   onResolve={resolveComment}
+                  onDelete={setCommentToDelete}
+                  onReply={replyComment}
                   onStartComment={startComment}
                   busyId={busyCommentId}
                 />
               )}
               {tab === 'analytics' && (
-                <AnalyticsPanel counts={model.counts} events={model.events} visitors={model.visitors} />
+                <AnalyticsPanel counts={model.counts} events={model.events} visitors={model.visitors} modelName={model.name} />
               )}
             </div>
           </div>
@@ -450,11 +547,25 @@ export default function ModelWorkspace() {
         open={share.open}
         onClose={() => setShare({ open: false, token: '' })}
         token={share.token}
+        modelId={model.id}
         modelName={model.name}
+        shareExpiresAt={model.shareExpiresAt}
+        shareHasPassword={model.shareHasPassword}
+        onShareSettings={(settings) => {
+          setData((prev) => ({
+            ...prev,
+            model: {
+              ...prev.model,
+              shareExpiresAt: settings.shareExpiresAt ?? null,
+              shareHasPassword: Boolean(settings.shareHasPassword),
+              shareAlive: Boolean(prev.model.shareToken && !prev.model.shareRevokedAt && !(settings.shareExpiresAt && new Date(settings.shareExpiresAt).getTime() < Date.now())),
+            },
+          }))
+        }}
         onRevoke={async () => {
           try {
             await api.revokeShare(model.id)
-            setData((prev) => ({ ...prev, model: { ...prev.model, shareRevokedAt: new Date().toISOString() } }))
+            setData((prev) => ({ ...prev, model: { ...prev.model, shareRevokedAt: new Date().toISOString(), shareAlive: false } }))
             setShare({ open: false, token: '' })
           } catch (err) {
             setError(err.message || 'Не удалось отозвать ссылку')
@@ -506,6 +617,33 @@ export default function ModelWorkspace() {
       >
         <p className="text-sm text-muted leading-relaxed">
           Ссылка перестанет работать. У клиентов, которые уже скачали файл, модель останется.
+        </p>
+      </Modal>
+
+      <Modal
+        open={Boolean(commentToDelete)}
+        onClose={() => setCommentToDelete(null)}
+        title="Удалить правку?"
+        subtitle={commentToDelete?.text ? `«${commentToDelete.text.slice(0, 80)}${commentToDelete.text.length > 80 ? '…' : ''}»` : 'Текст и рисунок будут удалены'}
+        footer={
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={deleteComment}
+              disabled={busyCommentId === commentToDelete?.id}
+              className="flex-1 h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+            >
+              {busyCommentId === commentToDelete?.id && <Spinner className="w-4 h-4" />}
+              Удалить правку
+            </button>
+            <button type="button" onClick={() => setCommentToDelete(null)} className="h-11 px-4 rounded-lg border border-border text-silver text-sm">
+              Отмена
+            </button>
+          </div>
+        }
+      >
+        <p className="text-sm text-muted leading-relaxed">
+          Метка на модели и комментарий исчезнут для дизайнера и клиента.
         </p>
       </Modal>
 

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Badge, Spinner } from '../ui/Bits'
 import Modal from '../ui/Modal'
-import { CheckIcon, MessageIcon, PlusIcon } from '../ui/icons'
+import { CheckIcon, MessageIcon, PlusIcon, TrashIcon } from '../ui/icons'
 import { formatDate } from '../../api'
 
 const FILTERS = [
@@ -21,11 +21,15 @@ export default function CommentsPanel({
   selectedId,
   onSelect,
   onResolve,
+  onDelete,
+  onReply,
   onStartComment,
   busyId,
 }) {
   const [filter, setFilter] = useState('all')
   const [sketch, setSketch] = useState(null)
+  const [replyId, setReplyId] = useState(null)
+  const [replyText, setReplyText] = useState('')
   const cardRefs = useRef(new Map())
 
   const unresolvedCount = comments.filter((comment) => !comment.resolved).length
@@ -161,6 +165,7 @@ export default function CommentsPanel({
             : visitorLabel && comment.authorName === visitorLabel
               ? 'Вы'
               : comment.authorName || 'Клиент'
+          const canDelete = Boolean(onDelete) && (isDesigner || label === 'Вы')
           return (
             <div
               key={comment.id}
@@ -203,9 +208,23 @@ export default function CommentsPanel({
                     <div className="text-[10px] text-muted mt-0.5">{formatDate(comment.createdAt)}</div>
                   </div>
                 </div>
-                <Badge tone={comment.resolved ? 'success' : 'danger'} className="shrink-0">
-                  {comment.resolved ? 'решено' : 'в работе'}
-                </Badge>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Badge tone={comment.resolved ? 'success' : 'danger'}>
+                    {comment.resolved ? 'решено' : 'в работе'}
+                  </Badge>
+                  {canDelete && (
+                    <button
+                      type="button"
+                      disabled={busyId === comment.id}
+                      onClick={(event) => { event.stopPropagation(); onDelete?.(comment) }}
+                      title="Удалить правку"
+                      aria-label="Удалить правку"
+                      className="w-6 h-6 rounded-md border border-border text-muted hover:text-danger hover:border-danger/40 transition-colors flex items-center justify-center disabled:opacity-40"
+                    >
+                      <TrashIcon className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
 
               {comment.text && (
@@ -225,12 +244,70 @@ export default function CommentsPanel({
                 </button>
               )}
 
+              {comment.reply && (
+                <div className="mt-2.5 rounded-lg border border-silver/20 bg-silver/5 px-2.5 py-2">
+                  <div className="text-[10px] uppercase tracking-wider text-muted">Ответ дизайнера</div>
+                  <p className="text-xs text-silver mt-1 whitespace-pre-wrap leading-relaxed">{comment.reply}</p>
+                  {comment.repliedAt && (
+                    <div className="text-[10px] text-muted mt-1">{formatDate(comment.repliedAt)}</div>
+                  )}
+                </div>
+              )}
+
+              {isDesigner && onReply && (
+                replyId === comment.id ? (
+                  <div className="mt-2.5 space-y-1.5" onClick={(event) => event.stopPropagation()}>
+                    <textarea
+                      value={replyText}
+                      onChange={(event) => setReplyText(event.target.value)}
+                      rows={2}
+                      maxLength={2000}
+                      placeholder="Что исправлено или что уточнить у клиента"
+                      className="w-full bg-bg border border-border rounded-lg px-2.5 py-2 text-xs text-text placeholder:text-muted/60 outline-none focus:border-silver/60 resize-y"
+                    />
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busyId === comment.id}
+                        onClick={() => {
+                          onReply(comment, replyText.trim())
+                          setReplyId(null)
+                        }}
+                        className="flex-1 h-8 rounded-lg bg-silver text-bg text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                      >
+                        {busyId === comment.id && <Spinner className="w-3.5 h-3.5" />}
+                        Сохранить ответ
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setReplyId(null); setReplyText('') }}
+                        className="h-8 px-2.5 rounded-lg border border-border text-[11px] text-muted hover:text-silver transition"
+                      >
+                        Отмена
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      setReplyId(comment.id)
+                      setReplyText(comment.reply || '')
+                    }}
+                    className="mt-2 w-full h-8 rounded-lg border border-border text-[11px] font-medium text-silver hover:border-silver/50 transition-colors"
+                  >
+                    {comment.reply ? 'Изменить ответ' : 'Ответить клиенту'}
+                  </button>
+                )
+              )}
+
               {isDesigner && (
                 <button
                   type="button"
                   disabled={busyId === comment.id}
                   onClick={(event) => { event.stopPropagation(); onResolve?.(comment) }}
-                  className={`mt-2.5 w-full h-8 rounded-lg border text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 ${
+                  className={`mt-2 w-full h-8 rounded-lg border text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 ${
                     comment.resolved
                       ? 'border-border text-muted hover:text-silver hover:border-silver/40'
                       : 'border-emerald-400/30 text-emerald-300 hover:bg-emerald-400/10'

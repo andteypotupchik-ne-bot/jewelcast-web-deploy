@@ -5,6 +5,7 @@ import Landing from './pages/Landing'
 import Library from './pages/Library'
 import ModelWorkspace from './pages/ModelWorkspace'
 import PublicViewer from './pages/PublicViewer'
+import Portfolio from './pages/Portfolio'
 import { useStore } from './store'
 import { Spinner } from './components/ui/Bits'
 import ErrorBoundary from './components/ErrorBoundary'
@@ -50,6 +51,7 @@ export default function App() {
           <Route path="/library" element={<RequireAuth><Library /></RequireAuth>} />
           <Route path="/model/:id" element={<RequireAuth><ModelWorkspace /></RequireAuth>} />
           <Route path="/v/:token" element={<PublicViewer />} />
+          <Route path="/p/:userId" element={<Portfolio />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
         </ErrorBoundary>

@@ -3,12 +3,13 @@ import pg from 'pg'
 const { Pool } = pg
 const connectionString = process.env.DATABASE_URL || ''
 const useSsl = process.env.DATABASE_SSL !== 'false'
+const rejectUnauthorized = process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false'
 
 export const pgConfigured = Boolean(connectionString)
 export const pool = pgConfigured
   ? new Pool({
       connectionString,
-      ssl: useSsl ? { rejectUnauthorized: false } : undefined,
+      ssl: useSsl ? { rejectUnauthorized } : undefined,
       max: 5,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,

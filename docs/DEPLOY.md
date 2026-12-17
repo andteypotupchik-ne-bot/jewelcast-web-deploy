@@ -36,6 +36,7 @@
 - `NODE_VERSION=22`
 - `DATABASE_URL` — строка подключения Render Postgres (External Database URL)
 - `DATABASE_SSL=true` — для внешнего Render Postgres
+- `DATABASE_SSL_REJECT_UNAUTHORIZED=false` — только если сертификат БД не проходит проверку (по умолчанию проверяется)
 
 Render сам передаёт `PORT`; сервер слушает его и раздаёт `dist/` вместе с API.
 Без `DATABASE_URL` приложение работает на локальном `server/data/db.json`.

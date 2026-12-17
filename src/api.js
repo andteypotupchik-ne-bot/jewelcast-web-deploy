@@ -1,4 +1,9 @@
 const VISITOR_KEY = 'jewelcast_visitor_id'
+let linkPassword = ''
+
+export function setLinkPassword(value) {
+  linkPassword = value ? String(value) : ''
+}
 
 function randomId() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID()
@@ -51,12 +56,23 @@ async function request(path, options = {}) {
   return data
 }
 
+export function getVisitorHeaders() {
+  const headers = {
+    'x-visitor-id': getVisitorId(),
+    'x-referrer': typeof document !== 'undefined' ? String(document.referrer || '').slice(0, 300) : '',
+  }
+  if (linkPassword) headers['x-link-password'] = linkPassword
+  return headers
+}
+
 function visitorHeaders() {
-  return { 'x-visitor-id': getVisitorId() }
+  return getVisitorHeaders()
 }
 
 export const api = {
   me: () => request('/api/me'),
+  updateProfile: (payload) => request('/api/me', { method: 'PATCH', body: payload }),
+  changePassword: (payload) => request('/api/me/password', { method: 'POST', body: payload }),
   register: (payload) => request('/api/auth/register', { method: 'POST', body: payload }),
   login: (payload) => request('/api/auth/login', { method: 'POST', body: payload }),
   logout: () => request('/api/auth/logout', { method: 'POST' }),
@@ -68,10 +84,17 @@ export const api = {
   updateModel: (id, patch) => request(`/api/models/${id}`, { method: 'PATCH', body: patch }),
   deleteModel: (id) => request(`/api/models/${id}`, { method: 'DELETE' }),
   shareModel: (id) => request(`/api/models/${id}/share`, { method: 'POST' }),
+  updateShare: (id, payload) => request(`/api/models/${id}/share`, { method: 'PATCH', body: payload }),
   revokeShare: (id) => request(`/api/models/${id}/share/revoke`, { method: 'POST' }),
   addDesignerComment: (id, payload) => request(`/api/models/${id}/comments`, { method: 'POST', body: payload }),
   resolveComment: (id, commentId, resolved) =>
     request(`/api/models/${id}/comments/${commentId}`, { method: 'PATCH', body: { resolved } }),
+  updateComment: (id, commentId, patch) =>
+    request(`/api/models/${id}/comments/${commentId}`, { method: 'PATCH', body: patch }),
+  deleteComment: (id, commentId) =>
+    request(`/api/models/${id}/comments/${commentId}`, { method: 'DELETE' }),
+
+  getPortfolio: (userId) => request(`/api/portfolio/${userId}`),
 
   publicMeta: (token) => request(`/api/public/${token}`, { headers: visitorHeaders() }),
   publicComment: (token, payload) =>
@@ -79,6 +102,12 @@ export const api = {
       method: 'POST',
       headers: visitorHeaders(),
       body: { ...payload, visitorId: getVisitorId() },
+    }),
+  publicDeleteComment: (token, commentId) =>
+    request(`/api/public/${token}/comments/${commentId}`, {
+      method: 'DELETE',
+      headers: visitorHeaders(),
+      body: { visitorId: getVisitorId() },
     }),
   publicDelete: (token) =>
     request(`/api/public/${token}/delete`, {

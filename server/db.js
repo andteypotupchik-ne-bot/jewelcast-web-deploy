@@ -96,7 +96,20 @@ export async function flushRemoteSave() {
   await remoteQueue
 }
 
+function safeAvatar(value) {
+  if (typeof value !== 'string') return null
+  return /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/]+={0,2}$/i.test(value) ? value : null
+}
+
 export function publicUser(user) {
   if (!user) return null
-  return { id: user.id, email: user.email, name: user.name, createdAt: user.createdAt }
+  return {
+    id: user.id,
+    email: user.email,
+    name: user.name,
+    avatar: safeAvatar(user.avatar),
+    portfolio: user.portfolio || '',
+    portfolioLink: user.portfolioLink || '',
+    createdAt: user.createdAt,
+  }
 }

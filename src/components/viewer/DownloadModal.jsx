@@ -5,26 +5,31 @@ import { shrinkFactor, scaledStats } from '../../utils'
 
 export default function DownloadModal({ open, onClose, onConfirm, material, stats, kind = 'model', busy }) {
   const [shrink, setShrink] = useState(false)
+  const [format, setFormat] = useState('png')
+  const isCard = kind === 'card'
 
   useEffect(() => {
-    if (open) setShrink(false)
-  }, [open])
+    if (open) {
+      setShrink(false)
+      setFormat('png')
+    }
+  }, [open, kind])
 
-  const factor = shrink ? shrinkFactor(material?.shrinkage || 0) : 1
+  const appliedShrink = !isCard && shrink
+  const factor = appliedShrink ? shrinkFactor(material?.shrinkage || 0) : 1
   const adjusted = stats ? scaledStats(stats, factor) : null
-  const isCard = kind === 'card'
 
   return (
     <Modal
       open={open}
       onClose={busy ? undefined : onClose}
       title={isCard ? 'Техническая карта' : 'Скачать модель'}
-      subtitle={isCard ? 'PNG A4 · виды, размеры, вес' : 'STL для печати или фрезеровки'}
+      subtitle={isCard ? 'A4 · виды, размеры, вес' : 'STL для печати или фрезеровки'}
       footer={
         <div className="flex gap-2">
           <button
             type="button"
-            onClick={() => onConfirm?.({ shrinkPct: shrink ? material?.shrinkage || 0 : 0 })}
+            onClick={() => onConfirm?.({ shrinkPct: appliedShrink ? material?.shrinkage || 0 : 0, format })}
             disabled={busy}
             className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
           >
@@ -51,39 +56,66 @@ export default function DownloadModal({ open, onClose, onConfirm, material, stat
               {material?.name || 'Серебро 925'}
             </div>
           </div>
-          <div className="text-right">
-            <div className="text-[10px] uppercase tracking-wider text-muted">Усадка</div>
-            <div className="text-sm text-text font-medium mt-0.5">~{material?.shrinkage ?? 4}%</div>
-          </div>
+          {!isCard && (
+            <div className="text-right">
+              <div className="text-[10px] uppercase tracking-wider text-muted">Усадка</div>
+              <div className="text-sm text-text font-medium mt-0.5">~{material?.shrinkage ?? 4}%</div>
+            </div>
+          )}
         </div>
 
-        <label className="flex items-start gap-3 bg-panelLight/40 border border-border rounded-xl p-3.5 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={shrink}
-            onChange={(event) => setShrink(event.target.checked)}
-            className="mt-0.5 w-4 h-4 accent-silver"
-          />
-          <span>
+        {isCard && (
+          <div className="bg-bg border border-border rounded-xl p-3.5">
+            <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Формат файла</div>
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                { id: 'png', label: 'PNG', hint: 'A4, 3508×2480' },
+                { id: 'pdf', label: 'PDF', hint: 'A4, для печати' },
+              ].map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  onClick={() => setFormat(option.id)}
+                  className={`rounded-lg border px-3 py-2 text-left transition-colors ${
+                    format === option.id
+                      ? 'border-silver bg-silver/10 text-white'
+                      : 'border-border text-muted hover:text-silver hover:border-silver/40'
+                  }`}
+                >
+                  <div className="text-xs font-semibold">{option.label}</div>
+                  <div className="text-[10px] text-muted mt-0.5">{option.hint}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {!isCard && (
+          <label className="flex items-start gap-3 bg-panelLight/40 border border-border rounded-xl p-3.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={shrink}
+              onChange={(event) => setShrink(event.target.checked)}
+              className="mt-0.5 w-4 h-4 accent-silver"
+            />
             <span className="text-sm text-text font-medium">Учесть усадку при литье</span>
-            <span className="block text-[11px] text-muted mt-1 leading-relaxed">
-              Модель масштабируется на ×{factor.toFixed(3)}, чтобы после заливки металла изделие совпало с 3D-размером.
-            </span>
-          </span>
-        </label>
+          </label>
+        )}
 
         {stats && (
-          <div className="grid grid-cols-2 gap-2 text-xs">
+          <div className={`grid gap-2 text-xs ${isCard ? 'grid-cols-1' : 'grid-cols-2'}`}>
             <div className="bg-bg border border-border rounded-lg px-3 py-2">
-              <div className="text-[10px] text-muted">Габариты {shrink ? 'под литьё' : 'модели'}</div>
+              <div className="text-[10px] text-muted">Габариты {appliedShrink ? 'под литьё' : 'модели'}</div>
               <div className="text-silver font-medium mt-0.5">
                 {adjusted.bbox.x.toFixed(1)} × {adjusted.bbox.y.toFixed(1)} × {adjusted.bbox.z.toFixed(1)} мм
               </div>
             </div>
-            <div className="bg-bg border border-border rounded-lg px-3 py-2">
-              <div className="text-[10px] text-muted">Коэффициент</div>
-              <div className="text-silver font-medium mt-0.5">×{factor.toFixed(3)}</div>
-            </div>
+            {!isCard && (
+              <div className="bg-bg border border-border rounded-lg px-3 py-2">
+                <div className="text-[10px] text-muted">Коэффициент</div>
+                <div className="text-silver font-medium mt-0.5">×{factor.toFixed(3)}</div>
+              </div>
+            )}
           </div>
         )}
 

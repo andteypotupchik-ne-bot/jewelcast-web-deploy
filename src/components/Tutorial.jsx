@@ -1,0 +1,160 @@
+import { useCallback, useEffect, useLayoutEffect, useState } from 'react'
+
+export default function Tutorial({ open, steps = [], onClose }) {
+  const [index, setIndex] = useState(0)
+  const [rect, setRect] = useState(null)
+
+  useEffect(() => {
+    if (open) setIndex(0)
+  }, [open])
+
+  const step = steps[index]
+  const total = steps.length
+
+  const measure = useCallback((scroll = false) => {
+    if (!step?.target) {
+      setRect(null)
+      return
+    }
+    const el = document.querySelector(`[data-tour="${step.target}"]`)
+    if (!el) {
+      setRect(null)
+      return
+    }
+    if (scroll) {
+      const r = el.getBoundingClientRect()
+      if (r.top < 80 || r.bottom > window.innerHeight - 80) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        window.setTimeout(() => {
+          const next = el.getBoundingClientRect()
+          setRect({ top: next.top, left: next.left, width: next.width, height: next.height })
+        }, 360)
+        return
+      }
+    }
+    const r = el.getBoundingClientRect()
+    setRect({ top: r.top, left: r.left, width: r.width, height: r.height })
+  }, [step])
+
+  useLayoutEffect(() => {
+    if (!open || !step) return
+    measure(true)
+  }, [open, step, measure])
+
+  useEffect(() => {
+    if (!open) return
+    const update = () => measure(false)
+    window.addEventListener('resize', update)
+    window.addEventListener('scroll', update, true)
+    return () => {
+      window.removeEventListener('resize', update)
+      window.removeEventListener('scroll', update, true)
+    }
+  }, [open, measure])
+
+  const finish = useCallback(() => onClose?.(), [onClose])
+
+  useEffect(() => {
+    if (!open) return
+    const handler = (event) => {
+      if (event.key === 'Escape') finish()
+      if (event.key === 'ArrowRight') {
+        if (index >= total - 1) finish()
+        else setIndex((current) => Math.min(total - 1, current + 1))
+      }
+      if (event.key === 'ArrowLeft') setIndex((current) => Math.max(0, current - 1))
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [open, index, total, finish])
+
+  if (!open || !step) return null
+
+  const isLast = index >= total - 1
+  const pad = 8
+  const width = Math.min(340, typeof window !== 'undefined' ? window.innerWidth - 24 : 340)
+  const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1200
+  const viewportH = typeof window !== 'undefined' ? window.innerHeight : 800
+  let left = viewportW / 2 - width / 2
+  let top = viewportH / 2
+  if (rect) {
+    left = Math.min(Math.max(12, rect.left + rect.width / 2 - width / 2), viewportW - width - 12)
+    const below = rect.top + rect.height + 18
+    const above = rect.top - 18 - 190
+    if (below + 190 < viewportH) top = below
+    else if (above >= 12) top = above
+    else top = Math.min(Math.max(76, rect.top + 16), Math.max(12, viewportH - 200))
+  }
+
+  return (
+    <>
+      <div className="fixed inset-0 z-[139]" aria-hidden="true" onClick={(event) => event.preventDefault()} />
+      {rect && (
+        <div
+          className="fixed z-[140] pointer-events-none rounded-xl border-2 border-silver/90 transition-all duration-200"
+          style={{
+            top: Math.max(4, rect.top - pad),
+            left: Math.max(4, rect.left - pad),
+            width: Math.min(viewportW - 8, rect.width + pad * 2),
+            height: Math.min(viewportH - 8, rect.height + pad * 2),
+            boxShadow: '0 0 0 9999px rgba(0,0,0,0.72)',
+          }}
+        />
+      )}
+      {!rect && <div className="fixed inset-0 z-[140] bg-black/72 pointer-events-none" />}
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Мини-туториал"
+        className="fixed z-[150] bg-panel border border-border rounded-2xl shadow-2xl p-4 animate-fade-in"
+        style={{ left, top, width }}
+      >
+        <div className="flex items-center justify-between gap-3">
+          <div className="text-[10px] uppercase tracking-[0.18em] text-muted">
+            Мини-туториал · {index + 1} / {total}
+          </div>
+          <div className="flex items-center gap-1">
+            {steps.map((item, i) => (
+              <span
+                key={item.target}
+                className={`w-1.5 h-1.5 rounded-full ${i === index ? 'bg-silver' : 'bg-border'}`}
+              />
+            ))}
+          </div>
+        </div>
+        <div className="mt-2.5 text-sm font-semibold text-white">{step.title}</div>
+        <p className="mt-1.5 text-xs text-muted leading-relaxed">{step.text}</p>
+        <div className="mt-4 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={finish}
+            className="text-[11px] text-muted hover:text-silver transition-colors"
+          >
+            Пропустить
+          </button>
+          <div className="flex items-center gap-2">
+            {index > 0 && (
+              <button
+                type="button"
+                onClick={() => setIndex((current) => Math.max(0, current - 1))}
+                className="h-8 px-3 rounded-lg border border-border text-[11px] text-silver hover:border-silver/50 transition"
+              >
+                Назад
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (isLast) finish()
+                else setIndex((current) => current + 1)
+              }}
+              className="h-8 px-3.5 rounded-lg bg-silver text-bg text-[11px] font-semibold hover:opacity-90 transition"
+            >
+              {isLast ? 'Понятно' : 'Далее'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </>
+  )
+}

@@ -1,6 +1,8 @@
+import { useMemo, useState } from 'react'
 import { Badge } from '../ui/Bits'
 import { EyeIcon, DownloadIcon, MessageIcon, UserIcon, ChartIcon, ClockIcon } from '../ui/icons'
 import { formatDate } from '../../api'
+import { downloadBlob } from '../../utils'
 
 const eventMeta = {
   view: { icon: EyeIcon, label: 'Открыл модель', tone: 'silver' },
@@ -11,23 +13,144 @@ const eventMeta = {
   measure: { icon: ChartIcon, label: 'Замерял', tone: 'default' },
 }
 
-export default function AnalyticsPanel({ counts, events = [], visitors = [] }) {
+const FILTERS = [
+  { id: 'all', label: 'Все' },
+  { id: 'view', label: 'Просмотры' },
+  { id: 'download', label: 'Скачивания' },
+  { id: 'comment', label: 'Правки' },
+]
+
+function dateKey(value) {
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+function buildDays(events) {
+  const today = new Date()
+  const days = []
+  for (let i = 6; i >= 0; i -= 1) {
+    const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i)
+    const key = dateKey(date)
+    days.push({
+      key,
+      label: `${String(date.getDate()).padStart(2, '0')}.${String(date.getMonth() + 1).padStart(2, '0')}`,
+      views: 0,
+      downloads: 0,
+      comments: 0,
+    })
+  }
+  const map = new Map(days.map((day) => [day.key, day]))
+  for (const event of events) {
+    const day = map.get(dateKey(event.at))
+    if (!day) continue
+    if (event.type === 'view') day.views += 1
+    else if (event.type === 'download-model' || event.type === 'download-card') day.downloads += 1
+    else if (event.type === 'comment') day.comments += 1
+  }
+  return days
+}
+
+function describeAgent(ua) {
+  const value = String(ua || '')
+  if (!value) return ''
+  const browser = /YaBrowser/i.test(value)
+    ? 'Яндекс Браузер'
+    : /Edg\//i.test(value)
+      ? 'Edge'
+      : /OPR\//i.test(value)
+        ? 'Opera'
+        : /Chrome\//i.test(value)
+          ? 'Chrome'
+          : /Firefox\//i.test(value)
+            ? 'Firefox'
+            : /Safari\//i.test(value)
+              ? 'Safari'
+              : 'Браузер'
+  const os = /Android/i.test(value)
+    ? 'Android'
+    : /iPhone|iPad|iPod/i.test(value)
+      ? 'iOS'
+      : /Windows/i.test(value)
+        ? 'Windows'
+        : /Mac OS X|Macintosh/i.test(value)
+          ? 'macOS'
+          : /Linux/i.test(value)
+            ? 'Linux'
+            : ''
+  return [browser, os].filter(Boolean).join(' · ')
+}
+
+function describeReferrer(value) {
+  if (!value) return ''
+  try {
+    const url = new URL(value)
+    return url.hostname.replace(/^www\./, '')
+  } catch {
+    return String(value).slice(0, 40)
+  }
+}
+
+function csvCell(value) {
+  let text = String(value ?? '')
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`
+  return /[",\n;]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+export default function AnalyticsPanel({ counts, events = [], visitors = [], modelName = 'model' }) {
+  const [filter, setFilter] = useState('all')
   const cards = [
     { label: 'Просмотры', value: counts?.views ?? 0, icon: EyeIcon },
     { label: 'Скачивания', value: counts?.downloads ?? 0, icon: DownloadIcon },
     { label: 'Техкарты', value: counts?.cards ?? 0, icon: DownloadIcon },
+    { label: 'Правки', value: counts?.comments ?? 0, icon: MessageIcon },
     { label: 'Гости', value: counts?.visitors ?? 0, icon: UserIcon },
   ]
 
+  const days = useMemo(() => buildDays(events), [events])
+  const maxDay = Math.max(1, ...days.map((day) => Math.max(day.views, day.downloads, day.comments)))
+
+  const filteredEvents = useMemo(() => {
+    if (filter === 'all') return events
+    if (filter === 'download') return events.filter((e) => e.type === 'download-model' || e.type === 'download-card')
+    return events.filter((e) => e.type === filter)
+  }, [events, filter])
+
+  const exportCsv = () => {
+    const header = ['Дата', 'Тип', 'Событие', 'Гость', 'Усадка, %']
+    const rows = events.map((event) => {
+      const meta = eventMeta[event.type] || eventMeta.view
+      return [
+        new Date(event.at).toLocaleString('ru-RU'),
+        event.type,
+        meta.label,
+        event.visitorLabel || 'Дизайнер',
+        event.meta?.shrinkPct ?? '',
+      ].map(csvCell).join(';')
+    })
+    const csv = `\uFEFF${header.join(';')}\n${rows.join('\n')}`
+    const safe = String(modelName || 'model').replace(/[\\/:*?"<>|«»]/g, '').trim() || 'model'
+    downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `JewelCast_analytics_${safe}.csv`)
+  }
+
   return (
-    <div className="flex flex-col h-full">
-      <div className="px-4 pt-4 pb-2">
+    <div className="flex flex-col pb-4">
+      <div className="px-4 pt-4 pb-2 flex items-center justify-between gap-2">
         <span className="text-[11px] uppercase tracking-[0.16em] text-muted">Аналитика</span>
+        <button
+          type="button"
+          onClick={exportCsv}
+          disabled={events.length === 0}
+          className="text-[10px] text-muted hover:text-silver transition-colors disabled:opacity-40 underline underline-offset-2"
+        >
+          Экспорт CSV
+        </button>
       </div>
 
       <div className="grid grid-cols-2 gap-2 px-3">
         {cards.map((card) => (
-          <div key={card.label} className="bg-panelLight/50 border border-border rounded-xl p-3">
+          <div key={card.label} className={`bg-panelLight/50 border border-border rounded-xl p-3 ${cards.length % 2 === 1 && card === cards[cards.length - 1] ? 'col-span-2' : ''}`}>
             <card.icon className="w-4 h-4 text-silver/60" />
             <div className="text-xl font-bold text-white mt-1">{card.value}</div>
             <div className="text-[10px] text-muted">{card.label}</div>
@@ -35,19 +158,61 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [] }) {
         ))}
       </div>
 
-      <div className="px-4 pt-4 pb-2 flex items-center justify-between">
-        <span className="text-[11px] uppercase tracking-[0.16em] text-muted">Активность</span>
-        <span className="text-[10px] text-muted">{events.length} событий</span>
+      <div className="px-4 pt-4 pb-2">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] uppercase tracking-[0.16em] text-muted">За 7 дней</span>
+          <span className="text-[9px] text-muted flex items-center gap-2">
+            <span className="inline-flex items-center gap-1"><span className="w-1.5 h-1.5 rounded-sm bg-silver inline-block" />просмотры</span>
+            <span className="inline-flex items-center gap-1"><span className="w-1.5 h-1.5 rounded-sm bg-emerald-400 inline-block" />скачивания</span>
+            <span className="inline-flex items-center gap-1"><span className="w-1.5 h-1.5 rounded-sm bg-[#ff453a] inline-block" />правки</span>
+          </span>
+        </div>
+        <div className="mt-3 flex items-end justify-between gap-1 h-24 px-1">
+          {days.map((day) => (
+            <div key={day.key} className="flex-1 flex flex-col items-center gap-1.5 min-w-0" title={`${day.label}: просмотры ${day.views}, скачивания ${day.downloads}, правки ${day.comments}`}>
+              <div className="flex items-end justify-center gap-[2px] h-[68px] w-full">
+                <div className="w-1.5 rounded-t bg-silver/80" style={{ height: `${Math.max(2, (day.views / maxDay) * 68)}px` }} />
+                <div className="w-1.5 rounded-t bg-emerald-400/80" style={{ height: `${Math.max(2, (day.downloads / maxDay) * 68)}px` }} />
+                <div className="w-1.5 rounded-t bg-[#ff453a]/80" style={{ height: `${Math.max(2, (day.comments / maxDay) * 68)}px` }} />
+              </div>
+              <span className="text-[9px] text-muted truncate">{day.label}</span>
+            </div>
+          ))}
+        </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-3 pb-4 space-y-1.5">
+      <div className="px-4 pt-2 pb-2 flex items-center justify-between gap-2">
+        <span className="text-[11px] uppercase tracking-[0.16em] text-muted">Активность</span>
+        <span className="text-[10px] text-muted">{filteredEvents.length} из {events.length}</span>
+      </div>
+      <div className="px-3 pb-2 flex flex-wrap gap-1.5">
+        {FILTERS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => setFilter(item.id)}
+            className={`h-6 px-2 rounded-full border text-[10px] font-medium transition-colors ${
+              filter === item.id
+                ? 'bg-silver text-bg border-silver'
+                : 'border-border text-muted hover:text-silver hover:border-silver/40'
+            }`}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="px-3 pb-2 space-y-1.5">
         {events.length === 0 && (
           <div className="mt-6 text-center text-xs text-muted leading-relaxed">
             Событий пока нет.<br />Отправьте клиенту ссылку — здесь появятся просмотры и скачивания.
           </div>
         )}
+        {events.length > 0 && filteredEvents.length === 0 && (
+          <div className="mt-6 text-center text-xs text-muted">Событий этого типа пока нет.</div>
+        )}
 
-        {events.map((event) => {
+        {filteredEvents.map((event) => {
           const meta = eventMeta[event.type] || eventMeta.view
           const Icon = meta.icon
           return (
@@ -56,9 +221,9 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [] }) {
                 <Icon className="w-3.5 h-3.5" />
               </div>
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-[11px] font-medium text-text">{meta.label}</span>
-                  {event.type === 'comment' && event.meta?.kind === 'designer' && <Badge>designer</Badge>}
+                  {event.type === 'comment' && event.meta?.kind === 'designer' && <Badge>дизайнер</Badge>}
                   {(event.type === 'download-model' || event.type === 'download-card') && event.meta?.shrinkPct > 0 && (
                     <Badge tone="success">усадка {event.meta.shrinkPct}%</Badge>
                   )}
@@ -79,13 +244,24 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [] }) {
           <div className="text-[10px] uppercase tracking-[0.16em] text-muted mb-2 flex items-center gap-1.5">
             <ClockIcon className="w-3 h-3" /> Гости
           </div>
-          <div className="space-y-1 max-h-24 overflow-y-auto">
-            {visitors.map((visitor) => (
-              <div key={visitor.id} className="flex items-center justify-between text-[10px]">
-                <span className="text-silver">{visitor.label}</span>
-                <span className="text-muted">{formatDate(visitor.lastSeen)}</span>
-              </div>
-            ))}
+          <div className="space-y-1.5 max-h-32 overflow-y-auto">
+            {visitors.map((visitor) => {
+              const device = describeAgent(visitor.userAgent)
+              const source = describeReferrer(visitor.referrer)
+              return (
+                <div key={visitor.id} className="text-[10px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-silver">{visitor.label}</span>
+                    <span className="text-muted">{formatDate(visitor.lastSeen)}</span>
+                  </div>
+                  {(device || source) && (
+                    <div className="text-muted/80 mt-0.5 truncate">
+                      {[device, source ? `из ${source}` : ''].filter(Boolean).join(' · ')}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
           </div>
         </div>
       )}

@@ -4,7 +4,16 @@ import { UPLOAD_DIR } from './db.js'
 import { isPgReady, writeRemoteFile, readRemoteFile } from './pg.js'
 
 export function localFilePath(name) {
-  return path.join(UPLOAD_DIR, name)
+  const safeName = path.basename(String(name || ''))
+  if (!safeName || safeName === '.' || safeName === '..') {
+    throw new Error('Некорректное имя файла')
+  }
+  const resolved = path.resolve(UPLOAD_DIR, safeName)
+  const root = path.resolve(UPLOAD_DIR)
+  if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) {
+    throw new Error('Выход за пределы каталога загрузок')
+  }
+  return resolved
 }
 
 export async function saveUploadFile(name, buffer) {

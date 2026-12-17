@@ -8,7 +8,7 @@ const VIEW_MODES = [
   { id: 'xray', icon: '◐', label: 'xray' },
 ]
 
-export default function ViewerDock({ canComment = false }) {
+export default function ViewerDock({ canComment = false, tourId = null, commentTourId = null }) {
   const activeTool = useStore((s) => s.activeTool)
   const setActiveTool = useStore((s) => s.setActiveTool)
   const clearMeasurements = useStore((s) => s.clearMeasurements)
@@ -131,7 +131,10 @@ export default function ViewerDock({ canComment = false }) {
   )
 
   return (
-    <div className="absolute bottom-3 md:bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-2 px-2 w-[calc(100%-16px)] max-w-[560px]">
+    <div
+      data-tour={tourId || undefined}
+      className="absolute bottom-3 md:bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-2 px-2 w-[calc(100%-16px)] max-w-[560px]"
+    >
       {clippingPanel}
       {hintBar}
       {materialMenu}
@@ -147,7 +150,7 @@ export default function ViewerDock({ canComment = false }) {
           )}
         </button>
         {canComment && (
-          <button type="button" onClick={toggleComment} className={mobileToolClass(activeTool === 'comment')} title="Правка на модели">
+          <button type="button" data-tour={commentTourId || undefined} onClick={toggleComment} className={mobileToolClass(activeTool === 'comment')} title="Правка на модели">
             <MessageIcon className="w-5 h-5" />
           </button>
         )}
@@ -205,7 +208,7 @@ export default function ViewerDock({ canComment = false }) {
         </button>
 
         {canComment && (
-          <button type="button" onClick={toggleComment} className={toolClass(activeTool === 'comment')} title="Правка на модели">
+          <button type="button" data-tour={commentTourId || undefined} onClick={toggleComment} className={toolClass(activeTool === 'comment')} title="Правка на модели">
             <MessageIcon className="w-4 h-4" />
           </button>
         )}

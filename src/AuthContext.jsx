@@ -34,7 +34,16 @@ export function AuthProvider({ children }) {
     setUser(null)
   }, [])
 
-  const value = useMemo(() => ({ user, loading: user === undefined, login, register, logout }), [user, login, register, logout])
+  const updateProfile = useCallback(async (payload) => {
+    const data = await api.updateProfile(payload)
+    setUser(data.user)
+    return data.user
+  }, [])
+
+  const value = useMemo(
+    () => ({ user, loading: user === undefined, login, register, logout, updateProfile }),
+    [user, login, register, logout, updateProfile],
+  )
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }
 

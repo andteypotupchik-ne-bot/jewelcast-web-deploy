@@ -6,22 +6,10 @@ import { Spinner } from '../components/ui/Bits'
 import { EyeIcon, EyeOffIcon } from '../components/ui/icons'
 
 const bullets = [
-  {
-    title: 'Клиент открывает ссылку и сразу видит модель в металле',
-    text: 'Без регистрации, установок и «пришлите ещё раз». Крутится, меряется, скачивается.',
-  },
-  {
-    title: 'Модель и техкарта — по одной кнопке',
-    text: 'STL на печать и PNG-чертёж с весом, габаритами и материалом.',
-  },
-  {
-    title: 'Правки точками прямо на изделии',
-    text: 'Клиент тыкает в место на модели и оставляет текст или рисунок. Дизайнер видит красные метки.',
-  },
-  {
-    title: 'Экспорт с учётом усадки',
-    text: 'Одна галочка — и модель масштабируется так, чтобы после литья совпасть с 3D.',
-  },
+  'Хранение всех ваших проектов в одном месте',
+  'Простая передача 3D моделей клиенту',
+  'Просмотр всех параметров и подготовка тех. карты в один клик',
+  'Интерактивные правки',
 ]
 
 export default function Landing() {
@@ -63,38 +51,38 @@ export default function Landing() {
     <div className="min-h-screen bg-bg text-text relative overflow-hidden">
       <div className="pointer-events-none absolute inset-0 opacity-60 [background:radial-gradient(ellipse_at_20%_0%,rgba(192,197,206,0.14),transparent_55%),radial-gradient(ellipse_at_90%_80%,rgba(212,175,55,0.10),transparent_50%)]" />
       <div className="pointer-events-none absolute inset-0 opacity-[0.06] [background-image:linear-gradient(rgba(255,255,255,0.6)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.6)_1px,transparent_1px)] [background-size:56px_56px]" />
+      <img
+        src="/jewelcast-logo.png"
+        alt=""
+        aria-hidden="true"
+        className="pointer-events-none select-none absolute -right-40 bottom-[-10vh] w-[900px] max-w-none opacity-[0.055]"
+      />
 
       <div className="relative max-w-6xl mx-auto px-5 md:px-8 py-6 md:py-10 flex flex-col min-h-screen">
-        <header className="flex items-center justify-between">
+        <header className="flex items-center justify-between gap-4">
+          <div className="text-[11px] uppercase tracking-[0.2em] text-muted">Сервис для 3D дизайнеров</div>
           <Logo />
-          <div className="text-[11px] uppercase tracking-[0.2em] text-muted">Сервис для ювелирных дизайнеров</div>
         </header>
 
         <main className="flex-1 grid lg:grid-cols-[1.15fr_0.85fr] gap-10 lg:gap-16 items-center py-10">
           <section>
-            <div className="inline-flex items-center gap-2 text-[11px] uppercase tracking-[0.2em] text-silver/80 border border-border rounded-full px-3 py-1 mb-6">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#D4AF37]" />
-              JewelCast
-            </div>
             <h1 className="text-4xl md:text-5xl lg:text-[56px] leading-[1.02] font-bold text-white tracking-tight">
-              Украшение
-              <br />
-              <span className="text-silver/90">по одной ссылке.</span>
+              JEWELCAST
             </h1>
-            <p className="text-muted text-base md:text-lg mt-5 max-w-xl">
-              Дизайнер загружает 3D-модель и отправляет ссылку. Клиент крутит изделие в металле,
-              скачивает модель и техкарту — без аккаунта и лишних вопросов.
+            <p className="text-silver/90 text-lg md:text-xl mt-4 max-w-xl leading-snug">
+              Веб-сервис для передачи, хранения и анализа 3D моделей
             </p>
 
-            <div className="grid sm:grid-cols-2 gap-3 mt-8 max-w-2xl">
+            <ol className="mt-8 space-y-3 max-w-2xl">
               {bullets.map((item, index) => (
-                <div key={item.title} className="group bg-panel/70 border border-border rounded-xl p-4 hover:border-silver/40 transition-colors">
-                  <div className="text-[10px] font-bold text-silver/50 mb-2">{String(index + 1).padStart(2, '0')}</div>
-                  <div className="text-sm font-semibold text-text leading-snug">{item.title}</div>
-                  <div className="text-xs text-muted mt-1.5 leading-relaxed">{item.text}</div>
-                </div>
+                <li key={item} className="flex items-center gap-4 bg-panel/70 border border-border rounded-xl px-4 py-3.5 hover:border-silver/40 transition-colors">
+                  <span className="w-8 h-8 rounded-lg bg-panelLight border border-border text-silver text-xs font-bold flex items-center justify-center shrink-0">
+                    {index + 1}
+                  </span>
+                  <span className="text-sm md:text-base text-text font-medium leading-snug">{item}</span>
+                </li>
               ))}
-            </div>
+            </ol>
           </section>
 
           <section className="w-full max-w-md mx-auto lg:mx-0">
@@ -141,7 +129,8 @@ export default function Landing() {
                   type="password"
                   value={form.password}
                   onChange={(v) => setForm({ ...form, password: v })}
-                  placeholder={mode === 'register' ? 'Минимум 6 символов' : '••••••'}
+                  placeholder={mode === 'register' ? 'Минимум 8 символов' : '••••••'}
+                  minLength={mode === 'register' ? 8 : undefined}
                   autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                   required
                 />
