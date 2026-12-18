@@ -70,6 +70,7 @@ function visitorHeaders() {
 }
 
 export const api = {
+  getConfig: () => request('/api/config'),
   me: () => request('/api/me'),
   updateProfile: (payload) => request('/api/me', { method: 'PATCH', body: payload }),
   changePassword: (payload) => request('/api/me/password', { method: 'POST', body: payload }),

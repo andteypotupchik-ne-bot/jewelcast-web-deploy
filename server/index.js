@@ -750,6 +750,11 @@ app.get('/api/stream', requireUser, (req, res) => {
 
 /* ------------------------------ telegram bot ---------------------------- */
 
+app.get('/api/config', (req, res) => {
+  const status = getTelegramStatus(null)
+  res.json({ telegram: { configured: status.configured, botUsername: status.botUsername } })
+})
+
 app.get('/api/me/telegram', requireUser, async (req, res) => {
   if (isTelegramConfigured() && !getTelegramBotUsername()) {
     await ensureTelegramBotInfo()
