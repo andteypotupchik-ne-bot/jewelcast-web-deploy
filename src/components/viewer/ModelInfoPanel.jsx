@@ -80,7 +80,7 @@ export default function ModelInfoPanel({
         <button
           type="button"
           onClick={onTogglePortfolio}
-          className={`w-full h-9 rounded-lg border text-[11px] font-medium transition-colors ${
+          className={`w-full h-11 lg:h-9 rounded-lg border text-xs lg:text-[11px] font-medium transition-colors ${
             model.portfolioVisible
               ? 'border-emerald-400/30 text-emerald-300 hover:bg-emerald-400/10'
               : 'border-border text-muted hover:text-silver hover:border-silver/40'
@@ -96,7 +96,7 @@ export default function ModelInfoPanel({
             <button
               type="button"
               onClick={onDownloadModel}
-              className="h-10 rounded-lg bg-silver text-bg text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:opacity-90 transition"
+              className="h-11 lg:h-10 rounded-lg bg-silver text-bg text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:opacity-90 transition"
             >
               <CubeIcon className="w-4 h-4" /> Модель
             </button>
@@ -105,7 +105,7 @@ export default function ModelInfoPanel({
             <button
               type="button"
               onClick={onDownloadCard}
-              className="h-10 rounded-lg border border-border text-silver text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:border-silver/50 transition"
+              className="h-11 lg:h-10 rounded-lg border border-border text-silver text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:border-silver/50 transition"
             >
               <RulerIcon className="w-4 h-4" /> Техкарта
             </button>

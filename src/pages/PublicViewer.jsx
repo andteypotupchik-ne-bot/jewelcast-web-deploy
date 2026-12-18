@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
 import { useStore } from '../store'
@@ -18,6 +18,7 @@ import { Spinner } from '../components/ui/Bits'
 import { downloadSTL, shrinkFactor } from '../utils'
 import {
   DownloadIcon, TrashIcon, MessageIcon, RulerIcon, HomeIcon, CloseIcon, CheckIcon, LinkIcon,
+  MoreIcon, FullscreenIcon,
 } from '../components/ui/icons'
 
 const TABS = [
@@ -26,6 +27,7 @@ const TABS = [
 ]
 
 const PUBLIC_TOUR_KEY = 'jewelcast_public_tour_v1'
+const TOUCH_HINT_KEY = 'jewelcast_public_touch_hint_v1'
 const PUBLIC_TOUR_STEPS = [
   {
     target: 'client-view',
@@ -53,6 +55,48 @@ const PUBLIC_TOUR_STEPS = [
     text: 'Запустить этот мини-туториал заново можно кнопкой с вопросительным знаком.',
   },
 ]
+const MOBILE_PUBLIC_TOUR_STEPS = [
+  {
+    target: 'client-view',
+    title: '3D-просмотр модели',
+    text: 'Вращайте изделие одним пальцем, приближайте щипком. Вес, габариты и параметры — в кнопке «Панель».',
+  },
+  {
+    target: 'client-dock',
+    title: 'Инструменты просмотра',
+    text: 'Линейка, правка, сечение, режим вида, металл и сброс камеры — на нижней панели. Для правки включите «Правка» и коснитесь изделия.',
+  },
+  {
+    target: 'client-download',
+    title: 'Скачать модель',
+    text: 'STL для печати или фрезеровки. Здесь же можно включить компенсацию усадки для литья.',
+  },
+  {
+    target: 'client-more',
+    title: 'Техкарта и полный экран',
+    text: 'Техкарта PNG/PDF, полный экран и подсказки — в меню «⋯» в шапке.',
+  },
+  {
+    target: 'client-more',
+    title: 'Подсказки всегда рядом',
+    text: 'Запустить этот мини-туториал заново можно через «⋯» → «Как смотреть».',
+  },
+]
+
+function useMediaQuery(query) {
+  const [matches, setMatches] = useState(() => (
+    typeof window !== 'undefined' && Boolean(window.matchMedia?.(query).matches)
+  ))
+  useEffect(() => {
+    const media = window.matchMedia?.(query)
+    if (!media) return undefined
+    const update = () => setMatches(media.matches)
+    update()
+    media.addEventListener?.('change', update)
+    return () => media.removeEventListener?.('change', update)
+  }, [query])
+  return matches
+}
 
 export default function PublicViewer() {
   const { token } = useParams()
@@ -67,6 +111,9 @@ export default function PublicViewer() {
   const activeMaterialId = useStore((s) => s.activeMaterialId)
   const materials = useStore((s) => s.materials)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
+  const modelUrl = useStore((s) => s.modelUrl)
+  const isCompact = useMediaQuery('(max-width: 1023px)')
+  const isCoarse = useMediaQuery('(pointer: coarse)')
 
   const [state, setState] = useState('loading')
   const [meta, setMeta] = useState(null)
@@ -74,6 +121,10 @@ export default function PublicViewer() {
   const [selectedPart, setSelectedPart] = useState('assembly')
   const [tab, setTab] = useState('info')
   const [panelOpen, setPanelOpen] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const [focusMode, setFocusMode] = useState(false)
+  const focusHistoryRef = useRef(false)
+  const [showGestureHint, setShowGestureHint] = useState(false)
   const [download, setDownload] = useState({ open: false, kind: 'model' })
   const [downloading, setDownloading] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
@@ -262,27 +313,151 @@ export default function PublicViewer() {
 
   useEffect(() => {
     if (state !== 'ready' || !model) return
+    let seenTour = false
+    let seenHint = false
     try {
-      if (!localStorage.getItem(PUBLIC_TOUR_KEY)) setTourOpen(true)
+      seenTour = Boolean(localStorage.getItem(PUBLIC_TOUR_KEY))
+      seenHint = Boolean(localStorage.getItem(TOUCH_HINT_KEY))
     } catch {
       // ignore
     }
-  }, [state, model])
+    if (seenTour) return
+    if (isCompact || isCoarse) {
+      if (!seenHint) setShowGestureHint(true)
+      return
+    }
+    setTourOpen(true)
+  }, [state, model, isCompact, isCoarse])
 
-  const closeTour = () => {
+  const hideHint = useCallback(() => {
+    setShowGestureHint(false)
+    try {
+      localStorage.setItem(TOUCH_HINT_KEY, '1')
+      localStorage.setItem(PUBLIC_TOUR_KEY, '1')
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!showGestureHint) return undefined
+    const timer = window.setTimeout(hideHint, 9000)
+    return () => window.clearTimeout(timer)
+  }, [showGestureHint, hideHint])
+
+  const closeTour = useCallback(() => {
     setTourOpen(false)
     try {
       localStorage.setItem(PUBLIC_TOUR_KEY, '1')
     } catch {
       // ignore
     }
+  }, [])
+
+  const openTour = () => {
+    setMoreOpen(false)
+    setTourOpen(true)
   }
 
+  const exitFocus = useCallback(() => {
+    setFocusMode(false)
+    if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
+    if (focusHistoryRef.current) {
+      focusHistoryRef.current = false
+      try {
+        if (window.history.state?.jcFocus) window.history.back()
+      } catch {
+        // ignore
+      }
+    }
+  }, [])
+
+  const toggleFocus = useCallback(() => {
+    setMoreOpen(false)
+    hideHint()
+    if (focusMode) {
+      exitFocus()
+      return
+    }
+    setFocusMode(true)
+    try {
+      window.history.pushState({ ...window.history.state, jcFocus: true }, '')
+      focusHistoryRef.current = true
+    } catch {
+      // ignore
+    }
+    try {
+      const root = document.documentElement
+      if (root.requestFullscreen && !document.fullscreenElement) {
+        root.requestFullscreen().catch(() => {})
+      }
+    } catch {
+      // iOS Safari: остаёмся в псевдо-полноэкранном режиме
+    }
+  }, [focusMode, exitFocus, hideHint])
+
   useEffect(() => {
-    if (!toast) return
+    const onChange = () => {
+      if (document.fullscreenElement) return
+      setFocusMode(false)
+      if (focusHistoryRef.current) {
+        focusHistoryRef.current = false
+        try {
+          if (window.history.state?.jcFocus) window.history.back()
+        } catch {
+          // ignore
+        }
+      }
+    }
+    document.addEventListener('fullscreenchange', onChange)
+    return () => document.removeEventListener('fullscreenchange', onChange)
+  }, [])
+
+  useEffect(() => {
+    const onPop = () => {
+      if (!focusHistoryRef.current) return
+      focusHistoryRef.current = false
+      setFocusMode(false)
+      if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+
+  useEffect(() => {
+    if (!focusMode) return undefined
+    const onKey = (event) => {
+      if (event.key !== 'Escape') return
+      if (panelOpen || tourOpen || document.querySelector('[role="dialog"]')) return
+      exitFocus()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [focusMode, panelOpen, tourOpen, exitFocus])
+
+  useEffect(() => {
+    if (!panelOpen) return undefined
+    const onKey = (event) => {
+      if (event.key === 'Escape') setPanelOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [panelOpen])
+
+  useEffect(() => () => {
+    if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    if (!toast) return undefined
     const timer = setTimeout(() => setToast(''), 3000)
     return () => clearTimeout(timer)
   }, [toast])
+
+  const tourSteps = useMemo(
+    () => (isCompact ? MOBILE_PUBLIC_TOUR_STEPS : PUBLIC_TOUR_STEPS),
+    [isCompact],
+  )
 
   const annotations = activeComments
   const unresolvedCount = annotations.filter((comment) => !comment.resolved).length
@@ -384,7 +559,7 @@ export default function PublicViewer() {
 
   if (state === 'loading') {
     return (
-      <div className="h-screen flex flex-col items-center justify-center gap-4 bg-bg text-muted">
+      <div className="viewport-shell flex flex-col items-center justify-center gap-4 bg-bg text-muted">
         <Logo />
         <Spinner className="w-6 h-6" />
         <div className="text-xs">Открываем модель…</div>
@@ -394,7 +569,7 @@ export default function PublicViewer() {
 
   if (state === 'deleted') {
     return (
-      <div className="min-h-screen bg-bg text-text flex flex-col">
+      <div className="viewport-min bg-bg text-text flex flex-col">
         <PublicHeader minimal />
         <div className="flex-1 flex items-center justify-center px-6">
           <div className="max-w-md text-center">
@@ -417,8 +592,8 @@ export default function PublicViewer() {
 
   if (state === 'locked') {
     return (
-      <div className="min-h-screen bg-bg text-text flex flex-col">
-        <header className="h-16 border-b border-border flex items-center justify-between px-4 md:px-6">
+      <div className="viewport-min bg-bg text-text flex flex-col">
+        <header className="safe-header border-b border-border flex items-center justify-between">
           <span className="text-[10px] uppercase tracking-[0.18em] text-muted">Просмотр модели</span>
           <Logo compact />
         </header>
@@ -454,7 +629,7 @@ export default function PublicViewer() {
 
   if (state === 'missing' || state === 'error') {
     return (
-      <div className="min-h-screen bg-bg text-text flex flex-col">
+      <div className="viewport-min bg-bg text-text flex flex-col">
         <PublicHeader minimal />
         <div className="flex-1 flex items-center justify-center px-6">
           <div className="max-w-md text-center">
@@ -471,71 +646,165 @@ export default function PublicViewer() {
     )
   }
 
+  const headerIconBtn = 'w-11 h-11 rounded-xl border border-border text-muted hover:text-silver hover:border-silver/40 transition-colors flex items-center justify-center shrink-0'
+  const menuItem = 'w-full min-h-12 px-3 rounded-xl text-sm text-silver hover:bg-panelLight active:bg-panelLight transition-colors flex items-center gap-3 text-left'
+
   return (
-    <div className="h-screen flex flex-col bg-bg text-text overflow-hidden">
-      <header className="relative z-30 h-16 bg-panel border-b border-border flex items-center justify-between gap-3 px-3 md:px-5 shrink-0">
-        <div className="flex items-center gap-3 md:gap-4 min-w-0">
-          <div className="min-w-0">
-            <div className="text-sm font-semibold text-white truncate max-w-[40vw] md:max-w-[380px]">{model.name}</div>
-            <div className="text-[10px] text-muted truncate">
-              {activePartName ? `Деталь: ${activePartName}` : model.ownerName ? `Дизайнер: ${model.ownerName}` : 'Просмотр модели'}
+    <div className="viewport-shell flex flex-col bg-bg text-text overflow-hidden">
+      {!focusMode && (
+        <header className="safe-header relative z-40 bg-panel border-b border-border flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-semibold text-white truncate leading-tight">{model.name}</div>
+              <div className="text-[11px] text-muted truncate leading-tight mt-0.5">
+                {activePartName ? `Деталь: ${activePartName}` : model.ownerName ? `Дизайнер: ${model.ownerName}` : 'Просмотр модели'}
+              </div>
             </div>
           </div>
-        </div>
 
-        <div className="flex items-center gap-1.5 md:gap-2">
-          <button
-            type="button"
-            data-tour="client-download"
-            onClick={() => setDownload({ open: true, kind: 'model' })}
-            className="h-9 px-2.5 md:px-3 rounded-lg bg-silver text-bg text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 transition"
-          >
-            <DownloadIcon className="w-4 h-4" />
-            <span className="hidden md:inline">Скачать модель</span>
-            <span className="md:hidden">STL</span>
-          </button>
-          <button
-            type="button"
-            data-tour="client-card"
-            onClick={() => setDownload({ open: true, kind: 'card' })}
-            title="Скачать техкарту"
-            className="w-9 h-9 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center"
-          >
-            <RulerIcon className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setDeleteOpen(true)}
-            title="Удалить модель у себя"
-            className="w-9 h-9 rounded-lg border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center"
-          >
-            <TrashIcon className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setPanelOpen(true)}
-            className="h-9 px-2.5 rounded-lg border border-border text-xs text-silver lg:hidden inline-flex items-center gap-1.5"
-          >
-            Панель
-            {unresolvedCount > 0 && (
-              <span className="min-w-[16px] h-4 px-1 rounded-full bg-danger text-white text-[9px] font-bold flex items-center justify-center">
-                {unresolvedCount}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            data-tour="client-help"
-            onClick={() => setTourOpen(true)}
-            title="Мини-туториал"
-            aria-label="Мини-туториал"
-            className="w-9 h-9 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center text-sm font-bold"
-          >
-            ?
-          </button>
-          <Logo compact className="ml-1" />
-        </div>
-      </header>
+          <div className="flex items-center gap-1.5 lg:gap-2 shrink-0">
+            <button
+              type="button"
+              data-tour="client-download"
+              onClick={() => setDownload({ open: true, kind: 'model' })}
+              className="h-11 px-3 lg:h-10 lg:px-3 rounded-xl bg-silver text-bg text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 active:scale-[0.98] transition shrink-0"
+            >
+              <DownloadIcon className="w-4 h-4" />
+              <span className="hidden sm:inline">Скачать модель</span>
+              <span className="sm:hidden">STL</span>
+            </button>
+
+            <button
+              type="button"
+              data-tour="client-card"
+              onClick={() => setDownload({ open: true, kind: 'card' })}
+              title="Скачать техкарту"
+              aria-label="Скачать техкарту"
+              className={`hidden lg:inline-flex ${headerIconBtn}`}
+            >
+              <RulerIcon className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDeleteOpen(true)}
+              title="Удалить модель у себя"
+              aria-label="Удалить модель у себя"
+              className={`hidden lg:inline-flex ${headerIconBtn} hover:text-danger hover:border-danger/40`}
+            >
+              <TrashIcon className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => { setMoreOpen(false); setPanelOpen(true) }}
+              className="h-11 px-3 rounded-xl border border-border text-xs text-silver hover:border-silver/40 transition-colors lg:hidden inline-flex items-center gap-1.5 shrink-0"
+            >
+              Панель
+              {unresolvedCount > 0 && (
+                <span className="min-w-[16px] h-4 px-1 rounded-full bg-danger text-white text-[9px] font-bold flex items-center justify-center">
+                  {unresolvedCount}
+                </span>
+              )}
+            </button>
+
+            <div className="relative lg:hidden">
+              <button
+                type="button"
+                data-tour="client-more"
+                onClick={() => setMoreOpen((open) => !open)}
+                title="Ещё"
+                aria-label="Ещё"
+                aria-haspopup="menu"
+                aria-expanded={moreOpen}
+                className={`${headerIconBtn} ${moreOpen ? 'bg-panelLight text-white border-silver/40' : ''}`}
+              >
+                <MoreIcon className="w-5 h-5" />
+              </button>
+              {moreOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-30 cursor-default"
+                    aria-hidden="true"
+                    onClick={() => setMoreOpen(false)}
+                  />
+                  <div
+                    role="menu"
+                    aria-label="Дополнительные действия"
+                    className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(280px,calc(100vw-24px))] rounded-2xl border border-border bg-panel p-1.5 shadow-2xl animate-fade-in"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => { setMoreOpen(false); setDownload({ open: true, kind: 'card' }) }}
+                      className={menuItem}
+                    >
+                      <RulerIcon className="w-4 h-4 text-muted shrink-0" />
+                      <span className="flex-1">
+                        Техкарта
+                        <span className="block text-[10px] text-muted mt-0.5">PNG или PDF A4</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={toggleFocus}
+                      className={menuItem}
+                    >
+                      <FullscreenIcon className="w-4 h-4 text-muted shrink-0" />
+                      <span className="flex-1">Во весь экран</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={openTour}
+                      className={menuItem}
+                    >
+                      <span className="w-4 text-center text-xs font-bold text-muted shrink-0" aria-hidden="true">?</span>
+                      <span className="flex-1">Как смотреть</span>
+                    </button>
+                    <div className="my-1.5 h-px bg-border" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => { setMoreOpen(false); setDeleteOpen(true) }}
+                      className={`${menuItem} text-danger hover:bg-danger/10`}
+                    >
+                      <TrashIcon className="w-4 h-4 shrink-0" />
+                      <span className="flex-1">Удалить модель у себя</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <button
+              type="button"
+              data-tour="client-help"
+              onClick={openTour}
+              title="Мини-туториал"
+              aria-label="Мини-туториал"
+              className={`hidden lg:inline-flex ${headerIconBtn} text-sm font-bold`}
+            >
+              ?
+            </button>
+            <Logo compact className="hidden lg:flex ml-1" />
+          </div>
+        </header>
+      )}
+
+      {focusMode && (
+        <button
+          type="button"
+          onClick={exitFocus}
+          aria-label="Выйти из полноэкранного режима"
+          title="Свернуть экран"
+          className="fixed z-50 w-11 h-11 rounded-xl border border-border bg-panel/90 backdrop-blur text-silver shadow-xl flex items-center justify-center active:bg-panelLight transition-colors"
+          style={{ top: 'max(12px, env(safe-area-inset-top))', left: 'max(12px, env(safe-area-inset-left))' }}
+        >
+          <CloseIcon className="w-5 h-5" />
+        </button>
+      )}
 
       <div className="flex-1 flex min-h-0 relative">
         <div className="flex-1 flex flex-col min-w-0 relative">
@@ -545,22 +814,56 @@ export default function PublicViewer() {
             selectedAnnotationId={selectedComment?.id}
             onAnnotationClick={(point) => { setCommentPoint(point); setCommentOpen(true) }}
             onSelectAnnotation={(comment) => { setSelectedComment(comment); setTab('comments'); setPanelOpen(true) }}
+            fallbackTestObject={false}
+            onUserInteract={() => { if (showGestureHint) hideHint() }}
           />
+          {!modelUrl && (
+            <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none px-4">
+              <div className="flex items-center gap-2.5 rounded-2xl border border-border bg-panel/90 backdrop-blur px-4 py-3 text-xs text-silver shadow-xl">
+                <Spinner className="w-4 h-4" />
+                Загружаем модель…
+              </div>
+            </div>
+          )}
           <PartSwitcher
             parts={parts}
             active={selectedPart}
             commentCounts={commentCounts}
+            className={focusMode ? '!top-4' : ''}
             onChange={(partId) => { setSelectedPart(partId); setSelectedComment(null) }}
           />
-          <ViewerDock canComment tourId="client-dock" />
-          <div className="absolute top-4 left-4 z-10 pointer-events-none">
-            <div className="bg-panel/80 backdrop-blur border border-border rounded-lg px-3 py-1.5 text-[10px] text-muted inline-flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-              <span className="text-silver/90 font-medium">{visitorLabel || 'Гость'}</span>
-              <span className="text-muted/60">·</span>
-              <span>правки точками на модели</span>
+          {!focusMode && (
+            <div className="absolute top-3 left-3 z-10 pointer-events-none max-w-[calc(100%-24px)]">
+              <div className="bg-panel/80 backdrop-blur border border-border rounded-lg px-3 py-2 text-[11px] text-muted inline-flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                <span className="text-silver/90 font-medium truncate">{visitorLabel || 'Гость'}</span>
+                <span className="text-muted/60">·</span>
+                <span className="truncate">правки <span className="hidden xs:inline">точками </span>на модели</span>
+              </div>
             </div>
-          </div>
+          )}
+          <ViewerDock
+            canComment
+            tourId="client-dock"
+            focusMode={focusMode}
+            onToggleFocus={toggleFocus}
+          />
+          {showGestureHint && !focusMode && (
+            <div className="viewer-hint absolute inset-x-0 z-20 flex justify-center px-3 pointer-events-none">
+              <div className="pointer-events-auto flex items-center gap-2 rounded-2xl border border-border bg-panel/95 backdrop-blur pl-3 pr-1.5 py-1.5 text-[11px] text-silver shadow-2xl max-w-full">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#2AABEE] shrink-0" />
+                <span className="truncate">Один палец — вращение · щипок — масштаб</span>
+                <button
+                  type="button"
+                  onClick={hideHint}
+                  aria-label="Скрыть подсказку"
+                  className="w-11 h-11 -my-2.5 -mr-1.5 rounded-xl text-muted hover:text-white flex items-center justify-center shrink-0"
+                >
+                  <CloseIcon className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         <aside className="hidden lg:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
@@ -604,18 +907,34 @@ export default function PublicViewer() {
 
       {panelOpen && (
         <div className="fixed inset-0 z-[70] lg:hidden">
-          <button type="button" aria-label="Закрыть панель" className="absolute inset-0 bg-black/70" onClick={() => setPanelOpen(false)} />
-          <div className="absolute right-0 top-0 h-full w-[min(92vw,380px)] bg-panel border-l border-border flex flex-col shadow-2xl">
-            <div className="h-14 px-4 flex items-center justify-between border-b border-border shrink-0">
-              <span className="text-xs uppercase tracking-[0.16em] text-muted">
+          <button
+            type="button"
+            aria-label="Закрыть панель"
+            className="absolute inset-0 bg-black/65 backdrop-blur-[2px]"
+            onClick={() => setPanelOpen(false)}
+          />
+          <div
+            className="absolute inset-x-0 bottom-0 h-[min(82dvh,720px)] max-h-[calc(100dvh-24px)] bg-panel border-t border-border rounded-t-2xl flex flex-col shadow-2xl overflow-hidden animate-slide-up"
+            style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
+          >
+            <div className="pt-2.5 pb-1 flex justify-center shrink-0" aria-hidden="true">
+              <span className="w-10 h-1 rounded-full bg-border" />
+            </div>
+            <div className="px-4 pb-2 flex items-center justify-between shrink-0">
+              <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted">
                 {tab === 'comments' ? 'Правки' : 'Модель'}
               </span>
-              <button type="button" onClick={() => setPanelOpen(false)} className="text-muted hover:text-white">
+              <button
+                type="button"
+                onClick={() => setPanelOpen(false)}
+                aria-label="Закрыть панель"
+                className="w-11 h-11 -mr-2 rounded-xl text-muted hover:text-white hover:bg-panelLight flex items-center justify-center transition-colors"
+              >
                 <CloseIcon className="w-5 h-5" />
               </button>
             </div>
             <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} />
-            <div className="flex-1 min-h-0 overflow-y-auto">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
               {tab === 'info' && (
                 <ModelInfoPanel
                   model={model}
@@ -722,7 +1041,10 @@ export default function PublicViewer() {
       </Modal>
 
       {(toast || error) && (
-        <div className="fixed bottom-24 inset-x-0 z-[80] flex flex-col items-center gap-2 px-4 pointer-events-none">
+        <div
+          className="fixed inset-x-0 z-[80] flex flex-col items-center gap-2 px-4 pointer-events-none"
+          style={{ bottom: 'calc(96px + env(safe-area-inset-bottom, 0px))' }}
+        >
           {toast && (
             <div className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg px-3.5 py-2 shadow-xl animate-fade-in inline-flex items-center gap-2">
               <CheckIcon className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
@@ -730,29 +1052,29 @@ export default function PublicViewer() {
             </div>
           )}
           {error && (
-            <div className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-danger bg-panel border border-danger/40 rounded-lg pl-3.5 pr-2 py-2 shadow-xl animate-fade-in flex items-start gap-2">
-              <span className="flex-1 text-left leading-relaxed">{error}</span>
+            <div className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-danger bg-panel border border-danger/40 rounded-lg pl-3.5 pr-1 py-1 shadow-xl animate-fade-in flex items-start gap-2">
+              <span className="flex-1 text-left leading-relaxed py-1.5">{error}</span>
               <button
                 type="button"
                 onClick={() => setError('')}
                 aria-label="Скрыть ошибку"
-                className="w-6 h-6 -mt-0.5 -mr-0.5 rounded-md text-danger/70 hover:text-danger hover:bg-danger/10 flex items-center justify-center transition-colors shrink-0"
+                className="w-11 h-11 -my-1.5 rounded-lg text-danger/70 hover:text-danger hover:bg-danger/10 flex items-center justify-center transition-colors shrink-0"
               >
-                <CloseIcon className="w-3.5 h-3.5" />
+                <CloseIcon className="w-4 h-4" />
               </button>
             </div>
           )}
         </div>
       )}
 
-      <Tutorial open={tourOpen} steps={PUBLIC_TOUR_STEPS} onClose={closeTour} />
+      <Tutorial open={tourOpen} steps={tourSteps} onClose={closeTour} />
     </div>
   )
 }
 
 function PublicHeader({ minimal }) {
   return (
-    <header className="h-16 border-b border-border flex items-center justify-between px-4 md:px-6">
+    <header className="safe-header border-b border-border flex items-center justify-between">
       {!minimal ? <span className="text-[10px] uppercase tracking-[0.18em] text-muted">Просмотр модели</span> : <span />}
       <Logo compact />
     </header>

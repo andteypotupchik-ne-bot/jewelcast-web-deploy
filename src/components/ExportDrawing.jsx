@@ -5,7 +5,7 @@ import * as THREE from 'three'
 import { shrinkFactor, scaledStats, downloadBlob } from '../utils'
 
 export default function ExportDrawing({ geometry }) {
-  const { gl } = useThree()
+  const { gl, invalidate } = useThree()
   const isExporting = useStore((s) => s.isExporting)
   const setIsExporting = useStore((s) => s.setIsExporting)
   const exportShrink = useStore((s) => s.exportShrink)
@@ -96,6 +96,7 @@ export default function ExportDrawing({ geometry }) {
     const urlIso = gl.domElement.toDataURL('image/png')
 
     gl.setSize(oldSize.x, oldSize.y)
+    invalidate()
 
     const canvas = document.createElement('canvas')
     canvas.width = 3508
@@ -234,7 +235,7 @@ export default function ExportDrawing({ geometry }) {
     drawImageWithDims(urlFront, 0, halfH, halfW, halfH, 'ВИД СПЕРЕДИ', stats.bbox.x, stats.bbox.y)
     drawImageWithDims(urlIso, halfW, 0, halfW, halfH, 'ИЗОМЕТРИЯ', 0, 0)
 
-  }, [isExporting, geometry, gl, rawStats, material, modelName, setIsExporting, exportShrink, exportFormat])
+  }, [isExporting, geometry, gl, rawStats, material, modelName, setIsExporting, exportShrink, exportFormat, invalidate])
 
   return null
 }

@@ -26,6 +26,49 @@ html, body, #root {
   color: #E2E4E9;
   font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
   -webkit-font-smoothing: antialiased;
+  overscroll-behavior: none;
+}
+
+.viewport-shell {
+  height: 100vh;
+  height: 100dvh;
+}
+
+.viewport-min {
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+.safe-header {
+  height: calc(56px + env(safe-area-inset-top, 0px));
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-left: max(12px, env(safe-area-inset-left, 0px));
+  padding-right: max(12px, env(safe-area-inset-right, 0px));
+}
+
+.viewer-dock {
+  bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+}
+
+.safe-bottom {
+  padding-bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
+}
+
+.modal-sheet {
+  max-height: 92vh;
+  max-height: 92dvh;
+}
+
+.viewer-hint {
+  bottom: calc(150px + env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 1024px) {
+  .safe-header {
+    height: calc(64px + env(safe-area-inset-top, 0px));
+    padding-left: max(20px, env(safe-area-inset-left, 0px));
+    padding-right: max(20px, env(safe-area-inset-right, 0px));
+  }
 }
 
 * { box-sizing: border-box; }

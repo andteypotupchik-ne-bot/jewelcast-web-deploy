@@ -11,35 +11,143 @@ import ExportDrawing from './ExportDrawing'
 
 const smoothedCache = new Map()
 const SMOOTHED_CACHE_LIMIT = 8
+const SYNC_SMOOTH_TRI_LIMIT = 4000
 
-function getSmoothedGeometry(geometry, cacheKey) {
-  if (!geometry?.attributes?.position?.count) return null
-  if (cacheKey && smoothedCache.has(cacheKey)) return smoothedCache.get(cacheKey)
-  const g = geometry.clone()
-  g.computeBoundingBox()
-  const bb = g.boundingBox
+function cacheSmoothed(key, geometry) {
+  if (!key) return geometry
+  smoothedCache.set(key, geometry)
+  if (smoothedCache.size > SMOOTHED_CACHE_LIMIT) {
+    const oldest = smoothedCache.keys().next().value
+    smoothedCache.delete(oldest)
+  }
+  return geometry
+}
+
+function centerGeometry(source) {
+  const geometry = source.clone()
+  geometry.computeBoundingBox()
+  const bb = geometry.boundingBox
   if (bb) {
-    g.translate(-(bb.min.x + bb.max.x) / 2, -(bb.min.y + bb.max.y) / 2, -(bb.min.z + bb.max.z) / 2)
+    geometry.translate(-(bb.min.x + bb.max.x) / 2, -(bb.min.y + bb.max.y) / 2, -(bb.min.z + bb.max.z) / 2)
   }
-  const smoothed = applyAutoSmoothNormals(g)
-  smoothed.computeBoundingBox()
-  if (cacheKey) {
-    smoothedCache.set(cacheKey, smoothed)
-    if (smoothedCache.size > SMOOTHED_CACHE_LIMIT) {
-      const oldest = smoothedCache.keys().next().value
-      smoothedCache.delete(oldest)
+  return geometry
+}
+
+function finishSmoothed(geometry) {
+  geometry.computeBoundingBox()
+  geometry.computeBoundingSphere()
+  return geometry
+}
+
+function smoothSync(source) {
+  const centered = centerGeometry(source)
+  return finishSmoothed(applyAutoSmoothNormals(centered))
+}
+
+function useCoarsePointer() {
+  const [coarse, setCoarse] = useState(() => (
+    typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches)
+  ))
+  useEffect(() => {
+    const query = window.matchMedia?.('(pointer: coarse)')
+    if (!query) return undefined
+    const update = () => setCoarse(query.matches)
+    update()
+    query.addEventListener?.('change', update)
+    return () => query.removeEventListener?.('change', update)
+  }, [])
+  return coarse
+}
+
+function useSmoothedGeometry(source, cacheKey) {
+  const [state, setState] = useState(() => {
+    if (!source || !cacheKey || !smoothedCache.has(cacheKey)) return { key: null, geometry: null }
+    return { key: cacheKey, geometry: smoothedCache.get(cacheKey) }
+  })
+
+  useEffect(() => {
+    if (!source?.attributes?.position?.count) {
+      setState({ key: cacheKey, geometry: null })
+      return undefined
     }
-  }
-  return smoothed
+    if (cacheKey && smoothedCache.has(cacheKey)) {
+      setState({ key: cacheKey, geometry: smoothedCache.get(cacheKey) })
+      return undefined
+    }
+
+    const triCount = Math.floor(source.attributes.position.count / 3)
+    if (triCount <= SYNC_SMOOTH_TRI_LIMIT || typeof Worker === 'undefined') {
+      const smoothed = smoothSync(source)
+      cacheSmoothed(cacheKey, smoothed)
+      setState({ key: cacheKey, geometry: smoothed })
+      return undefined
+    }
+
+    // Большие модели: сразу показываем центрированную геометрию, а сглаживание
+    // считаем в Web Worker, чтобы не блокировать главный поток на телефоне.
+    const raw = centerGeometry(source)
+    if (!raw.attributes.normal) raw.computeVertexNormals()
+    raw.computeBoundingBox()
+    raw.computeBoundingSphere()
+    setState({ key: cacheKey, geometry: raw })
+
+    let cancelled = false
+    let worker
+    try {
+      worker = new Worker(new URL('../workers/smoothWorker.js', import.meta.url), { type: 'module' })
+    } catch {
+      const smoothed = smoothSync(source)
+      cacheSmoothed(cacheKey, smoothed)
+      setState({ key: cacheKey, geometry: smoothed })
+      return undefined
+    }
+
+    const fallback = () => {
+      const smoothed = smoothSync(source)
+      cacheSmoothed(cacheKey, smoothed)
+      setState({ key: cacheKey, geometry: smoothed })
+    }
+
+    worker.onmessage = (event) => {
+      const data = event.data || {}
+      worker.terminate()
+      if (cancelled) return
+      if (!data.ok) {
+        fallback()
+        return
+      }
+      const smoothed = raw.clone()
+      smoothed.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(data.normals), 3))
+      finishSmoothed(smoothed)
+      cacheSmoothed(cacheKey, smoothed)
+      setState({ key: cacheKey, geometry: smoothed })
+    }
+    worker.onerror = () => {
+      worker.terminate()
+      if (!cancelled) fallback()
+    }
+
+    const positions = raw.attributes.position.array.slice()
+    const normals = raw.attributes.normal.array.slice()
+    worker.postMessage({ positions, normals }, [positions.buffer, normals.buffer])
+
+    return () => {
+      cancelled = true
+      worker.terminate()
+    }
+  }, [source, cacheKey])
+
+  return state.key === cacheKey ? state.geometry : null
 }
 
 function StudioEnvironment() {
-  const { gl, scene } = useThree()
+  const { gl, scene, invalidate } = useThree()
   useEffect(() => {
     const pmrem = new THREE.PMREMGenerator(gl)
     const envScene = new RoomEnvironment()
     const renderTarget = pmrem.fromScene(envScene, 0.04)
     scene.environment = renderTarget.texture
+    invalidate()
     return () => {
       scene.environment = null
       renderTarget.dispose()
@@ -49,8 +157,9 @@ function StudioEnvironment() {
         if (Array.isArray(object.material)) object.material.forEach((material) => material.dispose?.())
         else object.material?.dispose?.()
       })
+      invalidate()
     }
-  }, [gl, scene])
+  }, [gl, scene, invalidate])
   return null
 }
 
@@ -61,6 +170,8 @@ export default function Viewport({
   onSelectAnnotation = null,
   selectedAnnotationId = null,
   tourId = null,
+  fallbackTestObject = true,
+  onUserInteract = null,
 }) {
   const modelUrl = useStore((s) => s.modelUrl)
   const viewMode = useStore((s) => s.viewMode)
@@ -70,6 +181,7 @@ export default function Viewport({
   const clippingHeight = useStore((s) => s.clippingHeight)
   const clippingAxis = useStore((s) => s.clippingAxis)
   const setModel = useStore((s) => s.setModel)
+  const coarse = useCoarsePointer()
 
   const [isDragging, setIsDragging] = useState(false)
 
@@ -117,6 +229,7 @@ export default function Viewport({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
+      onPointerDown={onUserInteract || undefined}
     >
       {isDragging && allowDrop && (
         <div className="absolute inset-0 z-50 bg-bg/80 border-4 border-dashed border-silver m-4 rounded-xl flex flex-col items-center justify-center pointer-events-none">
@@ -125,7 +238,7 @@ export default function Viewport({
         </div>
       )}
 
-      <div className="absolute top-4 right-[10px] z-10 hidden md:block">
+      <div className="absolute top-4 right-[10px] z-10 hidden lg:block">
         <button
           onClick={() => useStore.getState().resetCamera()}
           title="Сбросить камеру"
@@ -145,9 +258,13 @@ export default function Viewport({
 
       <Canvas
         camera={{ position: [50, 40, 50], fov: 45 }}
+        dpr={coarse ? [1, 1.5] : [1, 2]}
+        frameloop="demand"
         gl={{
           localClippingEnabled: true,
-          preserveDrawingBuffer: true,
+          preserveDrawingBuffer: false,
+          antialias: !coarse,
+          powerPreference: 'high-performance',
           toneMapping: THREE.ACESFilmicToneMapping,
           toneMappingExposure: 1.05,
         }}
@@ -172,15 +289,17 @@ export default function Viewport({
               onAnnotationClick={onAnnotationClick}
               onSelectAnnotation={onSelectAnnotation}
               selectedAnnotationId={selectedAnnotationId}
+              coarse={coarse}
             />
-          ) : (
+          ) : fallbackTestObject ? (
             <TestObject
               viewMode={viewMode}
               clippingEnabled={clippingEnabled}
               clippingHeight={clippingHeight}
               clippingAxis={clippingAxis}
+              coarse={coarse}
             />
-          )}
+          ) : null}
         </Center>
         {modelUrl && <ExportDrawingWrapper url={modelUrl} />}
         {measurements.map((m, i) => (
@@ -200,10 +319,19 @@ export default function Viewport({
 
 function useFitCamera(radius) {
   const { camera, controls, size } = useThree()
+  const invalidate = useThree((s) => s.invalidate)
   const resetTrigger = useStore((s) => s.cameraResetTrigger)
 
   const fit = useCallback(() => {
     if (!controls) return
+    // Сбрасываем остаточную инерцию damping и накопленный zoom, иначе после
+    // жеста кнопка «Сброс» возвращает камеру не точно к исходному виду.
+    const wasDamping = controls.enableDamping
+    if (wasDamping) {
+      controls.enableDamping = false
+      controls.update()
+      controls.enableDamping = true
+    }
     const safeRadius = Math.max(radius || 10, 0.5)
     const verticalFov = (camera.fov * Math.PI) / 180
     const aspect = size.height > 0 ? size.width / size.height : camera.aspect || 1
@@ -218,7 +346,8 @@ function useFitCamera(radius) {
     camera.updateProjectionMatrix()
     controls.target.set(0, 0, 0)
     controls.update()
-  }, [camera, controls, radius, size.width, size.height])
+    invalidate()
+  }, [camera, controls, radius, size.width, size.height, invalidate])
 
   useEffect(() => {
     fit()
@@ -227,6 +356,34 @@ function useFitCamera(radius) {
   useEffect(() => {
     if (resetTrigger > 0) fit()
   }, [resetTrigger, fit])
+}
+
+function useOrbitLimits(radius, coarse) {
+  const controls = useThree((s) => s.controls)
+  const invalidate = useThree((s) => s.invalidate)
+
+  useEffect(() => {
+    if (!controls || !radius || !Number.isFinite(radius)) return undefined
+    const previous = {
+      minDistance: controls.minDistance,
+      maxDistance: controls.maxDistance,
+      enablePan: controls.enablePan,
+      rotateSpeed: controls.rotateSpeed,
+      zoomSpeed: controls.zoomSpeed,
+    }
+    controls.minDistance = radius * 1.05
+    controls.maxDistance = radius * 9
+    controls.enablePan = !coarse
+    controls.rotateSpeed = coarse ? 0.8 : 1
+    controls.zoomSpeed = coarse ? 0.9 : 1
+    controls.update()
+    invalidate()
+    return () => {
+      Object.assign(controls, previous)
+      controls.update()
+      invalidate()
+    }
+  }, [controls, radius, coarse, invalidate])
 }
 
 function ModelViewer({
@@ -240,6 +397,7 @@ function ModelViewer({
   onAnnotationClick,
   onSelectAnnotation,
   selectedAnnotationId,
+  coarse = false,
 }) {
   const geometry = useLoader(STLLoader, url)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
@@ -253,10 +411,10 @@ function ModelViewer({
 
   const isValid = geometry && geometry.attributes?.position?.count > 0
 
-  const centered = useMemo(() => {
-    if (!isValid) return null
-    return getSmoothedGeometry(geometry, `${url}:${geometry.uuid}`)
-  }, [geometry, isValid, url])
+  const centered = useSmoothedGeometry(
+    isValid ? geometry : null,
+    isValid ? `${url}:${geometry.uuid}` : null,
+  )
 
   const markerRadius = useMemo(() => {
     if (!centered?.boundingBox) return 0.25
@@ -272,10 +430,12 @@ function ModelViewer({
   }, [centered])
 
   useFitCamera(modelRadius)
+  useOrbitLimits(modelRadius, coarse)
 
   const handleClick = (e) => {
     if (!isValid) return
     if (activeTool !== 'measure' && activeTool !== 'comment') return
+    if (Number.isFinite(e.delta) && e.delta > 4) return
     e.stopPropagation()
 
     const point = e.point.clone()
@@ -382,7 +542,7 @@ function ModelViewer({
                   event.stopPropagation()
                   onSelectAnnotation?.(annotation)
                 }}
-                className={`flex items-center justify-center w-6 h-6 rounded-full text-[11px] font-bold shadow-lg border transition-transform hover:scale-110 ${
+                className={`flex items-center justify-center w-8 h-8 lg:w-6 lg:h-6 rounded-full text-xs lg:text-[11px] font-bold shadow-lg border transition-transform hover:scale-110 ${
                   hidden
                     ? 'bg-panelLight/80 text-muted border-dashed border-border'
                     : resolved
@@ -455,7 +615,7 @@ function MeasurementLine({ start, end }) {
   )
 }
 
-function TestObject({ viewMode, clippingEnabled, clippingHeight, clippingAxis }) {
+function TestObject({ viewMode, clippingEnabled, clippingHeight, clippingAxis, coarse = false }) {
   const geometry = useLoader(STLLoader, '/test-model.stl')
 
   const clipPlane = useMemo(() => {
@@ -481,6 +641,7 @@ function TestObject({ viewMode, clippingEnabled, clippingHeight, clippingAxis })
   }, [centered])
 
   useFitCamera(testRadius)
+  useOrbitLimits(testRadius, coarse)
 
   const material = (() => {
     const clipProps = clippingEnabled ? { clippingPlanes: [clipPlane], clipShadows: true } : {}

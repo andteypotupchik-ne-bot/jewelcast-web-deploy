@@ -9,13 +9,13 @@ export default function PartSwitcher({ parts = [], active = 'assembly', onChange
     )
 
   return (
-    <div className={`absolute z-20 left-1/2 -translate-x-1/2 top-16 md:top-4 max-w-[calc(100%-24px)] ${className}`}>
-      <div className="bg-panel/95 backdrop-blur border border-border rounded-xl shadow-2xl px-1.5 py-1.5 flex items-center gap-1 overflow-x-auto">
+    <div className={`absolute z-20 left-1/2 -translate-x-1/2 top-[68px] lg:top-4 max-w-[calc(100%-24px)] ${className}`}>
+      <div className="bg-panel/95 backdrop-blur border border-border rounded-xl shadow-2xl px-1.5 py-1.5 flex items-center gap-1.5 overflow-x-auto">
         <button
           type="button"
           onClick={() => onChange?.('assembly')}
           title={commentCounts.assembly ? `Активных правок: ${commentCounts.assembly}` : 'Вся сборка'}
-          className={`relative h-8 px-3 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-colors ${
+          className={`relative h-11 px-3.5 lg:h-8 lg:px-3 rounded-lg text-xs lg:text-[11px] font-semibold whitespace-nowrap transition-colors ${
             active === 'assembly' ? 'bg-silver text-bg' : 'text-muted hover:text-silver hover:bg-panelLight'
           }`}
         >
@@ -30,7 +30,7 @@ export default function PartSwitcher({ parts = [], active = 'assembly', onChange
               type="button"
               onClick={() => onChange?.(part.id)}
               title={`${part.name}${count ? ` · активных правок: ${count}` : ''}`}
-              className={`relative w-8 h-8 rounded-lg text-[11px] font-semibold shrink-0 transition-colors ${
+              className={`relative w-11 h-11 lg:w-8 lg:h-8 rounded-lg text-xs lg:text-[11px] font-semibold shrink-0 transition-colors ${
                 active === part.id ? 'bg-silver text-bg' : 'text-muted hover:text-silver hover:bg-panelLight'
               }`}
             >

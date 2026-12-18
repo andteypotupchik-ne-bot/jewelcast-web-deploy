@@ -128,3 +128,16 @@ export const TelegramIcon = (props) => (
     <path d="M21.66 3.38a1 1 0 0 0-1.05-.16L2.9 10.66a1 1 0 0 0 .07 1.86l4.25 1.42 1.6 5.06a1 1 0 0 0 1.7.35l2.34-2.52 4.27 3.13a1 1 0 0 0 1.58-.6l3.2-15.02a1 1 0 0 0-.25-.96ZM8.64 12.8l8.73-5.4-6.9 6.4-.4 3.08-1.43-4.08Z" />
   </svg>
 )
+export const MoreIcon = (props) => (
+  <svg {...base} {...props}>
+    <circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+    <circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none" />
+  </svg>
+)
+export const FullscreenIcon = (props) => (
+  <svg {...base} {...props}>
+    <path d="M8 3H3v5" /><path d="M3 3l6 6" /><path d="M16 3h5v5" /><path d="M21 3l-6 6" />
+    <path d="M8 21H3v-5" /><path d="M3 21l6-6" /><path d="M16 21h5v-5" /><path d="M21 21l-6-6" />
+  </svg>
+)

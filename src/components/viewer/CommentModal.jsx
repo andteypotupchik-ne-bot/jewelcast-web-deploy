@@ -64,10 +64,14 @@ export default function CommentModal({ open, onClose, onSave, point, saving, tit
           <textarea
             value={text}
             onChange={(event) => setText(event.target.value)}
+            onFocus={(event) => {
+              const field = event.currentTarget
+              window.setTimeout(() => field.scrollIntoView({ block: 'center', behavior: 'smooth' }), 280)
+            }}
             rows={3}
             maxLength={4000}
             placeholder="Например: сделайте шинку тоньше на 0,4 мм и добавьте каст под камень…"
-            className="w-full bg-bg border border-border rounded-lg px-3 py-2.5 text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition resize-none"
+            className="w-full bg-bg border border-border rounded-lg px-3 py-2.5 text-base lg:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition resize-none"
           />
           <span className="block text-[10px] text-muted mt-1.5">
             Можно оставить только рисунок — без текста.
