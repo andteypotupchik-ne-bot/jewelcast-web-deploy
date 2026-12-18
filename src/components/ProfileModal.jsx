@@ -38,7 +38,7 @@ function resizeAvatar(file) {
   })
 }
 
-export default function ProfileModal({ open, onClose }) {
+export default function ProfileModal({ open, onClose, autoConnectTelegram = false }) {
   const { user, updateProfile } = useAuth()
   const [name, setName] = useState('')
   const [avatar, setAvatar] = useState(null)
@@ -57,9 +57,14 @@ export default function ProfileModal({ open, onClose }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const fileRef = useRef(null)
+  const autoLinkedRef = useRef(false)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      autoLinkedRef.current = false
+      return
+    }
+    let alive = true
     setName(user?.name || '')
     setAvatar(user?.avatar || null)
     setPortfolio(user?.portfolio || '')
@@ -74,9 +79,28 @@ export default function ProfileModal({ open, onClose }) {
     setError('')
     setBusy(false)
     api.getTelegram()
-      .then((status) => setTgStatus(status || { configured: false, linked: false }))
+      .then((status) => {
+        if (!alive) return
+        const nextStatus = status || { configured: false, linked: false }
+        setTgStatus(nextStatus)
+        if (autoConnectTelegram && nextStatus.configured && !nextStatus.linked && !autoLinkedRef.current) {
+          autoLinkedRef.current = true
+          api.linkTelegram()
+            .then((data) => {
+              if (!alive) return
+              setTgData(data)
+              setTgStatus((prev) => ({ ...prev, ...data, configured: true }))
+            })
+            .catch((err) => {
+              if (alive) setTgError(err.message || 'Не удалось создать код подключения')
+            })
+        }
+      })
       .catch(() => {})
-  }, [open, user])
+    return () => {
+      alive = false
+    }
+  }, [open, user, autoConnectTelegram])
 
   const pickAvatar = async (event) => {
     const file = event.target.files?.[0]

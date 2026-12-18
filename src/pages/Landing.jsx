@@ -21,6 +21,7 @@ export default function Landing() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [telegram, setTelegram] = useState({ configured: false, botUsername: '' })
+  const [telegramPrompt, setTelegramPrompt] = useState(false)
 
   useEffect(() => {
     let alive = true
@@ -42,6 +43,18 @@ export default function Landing() {
     )
   }
   if (user) return <Navigate to="/library" replace />
+
+  const startTelegramConnect = () => {
+    try {
+      sessionStorage.setItem('jc_pending_telegram_connect', String(Date.now()))
+    } catch {
+      // ignore
+    }
+    setTelegramPrompt(true)
+    setError('')
+    setMode('login')
+    requestAnimationFrame(() => document.querySelector('input[autocomplete="email"]')?.focus())
+  }
 
   const submit = async (event) => {
     event.preventDefault()
@@ -200,18 +213,19 @@ export default function Landing() {
                     <div className="text-[10px] text-muted mt-0.5">Новые правки клиентов — сразу в @{telegram.botUsername}</div>
                   </div>
                 </div>
-                <a
-                  href={`https://t.me/${encodeURIComponent(telegram.botUsername)}`}
-                  target="_blank"
-                  rel="noreferrer"
+                <button
+                  type="button"
+                  onClick={startTelegramConnect}
                   className="group relative mt-3 w-full h-11 rounded-xl bg-gradient-to-r from-[#2AABEE] to-[#229ED9] text-white text-sm font-semibold shadow-[0_8px_24px_rgba(42,171,238,0.30)] hover:brightness-110 active:scale-[0.99] transition-all inline-flex items-center justify-center gap-2"
                 >
                   <TelegramIcon className="w-5 h-5" />
                   Подключить Telegram
                   <span className="ml-0.5 text-white/80 group-hover:translate-x-0.5 transition-transform">→</span>
-                </a>
-                <div className="relative mt-2 text-[10px] text-muted text-center">
-                  Привязка чата — в профиле после входа в кабинет
+                </button>
+                <div className={`relative mt-2 text-[10px] text-center leading-relaxed ${telegramPrompt ? 'text-[#7ED0F7]' : 'text-muted'}`}>
+                  {telegramPrompt
+                    ? 'Войдите или создайте кабинет — сразу откроем подключение Telegram'
+                    : `Бот @${telegram.botUsername}: уведомления о новых правках клиентов`}
                 </div>
               </div>
             )}

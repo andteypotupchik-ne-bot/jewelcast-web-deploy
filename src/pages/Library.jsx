@@ -11,10 +11,23 @@ import Tutorial from '../components/Tutorial'
 import { Badge, Spinner } from '../components/ui/Bits'
 import {
   UploadIcon, PlusIcon, LinkIcon, TrashIcon, EyeIcon, DownloadIcon, MessageIcon,
-  CubeIcon, LogoutIcon, UserIcon, SearchIcon, ChevronDownIcon, CloseIcon, ClockIcon,
+  CubeIcon, LogoutIcon, UserIcon, SearchIcon, ChevronDownIcon, CloseIcon, ClockIcon, TelegramIcon,
 } from '../components/ui/icons'
 
 const TOUR_KEY = 'jewelcast_tour_v1'
+const TELEGRAM_INTENT_KEY = 'jc_pending_telegram_connect'
+
+function readTelegramIntent(consume = false) {
+  try {
+    const raw = sessionStorage.getItem(TELEGRAM_INTENT_KEY)
+    if (!raw) return false
+    if (consume) sessionStorage.removeItem(TELEGRAM_INTENT_KEY)
+    const at = Number(raw)
+    return !Number.isFinite(at) || Date.now() - at < 10 * 60 * 1000
+  } catch {
+    return false
+  }
+}
 
 function linkActive(model) {
   if (!model) return false
@@ -48,6 +61,12 @@ const TOUR_STEPS = [
     target: 'profile',
     title: 'Профиль',
     text: 'Нажмите на свой профиль, чтобы сменить ник и поставить аватар.',
+  },
+  {
+    target: 'profile',
+    title: 'Telegram-уведомления',
+    text: 'Нажмите кнопку — откроем профиль и сразу сгенерируем ссылку для привязки чата. Один аккаунт — один чат с ботом.',
+    action: { id: 'telegram', label: 'Подключить Telegram' },
   },
   {
     target: 'help',
@@ -84,6 +103,7 @@ export default function Library() {
   const [sort, setSort] = useState('newest')
   const [filter, setFilter] = useState('all')
   const [profileOpen, setProfileOpen] = useState(false)
+  const [profileAutoConnect, setProfileAutoConnect] = useState(false)
   const [tourOpen, setTourOpen] = useState(false)
   const [notifications, setNotifications] = useState([])
   const [unread, setUnread] = useState(0)
@@ -156,6 +176,17 @@ export default function Library() {
 
   useEffect(() => {
     if (!data) return
+    if (readTelegramIntent(false)) {
+      readTelegramIntent(true)
+      try {
+        localStorage.setItem(TOUR_KEY, '1')
+      } catch {
+        // ignore
+      }
+      setProfileAutoConnect(true)
+      setProfileOpen(true)
+      return
+    }
     try {
       if (!localStorage.getItem(TOUR_KEY)) setTourOpen(true)
     } catch {
@@ -170,6 +201,18 @@ export default function Library() {
     } catch {
       // ignore
     }
+  }
+
+  const handleTourAction = (actionId) => {
+    if (actionId !== 'telegram') return
+    closeTour()
+    setProfileAutoConnect(true)
+    setProfileOpen(true)
+  }
+
+  const openProfile = (autoConnect = false) => {
+    setProfileAutoConnect(autoConnect)
+    setProfileOpen(true)
   }
 
   const models = data?.models || []
@@ -323,6 +366,16 @@ export default function Library() {
             </div>
             <button
               type="button"
+              data-tour="telegram"
+              onClick={() => openProfile(true)}
+              title="Telegram-уведомления"
+              aria-label="Telegram-уведомления"
+              className="w-9 h-9 rounded-lg border border-[#2AABEE]/35 bg-[#2AABEE]/15 text-[#7ED0F7] hover:bg-[#2AABEE]/25 hover:border-[#2AABEE]/60 transition flex items-center justify-center shadow-[0_4px_14px_rgba(42,171,238,0.15)]"
+            >
+              <TelegramIcon className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
               data-tour="help"
               onClick={() => setTourOpen(true)}
               title="Мини-туториал"
@@ -344,7 +397,7 @@ export default function Library() {
             <button
               type="button"
               data-tour="profile"
-              onClick={() => setProfileOpen(true)}
+              onClick={() => openProfile(false)}
               title="Открыть профиль"
               className="flex items-center gap-2 md:pl-3 md:pr-2 md:py-1 md:-my-1 md:rounded-lg md:border-l md:border-border hover:bg-panelLight/60 transition-colors text-left"
             >
@@ -615,8 +668,12 @@ export default function Library() {
       )}
 
       <UploadModal open={uploadOpen} onClose={() => setUploadOpen(false)} onUploaded={load} />
-      <ProfileModal open={profileOpen} onClose={() => setProfileOpen(false)} />
-      <Tutorial open={tourOpen} steps={TOUR_STEPS} onClose={closeTour} />
+      <ProfileModal
+        open={profileOpen}
+        autoConnectTelegram={profileAutoConnect}
+        onClose={() => { setProfileOpen(false); setProfileAutoConnect(false) }}
+      />
+      <Tutorial open={tourOpen} steps={TOUR_STEPS} onClose={closeTour} onAction={handleTourAction} />
       <ShareModal
         open={share.open}
         onClose={() => setShare({ open: false, token: '', modelName: '', id: '' })}

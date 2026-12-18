@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useState } from 'react'
+import { TelegramIcon } from './ui/icons'
 
-export default function Tutorial({ open, steps = [], onClose }) {
+export default function Tutorial({ open, steps = [], onClose, onAction }) {
   const [index, setIndex] = useState(0)
   const [rect, setRect] = useState(null)
 
@@ -124,6 +125,17 @@ export default function Tutorial({ open, steps = [], onClose }) {
         </div>
         <div className="mt-2.5 text-sm font-semibold text-white">{step.title}</div>
         <p className="mt-1.5 text-xs text-muted leading-relaxed">{step.text}</p>
+        {step.action && (
+          <button
+            type="button"
+            onClick={() => onAction?.(step.action.id)}
+            className="mt-3 w-full h-10 rounded-xl bg-gradient-to-r from-[#2AABEE] to-[#229ED9] text-white text-xs font-semibold shadow-[0_8px_24px_rgba(42,171,238,0.3)] hover:brightness-110 active:scale-[0.99] transition-all inline-flex items-center justify-center gap-2"
+          >
+            {step.action.id === 'telegram' && <TelegramIcon className="w-4 h-4" />}
+            {step.action.label}
+            <span className="text-white/80">→</span>
+          </button>
+        )}
         <div className="mt-4 flex items-center justify-between gap-2">
           <button
             type="button"
