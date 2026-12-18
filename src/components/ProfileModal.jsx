@@ -247,7 +247,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               <button
                 type="button"
                 onClick={() => fileRef.current?.click()}
-                className="h-9 px-3 rounded-lg border border-border text-xs font-medium text-silver hover:border-silver/50 transition"
+                className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs font-medium text-silver hover:border-silver/50 transition"
               >
                 Загрузить фото
               </button>
@@ -255,7 +255,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                 <button
                   type="button"
                   onClick={() => setAvatar(null)}
-                  className="h-9 px-3 rounded-lg border border-border text-xs text-muted hover:text-danger hover:border-danger/40 transition inline-flex items-center gap-1.5"
+                  className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs text-muted hover:text-danger hover:border-danger/40 transition inline-flex items-center gap-1.5"
                 >
                   <TrashIcon className="w-3.5 h-3.5" />
                   Удалить
@@ -326,7 +326,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                       href={tgData.deepLink}
                       target="_blank"
                       rel="noreferrer"
-                      className="w-full h-10 rounded-xl bg-[#2AABEE] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 hover:brightness-110 transition shadow-[0_6px_18px_rgba(42,171,238,0.25)]"
+                      className="w-full min-h-11 desktop:min-h-0 desktop:h-10 rounded-xl bg-[#2AABEE] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 hover:brightness-110 transition shadow-[0_6px_18px_rgba(42,171,238,0.25)]"
                     >
                       <TelegramIcon className="w-4 h-4" />
                       Открыть @{tgData.botUsername || 'бота'} и подключить чат
@@ -344,7 +344,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                       type="button"
                       onClick={connectTelegram}
                       disabled={tgBusy}
-                      className="text-[10px] text-muted hover:text-silver underline underline-offset-2 transition disabled:opacity-40"
+                      className="min-h-11 desktop:min-h-0 desktop:h-8 px-3 rounded-lg border border-border text-xs desktop:text-[10px] text-muted hover:text-silver hover:border-silver/50 transition disabled:opacity-40"
                     >
                       Сгенерировать новый код
                     </button>
@@ -358,7 +358,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                     type="button"
                     onClick={testTelegram}
                     disabled={tgBusy}
-                    className="flex-1 min-w-[150px] h-9 px-3 rounded-xl bg-[#2AABEE]/15 border border-[#2AABEE]/35 text-[11px] font-semibold text-[#7ED0F7] hover:bg-[#2AABEE]/25 transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                    className="flex-1 min-w-[150px] h-11 desktop:h-9 px-3 rounded-xl bg-[#2AABEE]/15 border border-[#2AABEE]/35 text-xs desktop:text-[11px] font-semibold text-[#7ED0F7] hover:bg-[#2AABEE]/25 transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
                   >
                     {tgBusy ? <Spinner className="w-3.5 h-3.5" /> : <TelegramIcon className="w-4 h-4" />}
                     Проверить уведомление
@@ -367,7 +367,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                     type="button"
                     onClick={connectTelegram}
                     disabled={tgBusy}
-                    className="h-9 px-3 rounded-xl border border-border text-[11px] text-muted hover:text-silver hover:border-silver/50 transition disabled:opacity-50"
+                    className="h-11 desktop:h-9 px-3 rounded-xl border border-border text-xs desktop:text-[11px] text-muted hover:text-silver hover:border-silver/50 transition disabled:opacity-50"
                   >
                     Другой чат
                   </button>
@@ -375,7 +375,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                     type="button"
                     onClick={unlinkTelegram}
                     disabled={tgBusy}
-                    className="h-9 px-3 rounded-xl border border-border text-[11px] text-muted hover:text-danger hover:border-danger/40 transition disabled:opacity-50"
+                    className="h-11 desktop:h-9 px-3 rounded-xl border border-border text-xs desktop:text-[11px] text-muted hover:text-danger hover:border-danger/40 transition disabled:opacity-50"
                   >
                     Отключить
                   </button>
@@ -395,7 +395,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
             onChange={(event) => setName(event.target.value)}
             maxLength={60}
             placeholder="Как вас показывать"
-            className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition"
+            className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition"
           />
         </label>
 
@@ -416,7 +416,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               rows={3}
               maxLength={2000}
               placeholder="Коротко о специализации, опыте и изделиях"
-              className="w-full bg-bg border border-border rounded-lg px-3.5 py-2.5 text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition resize-y"
+              className="w-full bg-bg border border-border rounded-lg px-3.5 py-2.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition resize-y"
             />
           </label>
           <label className="block">
@@ -426,7 +426,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               onChange={(event) => setPortfolioLink(event.target.value)}
               maxLength={300}
               placeholder="https://..."
-              className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition"
+              className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition"
             />
           </label>
           {user?.id && (
@@ -434,7 +434,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               href={`#/p/${user.id}`}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 text-[11px] text-silver/80 hover:text-silver underline underline-offset-2"
+              className="inline-flex items-center gap-1.5 min-h-11 desktop:min-h-0 text-xs desktop:text-[11px] text-silver/80 hover:text-silver underline underline-offset-2"
             >
               <LinkIcon className="w-3.5 h-3.5" />
               Открыть публичное портфолио
@@ -457,7 +457,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               onChange={(event) => setCurrentPassword(event.target.value)}
               placeholder="Текущий пароль"
               autoComplete="current-password"
-              className="h-10 bg-bg border border-border rounded-lg px-3 text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
+              className="h-11 desktop:h-10 bg-bg border border-border rounded-lg px-3 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
             />
             <input
               type="password"
@@ -466,14 +466,14 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               placeholder="Новый пароль (минимум 8 символов)"
               minLength={8}
               autoComplete="new-password"
-              className="h-10 bg-bg border border-border rounded-lg px-3 text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
+              className="h-11 desktop:h-10 bg-bg border border-border rounded-lg px-3 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
             />
           </div>
           <button
             type="button"
             onClick={changePassword}
             disabled={pwBusy || !currentPassword || !newPassword}
-            className="h-9 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-2"
+            className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-2"
           >
             {pwBusy && <Spinner className="w-3.5 h-3.5" />}
             Изменить пароль

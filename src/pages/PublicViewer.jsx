@@ -830,7 +830,6 @@ export default function PublicViewer() {
             parts={parts}
             active={selectedPart}
             commentCounts={commentCounts}
-            className={focusMode ? '!top-4' : ''}
             onChange={(partId) => { setSelectedPart(partId); setSelectedComment(null) }}
           />
           {!focusMode && (

@@ -142,7 +142,7 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
           type="button"
           onClick={exportCsv}
           disabled={events.length === 0}
-          className="text-[10px] text-muted hover:text-silver transition-colors disabled:opacity-40 underline underline-offset-2"
+          className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg text-xs desktop:text-[10px] text-muted hover:text-silver hover:bg-panelLight desktop:hover:bg-transparent transition-colors disabled:opacity-40 underline underline-offset-2 inline-flex items-center"
         >
           Экспорт CSV
         </button>
@@ -191,7 +191,7 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
             key={item.id}
             type="button"
             onClick={() => setFilter(item.id)}
-            className={`h-6 px-2 rounded-full border text-[10px] font-medium transition-colors ${
+            className={`h-11 desktop:h-6 px-3.5 desktop:px-2 rounded-full border text-xs desktop:text-[10px] font-medium transition-colors ${
               filter === item.id
                 ? 'bg-silver text-bg border-silver'
                 : 'border-border text-muted hover:text-silver hover:border-silver/40'

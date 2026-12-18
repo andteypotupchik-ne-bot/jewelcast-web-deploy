@@ -32,7 +32,7 @@ export default function Portfolio() {
 
       <div className="relative max-w-5xl mx-auto px-5 md:px-8 py-6 md:py-10">
         <header className="flex items-center justify-between gap-4">
-          <Link to="/" className="text-[11px] uppercase tracking-[0.2em] text-muted hover:text-silver transition-colors">
+          <Link to="/" className="min-h-11 desktop:min-h-0 inline-flex items-center text-[11px] uppercase tracking-[0.2em] text-muted hover:text-silver transition-colors">
             JewelCast · портфолио дизайнера
           </Link>
           <Logo />
@@ -48,7 +48,7 @@ export default function Portfolio() {
           <div className="min-h-[50vh] flex flex-col items-center justify-center text-center gap-3">
             <div className="text-lg font-semibold text-white">Портфолио не найдено</div>
             <div className="text-sm text-muted max-w-md">{state.error}</div>
-            <Link to="/" className="mt-2 h-10 px-4 rounded-lg border border-border text-silver text-sm inline-flex items-center hover:border-silver/50 transition-colors">
+            <Link to="/" className="mt-2 h-11 px-4 rounded-lg border border-border text-silver text-sm inline-flex items-center hover:border-silver/50 transition-colors">
               На главную
             </Link>
           </div>
@@ -79,7 +79,7 @@ export default function Portfolio() {
                     href={designer.portfolioLink}
                     target="_blank"
                     rel="noreferrer"
-                    className="mt-4 inline-flex items-center gap-2 h-9 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition-colors"
+                    className="mt-4 inline-flex items-center gap-2 h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition-colors"
                   >
                     <LinkIcon className="w-4 h-4" />
                     Внешнее портфолио
@@ -121,12 +121,12 @@ export default function Portfolio() {
                           {model.shareToken ? (
                             <Link
                               to={`/v/${model.shareToken}`}
-                              className="flex-1 h-9 rounded-lg bg-silver text-bg text-xs font-semibold inline-flex items-center justify-center hover:opacity-90 transition-opacity"
+                              className="flex-1 h-11 desktop:h-9 rounded-lg bg-silver text-bg text-xs font-semibold inline-flex items-center justify-center hover:opacity-90 transition-opacity"
                             >
                               {model.shareHasPassword ? 'Открыть по паролю' : 'Смотреть модель'}
                             </Link>
                           ) : (
-                            <span className="flex-1 h-9 rounded-lg border border-border text-muted text-xs inline-flex items-center justify-center">
+                            <span className="flex-1 h-11 desktop:h-9 rounded-lg border border-border text-muted text-xs inline-flex items-center justify-center">
                               Ссылка не активна
                             </span>
                           )}

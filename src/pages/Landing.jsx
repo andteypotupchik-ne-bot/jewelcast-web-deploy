@@ -188,7 +188,7 @@ export default function Landing() {
                       setError('')
                       setForm({ name: '', email: 'demo@jewelcast.local', password: 'jewelcast' })
                     }}
-                    className="text-[11px] text-silver/70 hover:text-silver underline underline-offset-2 shrink-0"
+                    className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg inline-flex items-center text-[11px] text-silver/70 hover:text-silver hover:bg-panelLight desktop:hover:bg-transparent underline underline-offset-2 shrink-0"
                   >
                     Демо-доступ
                   </button>
@@ -234,7 +234,7 @@ export default function Landing() {
 
         <footer className="flex items-center justify-between text-[11px] text-muted border-t border-border/60 pt-4">
           <span>JewelCast, 2026</span>
-          <a href="https://github.com/fhrest/jewelcast-web" className="hover:text-silver transition-colors" target="_blank" rel="noreferrer">
+          <a href="https://github.com/fhrest/jewelcast-web" className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg inline-flex items-center hover:text-silver transition-colors" target="_blank" rel="noreferrer">
             GitHub
           </a>
         </footer>
@@ -257,7 +257,7 @@ function Field({ label, value, onChange, type = 'text', placeholder, autoComplet
           placeholder={placeholder}
           autoComplete={autoComplete}
           required={required}
-          className={`w-full h-11 bg-bg border border-border rounded-lg px-3.5 ${isPassword ? 'pr-10' : ''} text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition`}
+          className={`w-full h-11 bg-bg border border-border rounded-lg px-3.5 ${isPassword ? 'pr-12' : ''} text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition`}
         />
         {isPassword && (
           <button
@@ -265,7 +265,7 @@ function Field({ label, value, onChange, type = 'text', placeholder, autoComplet
             onClick={() => setVisible((current) => !current)}
             aria-label={visible ? 'Скрыть пароль' : 'Показать пароль'}
             title={visible ? 'Скрыть пароль' : 'Показать пароль'}
-            className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-md text-muted hover:text-silver hover:bg-panelLight flex items-center justify-center transition-colors"
+            className="absolute right-0 top-1/2 -translate-y-1/2 w-11 h-11 rounded-lg text-muted hover:text-silver hover:bg-panelLight flex items-center justify-center transition-colors"
           >
             {visible ? <EyeOffIcon className="w-4 h-4" /> : <EyeIcon className="w-4 h-4" />}
           </button>

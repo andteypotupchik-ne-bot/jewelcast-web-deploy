@@ -48,6 +48,8 @@ html, body, #root {
 
 .part-switcher {
   top: 68px;
+  left: 12px;
+  transform: none;
 }
 
 .viewer-dock {
@@ -96,6 +98,8 @@ html, body, #root {
   }
   .part-switcher {
     top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
   }
   .modal-enter {
     animation: fade-in 0.22s ease-out;

@@ -313,14 +313,14 @@ export default function Library() {
             Кабинет дизайнера
           </div>
 
-          <div className="flex items-center gap-2 md:gap-3 ml-auto">
+          <div className="flex items-center gap-1.5 desktop:gap-3 ml-auto">
             <div className="relative">
               <button
                 type="button"
                 onClick={() => { setNotifOpen((open) => !open); setUnread(0) }}
                 title="Уведомления"
                 aria-label="Уведомления"
-                className="relative w-9 h-9 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center"
+                className="relative w-11 h-11 desktop:w-9 desktop:h-9 rounded-xl desktop:rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center"
               >
                 <ClockIcon className="w-4 h-4" />
                 {unread > 0 && (
@@ -330,13 +330,13 @@ export default function Library() {
                 )}
               </button>
               {notifOpen && (
-                <div className="absolute right-0 top-11 w-[min(88vw,340px)] bg-panel border border-border rounded-xl shadow-2xl z-50 overflow-hidden">
-                  <div className="flex items-center justify-between px-3 py-2 border-b border-border">
+                <div className="absolute right-0 top-[calc(100%+8px)] w-[min(88vw,340px)] bg-panel border border-border rounded-xl shadow-2xl z-50 overflow-hidden">
+                  <div className="flex items-center justify-between px-3 py-1.5 border-b border-border">
                     <span className="text-[10px] uppercase tracking-[0.16em] text-muted">Уведомления</span>
                     <button
                       type="button"
                       onClick={() => setNotifications([])}
-                      className="text-[10px] text-muted hover:text-silver transition-colors"
+                      className="min-h-11 desktop:min-h-0 px-2 rounded-lg text-[10px] text-muted hover:text-silver hover:bg-panelLight transition-colors"
                     >
                       Очистить
                     </button>
@@ -354,7 +354,7 @@ export default function Library() {
                           setNotifOpen(false)
                           if (item.modelId) navigate(`/model/${item.modelId}`)
                         }}
-                        className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-panelLight/70 transition-colors"
+                        className="w-full min-h-12 text-left px-2.5 py-2 rounded-lg hover:bg-panelLight/70 transition-colors"
                       >
                         <div className="text-[11px] text-silver leading-snug">{item.text}</div>
                         <div className="text-[10px] text-muted mt-0.5">{formatDate(item.at)}</div>
@@ -370,7 +370,7 @@ export default function Library() {
               onClick={() => openProfile(true)}
               title="Telegram-уведомления"
               aria-label="Telegram-уведомления"
-              className="w-9 h-9 rounded-lg border border-[#2AABEE]/35 bg-[#2AABEE]/15 text-[#7ED0F7] hover:bg-[#2AABEE]/25 hover:border-[#2AABEE]/60 transition flex items-center justify-center shadow-[0_4px_14px_rgba(42,171,238,0.15)]"
+              className="w-11 h-11 desktop:w-9 desktop:h-9 rounded-xl desktop:rounded-lg border border-[#2AABEE]/35 bg-[#2AABEE]/15 text-[#7ED0F7] hover:bg-[#2AABEE]/25 hover:border-[#2AABEE]/60 transition flex items-center justify-center shadow-[0_4px_14px_rgba(42,171,238,0.15)] max-[359px]:hidden"
             >
               <TelegramIcon className="w-4 h-4" />
             </button>
@@ -380,7 +380,7 @@ export default function Library() {
               onClick={() => setTourOpen(true)}
               title="Мини-туториал"
               aria-label="Мини-туториал"
-              className="w-9 h-9 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center text-sm font-bold"
+              className="w-11 h-11 desktop:w-9 desktop:h-9 rounded-xl desktop:rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center text-sm font-bold max-[359px]:hidden"
             >
               ?
             </button>
@@ -388,7 +388,7 @@ export default function Library() {
               type="button"
               data-tour="upload"
               onClick={() => setUploadOpen(true)}
-              className="h-9 px-3 md:px-4 rounded-lg bg-silver text-bg text-xs md:text-sm font-semibold hover:opacity-90 transition inline-flex items-center gap-2"
+              className="h-11 px-3 desktop:h-9 desktop:px-4 rounded-xl desktop:rounded-lg bg-silver text-bg text-xs desktop:text-sm font-semibold hover:opacity-90 transition inline-flex items-center gap-1.5 desktop:gap-2 shrink-0"
             >
               <PlusIcon className="w-4 h-4" />
               <span className="hidden xs:inline">Загрузить модель</span>
@@ -399,18 +399,18 @@ export default function Library() {
               data-tour="profile"
               onClick={() => openProfile(false)}
               title="Открыть профиль"
-              className="flex items-center gap-2 md:pl-3 md:pr-2 md:py-1 md:-my-1 md:rounded-lg md:border-l md:border-border hover:bg-panelLight/60 transition-colors text-left"
+              className="flex items-center gap-2 min-h-11 desktop:min-h-0 md:pl-3 md:pr-2 md:py-1 md:-my-1 md:rounded-lg md:border-l md:border-border hover:bg-panelLight/60 transition-colors text-left"
             >
-              <span className="w-9 h-9 md:w-8 md:h-8 rounded-full overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-[11px] font-bold uppercase shrink-0">
+              <span className="w-11 h-11 desktop:w-8 desktop:h-8 rounded-full overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-[11px] font-bold uppercase shrink-0">
                 {user?.avatar ? (
                   <img src={user.avatar} alt="Аватар" className="w-full h-full object-cover" />
                 ) : userInitial ? (
                   <span>{userInitial}</span>
                 ) : (
-                  <UserIcon className="w-4 h-4 md:w-3.5 md:h-3.5" />
+                  <UserIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />
                 )}
               </span>
-              <span className="hidden md:block leading-tight min-w-0">
+              <span className="hidden desktop:block leading-tight min-w-0">
                 <span className="block text-xs text-text font-medium max-w-[140px] truncate">{user?.name}</span>
                 <span className="block text-[10px] text-muted max-w-[140px] truncate">{user?.email}</span>
               </span>
@@ -419,11 +419,12 @@ export default function Library() {
               type="button"
               onClick={handleLogout}
               title="Выйти"
-              className="w-9 h-9 md:w-8 md:h-8 rounded-lg border border-border text-muted hover:text-white hover:border-silver/40 transition flex items-center justify-center"
+              aria-label="Выйти"
+              className="w-11 h-11 desktop:w-8 desktop:h-8 rounded-xl desktop:rounded-lg border border-border text-muted hover:text-white hover:border-silver/40 transition flex items-center justify-center"
             >
               <LogoutIcon className="w-4 h-4" />
             </button>
-            <Logo compact />
+            <Logo compact className="hidden desktop:flex" />
           </div>
         </div>
       </header>
@@ -457,16 +458,17 @@ export default function Library() {
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="Поиск по названию или файлу"
                 aria-label="Поиск моделей"
-                className="w-full h-10 pl-9 pr-9 bg-panel border border-border rounded-lg text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition"
+                className="w-full h-11 desktop:h-10 pl-9 pr-11 bg-panel border border-border rounded-lg text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition"
               />
               {query && (
                 <button
                   type="button"
                   onClick={() => setQuery('')}
                   title="Очистить поиск"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md text-muted hover:text-white hover:bg-panelLight flex items-center justify-center transition-colors"
+                  aria-label="Очистить поиск"
+                  className="absolute right-0 top-1/2 -translate-y-1/2 w-11 h-11 rounded-lg text-muted hover:text-white hover:bg-panelLight flex items-center justify-center transition-colors"
                 >
-                  <CloseIcon className="w-3.5 h-3.5" />
+                  <CloseIcon className="w-4 h-4" />
                 </button>
               )}
             </div>
@@ -475,7 +477,7 @@ export default function Library() {
                 value={sort}
                 onChange={(event) => setSort(event.target.value)}
                 aria-label="Сортировка"
-                className="appearance-none w-full sm:w-[190px] h-10 pl-3 pr-9 bg-panel border border-border rounded-lg text-xs text-silver outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition cursor-pointer"
+                className="appearance-none w-full sm:w-[190px] h-11 desktop:h-10 pl-3 pr-9 bg-panel border border-border rounded-lg text-base desktop:text-xs text-silver outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition cursor-pointer"
               >
                 {SORTS.map((option) => (
                   <option key={option.id} value={option.id}>{option.label}</option>
@@ -494,7 +496,7 @@ export default function Library() {
                     key={option.id}
                     type="button"
                     onClick={() => setFilter(option.id)}
-                    className={`h-8 px-3 rounded-full border text-[11px] font-medium whitespace-nowrap transition-colors ${
+                    className={`h-11 px-3.5 desktop:h-8 desktop:px-3 rounded-full border text-xs desktop:text-[11px] font-medium whitespace-nowrap transition-colors ${
                       active
                         ? 'bg-silver text-bg border-silver'
                         : 'border-border text-muted hover:text-silver hover:border-silver/40'
@@ -545,7 +547,7 @@ export default function Library() {
             <button
               type="button"
               onClick={() => { setQuery(''); setFilter('all') }}
-              className="mt-4 h-9 px-4 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition"
+              className="mt-4 h-11 px-4 desktop:h-9 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition"
             >
               Сбросить фильтры
             </button>
@@ -628,7 +630,7 @@ export default function Library() {
                   <button
                     type="button"
                     onClick={() => navigate(`/model/${model.id}`)}
-                    className="flex-1 h-9 rounded-lg bg-panelLight border border-border text-xs font-semibold text-silver hover:border-silver/40 transition"
+                    className="flex-1 h-11 desktop:h-9 rounded-lg bg-panelLight border border-border text-xs font-semibold text-silver hover:border-silver/40 transition"
                   >
                     Открыть
                   </button>
@@ -637,7 +639,8 @@ export default function Library() {
                     onClick={() => openShare(model)}
                     disabled={busyId === model.id}
                     title={linkAlive ? 'Ссылка для клиента' : 'Создать ссылку для клиента'}
-                    className="w-9 h-9 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center disabled:opacity-40"
+                    aria-label={linkAlive ? 'Ссылка для клиента' : 'Создать ссылку для клиента'}
+                    className="w-11 h-11 desktop:w-9 desktop:h-9 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center disabled:opacity-40"
                   >
                     {busyId === model.id ? <Spinner className="w-4 h-4" /> : <LinkIcon className="w-4 h-4" />}
                   </button>
@@ -645,7 +648,8 @@ export default function Library() {
                     type="button"
                     onClick={() => setDeleteTarget(model)}
                     title="Удалить модель"
-                    className="w-9 h-9 rounded-lg border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center"
+                    aria-label="Удалить модель"
+                    className="w-11 h-11 desktop:w-9 desktop:h-9 rounded-lg border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center"
                   >
                     <TrashIcon className="w-4 h-4" />
                   </button>

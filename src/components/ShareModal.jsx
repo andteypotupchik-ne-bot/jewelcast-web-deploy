@@ -140,7 +140,7 @@ export default function ShareModal({
           <button
             type="button"
             onClick={copy}
-            className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition inline-flex items-center justify-center gap-2"
+            className="w-full sm:flex-1 sm:w-auto h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition inline-flex items-center justify-center gap-2 shrink-0"
           >
             {copied ? <CheckIcon className="w-4 h-4" /> : <CopyIcon className="w-4 h-4" />}
             {copied ? 'Скопировано' : 'Скопировать ссылку'}
@@ -156,14 +156,14 @@ export default function ShareModal({
       }
     >
       <div className="space-y-4">
-        <div className="bg-bg border border-border rounded-lg p-3 flex items-center gap-2">
+        <div className="bg-bg border border-border rounded-lg p-1.5 pl-3 flex items-center gap-2">
           <input
             readOnly
             value={link}
             onFocus={(event) => event.target.select()}
-            className="flex-1 bg-transparent text-xs md:text-sm text-silver outline-none truncate"
+            className="flex-1 min-w-0 h-11 bg-transparent text-base desktop:text-sm text-silver outline-none truncate"
           />
-          <button type="button" onClick={copy} className="text-muted hover:text-white transition-colors p-1" title="Скопировать">
+          <button type="button" onClick={copy} className="w-11 h-11 rounded-lg text-muted hover:text-white hover:bg-panelLight transition-colors flex items-center justify-center shrink-0" title="Скопировать" aria-label="Скопировать ссылку">
             {copied ? <CheckIcon className="w-4 h-4" /> : <CopyIcon className="w-4 h-4" />}
           </button>
         </div>
@@ -184,7 +184,7 @@ export default function ShareModal({
                 target="_blank"
                 rel="noreferrer"
                 onClick={(event) => event.stopPropagation()}
-                className="h-8 px-3 rounded-lg border border-border text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center gap-1.5"
+                className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center gap-1.5"
               >
                 <LinkIcon className="w-3.5 h-3.5" /> Telegram
               </a>
@@ -193,7 +193,7 @@ export default function ShareModal({
                 target="_blank"
                 rel="noreferrer"
                 onClick={(event) => event.stopPropagation()}
-                className="h-8 px-3 rounded-lg border border-border text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center gap-1.5"
+                className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center gap-1.5"
               >
                 <LinkIcon className="w-3.5 h-3.5" /> WhatsApp
               </a>
@@ -214,7 +214,7 @@ export default function ShareModal({
                   type="datetime-local"
                   value={expiresAt}
                   onChange={(event) => { setExpiresAt(event.target.value); setSettingsMessage('') }}
-                  className="w-full h-9 bg-bg border border-border rounded-lg px-2.5 text-xs text-silver outline-none focus:border-silver/60"
+                  className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-2.5 text-base desktop:text-xs text-silver outline-none focus:border-silver/60"
                 />
               </label>
               <label className="block">
@@ -227,7 +227,7 @@ export default function ShareModal({
                   disabled={hasPassword}
                   onChange={(event) => { setPassword(event.target.value); setSettingsMessage('') }}
                   placeholder={hasPassword ? '••••••' : 'Минимум 4 символа'}
-                  className="w-full h-9 bg-bg border border-border rounded-lg px-2.5 text-xs text-silver placeholder:text-muted/50 outline-none focus:border-silver/60 disabled:opacity-50"
+                  className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-2.5 text-base desktop:text-xs text-silver placeholder:text-muted/50 outline-none focus:border-silver/60 disabled:opacity-50"
                 />
               </label>
             </div>
@@ -236,7 +236,7 @@ export default function ShareModal({
                 type="button"
                 onClick={saveSettings}
                 disabled={savingSettings}
-                className="h-8 px-3 rounded-lg border border-border text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-50"
+                className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-50"
               >
                 {savingSettings ? 'Сохраняем…' : 'Сохранить настройки'}
               </button>
@@ -244,7 +244,7 @@ export default function ShareModal({
                 <button
                   type="button"
                   onClick={() => { setRemovePassword(true); setSettingsMessage('') }}
-                  className="h-8 px-3 rounded-lg border border-border text-[11px] text-muted hover:text-danger hover:border-danger/40 transition"
+                  className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-muted hover:text-danger hover:border-danger/40 transition"
                 >
                   Снять пароль
                 </button>
@@ -253,7 +253,7 @@ export default function ShareModal({
                 <button
                   type="button"
                   onClick={() => setRemovePassword(false)}
-                  className="h-8 px-3 rounded-lg border border-border text-[11px] text-silver transition"
+                  className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver transition"
                 >
                   Вернуть пароль
                 </button>
@@ -288,7 +288,7 @@ export default function ShareModal({
               if (revokeArmed) onRevoke()
               else setRevokeArmed(true)
             }}
-            className={`text-[11px] transition-colors underline underline-offset-2 ${
+            className={`min-h-11 desktop:min-h-0 px-2 desktop:px-0 -mx-2 desktop:mx-0 rounded-lg text-xs desktop:text-[11px] transition-colors underline underline-offset-2 ${
               revokeArmed ? 'text-danger' : 'text-muted hover:text-danger'
             }`}
           >

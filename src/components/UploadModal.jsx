@@ -189,7 +189,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
                 <input
                   value={prepared.name}
                   onChange={(event) => setPrepared({ ...prepared, name: event.target.value })}
-                  className="w-full h-10 bg-bg border border-border rounded-lg px-3 text-sm text-text outline-none focus:border-silver/60 transition"
+                  className="w-full h-11 desktop:h-10 bg-bg border border-border rounded-lg px-3 text-base desktop:text-sm text-text outline-none focus:border-silver/60 transition"
                   maxLength={160}
                 />
               </label>
@@ -209,7 +209,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
               <button
                 type="button"
                 onClick={() => { setPrepared(null); setParts([]); setError('') }}
-                className="text-[11px] text-muted hover:text-silver underline underline-offset-2 transition-colors"
+                className="min-h-11 desktop:min-h-0 inline-flex items-center text-xs desktop:text-[11px] text-muted hover:text-silver underline underline-offset-2 transition-colors"
               >
                 Выбрать другую сборку
               </button>
@@ -230,7 +230,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
                 type="button"
                 onClick={() => partsInputRef.current?.click()}
                 disabled={partsBusy || busy}
-                className="h-8 px-3 rounded-lg border border-border text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center gap-1.5 disabled:opacity-40 shrink-0"
+                className="h-11 desktop:h-8 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center gap-1.5 disabled:opacity-40 shrink-0"
               >
                 {partsBusy ? <Spinner className="w-3.5 h-3.5" /> : <PlusIcon className="w-3.5 h-3.5" />}
                 Добавить STL
@@ -266,8 +266,9 @@ export default function UploadModal({ open, onClose, onUploaded }) {
                     <button
                       type="button"
                       onClick={() => setParts((current) => current.filter((_, i) => i !== index))}
-                      className="w-8 h-8 rounded-lg text-muted hover:text-danger hover:bg-danger/10 transition flex items-center justify-center shrink-0"
+                      className="w-11 h-11 desktop:w-8 desktop:h-8 rounded-lg text-muted hover:text-danger hover:bg-danger/10 transition flex items-center justify-center shrink-0"
                       title="Убрать деталь"
+                      aria-label="Убрать деталь"
                     >
                       <TrashIcon className="w-4 h-4" />
                     </button>
