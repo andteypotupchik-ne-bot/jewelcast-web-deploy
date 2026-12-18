@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { Badge, Spinner } from '../ui/Bits'
 import Modal from '../ui/Modal'
-import { CheckIcon, MessageIcon, PlusIcon, TrashIcon } from '../ui/icons'
+import { CheckIcon, EyeIcon, EyeOffIcon, MessageIcon, PlusIcon, TrashIcon } from '../ui/icons'
 import { formatDate } from '../../api'
 
 const FILTERS = [
   { id: 'all', label: 'Все' },
   { id: 'active', label: 'Активные' },
   { id: 'resolved', label: 'Решённые' },
+  { id: 'hidden', label: 'Скрытые' },
 ]
 
 export default function CommentsPanel({
@@ -23,6 +24,7 @@ export default function CommentsPanel({
   onResolve,
   onDelete,
   onReply,
+  onModerate,
   onStartComment,
   busyId,
 }) {
@@ -32,21 +34,27 @@ export default function CommentsPanel({
   const [replyText, setReplyText] = useState('')
   const cardRefs = useRef(new Map())
 
-  const unresolvedCount = comments.filter((comment) => !comment.resolved).length
-  const resolvedCount = comments.length - unresolvedCount
+  const unresolvedCount = comments.filter((comment) => !comment.resolved && !comment.hidden).length
+  const resolvedCount = comments.filter((comment) => comment.resolved && !comment.hidden).length
+  const hiddenCount = comments.filter((comment) => comment.hidden).length
+  const filters = isDesigner ? FILTERS : FILTERS.filter((option) => option.id !== 'hidden')
   const visible = comments.filter((comment) => {
-    if (filter === 'active') return !comment.resolved
-    if (filter === 'resolved') return comment.resolved
+    if (filter === 'active') return !comment.resolved && !comment.hidden
+    if (filter === 'resolved') return comment.resolved && !comment.hidden
+    if (filter === 'hidden') return comment.hidden
     return true
   })
-  const otherCount = allComments.filter((comment) => (comment.partId || 'assembly') !== activePartId).length
+  const otherCount = allComments.filter((comment) => !comment.hidden && (comment.partId || 'assembly') !== activePartId).length
   const contextLabel = activePartName ? `Деталь: ${activePartName}` : hasParts ? 'Вся сборка' : 'Вся модель'
 
   useEffect(() => {
     if (!selectedId) return
     const selected = comments.find((comment) => comment.id === selectedId)
-    if (selected && filter === 'active' && selected.resolved) setFilter('all')
-    if (selected && filter === 'resolved' && !selected.resolved) setFilter('all')
+    if (!selected) return
+    if (selected.hidden && filter !== 'all' && filter !== 'hidden') setFilter('all')
+    if (!selected.hidden && filter === 'hidden') setFilter('all')
+    if (!selected.hidden && filter === 'active' && selected.resolved) setFilter('all')
+    if (!selected.hidden && filter === 'resolved' && !selected.resolved) setFilter('all')
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId])
 
@@ -80,10 +88,16 @@ export default function CommentsPanel({
         </div>
 
         {comments.length > 0 && (
-          <div className="mt-3 flex items-center gap-1.5">
-            {FILTERS.map((option) => {
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            {filters.map((option) => {
               const active = filter === option.id
-              const count = option.id === 'all' ? comments.length : option.id === 'active' ? unresolvedCount : resolvedCount
+              const count = option.id === 'all'
+                ? comments.length
+                : option.id === 'active'
+                  ? unresolvedCount
+                  : option.id === 'resolved'
+                    ? resolvedCount
+                    : hiddenCount
               return (
                 <button
                   key={option.id}
@@ -138,19 +152,25 @@ export default function CommentsPanel({
             ) : (
               <>
                 <div className="text-xs font-semibold text-text">
-                  {filter === 'active' ? 'Активных правок нет' : 'Решённых правок нет'}
+                  {filter === 'hidden'
+                    ? 'Скрытых правок нет'
+                    : filter === 'active'
+                      ? 'Активных правок нет'
+                      : 'Решённых правок нет'}
                 </div>
                 <div className="mt-1 text-[11px]">
-                  {filter === 'active'
-                    ? 'Все правки по этой детали уже отмечены решёнными.'
-                    : 'Отметьте правку решённой — она появится здесь.'}
+                  {filter === 'hidden'
+                    ? 'Скрытые от клиента правки появятся здесь — их можно вернуть в любой момент.'
+                    : filter === 'active'
+                      ? 'Все правки по этой детали уже отмечены решёнными.'
+                      : 'Отметьте правку решённой — она появится здесь.'}
                 </div>
                 <button
                   type="button"
-                  onClick={() => setFilter(filter === 'active' ? 'all' : 'active')}
+                  onClick={() => setFilter(filter === 'all' ? 'active' : 'all')}
                   className="mt-3 h-8 px-3 rounded-lg border border-border text-[11px] text-silver hover:border-silver/50 transition"
                 >
-                  {filter === 'active' ? 'Показать все' : 'Показать активные'}
+                  {filter === 'all' ? 'Показать активные' : 'Показать все'}
                 </button>
               </>
             )}
@@ -186,15 +206,21 @@ export default function CommentsPanel({
               className={`w-full text-left rounded-xl border p-3 transition-colors cursor-pointer outline-none focus-visible:border-silver/60 ${
                 selected
                   ? 'border-silver/50 bg-panelLight'
-                  : comment.resolved
-                    ? 'border-border bg-bg/40'
-                    : 'border-border bg-panelLight/40 hover:border-silver/30'
+                  : comment.hidden
+                    ? 'border-dashed border-border bg-bg/30 opacity-80'
+                    : comment.resolved
+                      ? 'border-border bg-bg/40'
+                      : 'border-border bg-panelLight/40 hover:border-silver/30'
               }`}
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <span className={`w-6 h-6 rounded-full text-[10px] font-bold flex items-center justify-center shrink-0 ${
-                    comment.resolved ? 'bg-border text-muted' : 'bg-[#ff453a] text-white'
+                    comment.hidden
+                      ? 'bg-panelLight text-muted border border-border'
+                      : comment.resolved
+                        ? 'bg-border text-muted'
+                        : 'bg-[#ff453a] text-white'
                   }`}>
                     {number}
                   </span>
@@ -209,9 +235,35 @@ export default function CommentsPanel({
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <Badge tone={comment.resolved ? 'success' : 'danger'}>
-                    {comment.resolved ? 'решено' : 'в работе'}
-                  </Badge>
+                  {comment.hidden ? (
+                    <Badge>скрыто</Badge>
+                  ) : (
+                    <Badge tone={comment.resolved ? 'success' : 'danger'}>
+                      {comment.resolved ? 'решено' : 'в работе'}
+                    </Badge>
+                  )}
+                  {isDesigner && onModerate && (
+                    <button
+                      type="button"
+                      disabled={busyId === comment.id}
+                      onClick={(event) => { event.stopPropagation(); onModerate(comment) }}
+                      title={comment.hidden ? 'Показать правку клиенту' : 'Скрыть правку от клиента'}
+                      aria-label={comment.hidden ? 'Показать правку клиенту' : 'Скрыть правку от клиента'}
+                      className={`w-6 h-6 rounded-md border transition-colors flex items-center justify-center disabled:opacity-40 ${
+                        comment.hidden
+                          ? 'border-silver/40 text-silver hover:border-silver/70'
+                          : 'border-border text-muted hover:text-silver hover:border-silver/40'
+                      }`}
+                    >
+                      {busyId === comment.id ? (
+                        <Spinner className="w-3 h-3" />
+                      ) : comment.hidden ? (
+                        <EyeIcon className="w-3.5 h-3.5" />
+                      ) : (
+                        <EyeOffIcon className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  )}
                   {canDelete && (
                     <button
                       type="button"
@@ -227,8 +279,16 @@ export default function CommentsPanel({
                 </div>
               </div>
 
+              {comment.hidden && (
+                <div className="mt-2 text-[10px] text-muted leading-relaxed">
+                  Правка скрыта из публичной ссылки и не показывается клиенту.
+                </div>
+              )}
+
               {comment.text && (
-                <p className={`text-xs mt-2.5 whitespace-pre-wrap leading-relaxed ${comment.resolved ? 'text-muted' : 'text-silver/90'}`}>
+                <p className={`text-xs mt-2.5 whitespace-pre-wrap leading-relaxed ${
+                  comment.hidden ? 'text-muted line-through decoration-border' : comment.resolved ? 'text-muted' : 'text-silver/90'
+                }`}>
                   {comment.text}
                 </p>
               )}
@@ -254,7 +314,7 @@ export default function CommentsPanel({
                 </div>
               )}
 
-              {isDesigner && onReply && (
+              {isDesigner && onReply && !comment.hidden && (
                 replyId === comment.id ? (
                   <div className="mt-2.5 space-y-1.5" onClick={(event) => event.stopPropagation()}>
                     <textarea
@@ -302,7 +362,19 @@ export default function CommentsPanel({
                 )
               )}
 
-              {isDesigner && (
+              {isDesigner && comment.hidden && onModerate && (
+                <button
+                  type="button"
+                  disabled={busyId === comment.id}
+                  onClick={(event) => { event.stopPropagation(); onModerate(comment) }}
+                  className="mt-2 w-full h-8 rounded-lg border border-silver/30 text-[11px] font-medium text-silver inline-flex items-center justify-center gap-1.5 hover:bg-silver/10 transition-colors disabled:opacity-50"
+                >
+                  {busyId === comment.id ? <Spinner className="w-3.5 h-3.5" /> : <EyeIcon className="w-3.5 h-3.5" />}
+                  Показать клиенту
+                </button>
+              )}
+
+              {isDesigner && !comment.hidden && (
                 <button
                   type="button"
                   disabled={busyId === comment.id}

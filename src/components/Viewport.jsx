@@ -354,8 +354,9 @@ function ModelViewer({
 
       {annotations.map((annotation, index) => {
         const resolved = Boolean(annotation.resolved)
+        const hidden = Boolean(annotation.hidden)
         const selected = Boolean(selectedAnnotationId && annotation.id === selectedAnnotationId)
-        const markerColor = resolved ? '#6b7280' : '#ff453a'
+        const markerColor = hidden ? '#6b7280' : resolved ? '#6b7280' : '#ff453a'
         const point = annotation.point || annotation
         return (
           <group key={annotation.id || index} position={[point.x, point.y, point.z]} scale={selected ? 1.3 : 1}>
@@ -369,7 +370,7 @@ function ModelViewer({
               <meshStandardMaterial
                 color={markerColor}
                 emissive={markerColor}
-                emissiveIntensity={selected ? 0.95 : resolved ? 0.15 : 0.55}
+                emissiveIntensity={selected ? 0.95 : hidden || resolved ? 0.12 : 0.55}
                 metalness={0.2}
                 roughness={0.35}
               />
@@ -382,11 +383,15 @@ function ModelViewer({
                   onSelectAnnotation?.(annotation)
                 }}
                 className={`flex items-center justify-center w-6 h-6 rounded-full text-[11px] font-bold shadow-lg border transition-transform hover:scale-110 ${
-                  resolved
-                    ? 'bg-panelLight text-muted border-border'
-                    : 'bg-[#ff453a] text-white border-white/40'
+                  hidden
+                    ? 'bg-panelLight/80 text-muted border-dashed border-border'
+                    : resolved
+                      ? 'bg-panelLight text-muted border-border'
+                      : 'bg-[#ff453a] text-white border-white/40'
                 } ${selected ? 'ring-2 ring-white/80 scale-110' : ''}`}
-                title={annotation.authorName ? `${annotation.authorName}: ${annotation.text || 'комментарий'}` : 'Комментарий'}
+                title={hidden
+                  ? 'Скрытая правка'
+                  : annotation.authorName ? `${annotation.authorName}: ${annotation.text || 'комментарий'}` : 'Комментарий'}
               >
                 {index + 1}
               </button>

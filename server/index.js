@@ -350,7 +350,7 @@ function publicModel(model, user) {
     shareHasPassword: Boolean(model.sharePasswordHash),
     shareAlive: isLinkAlive(model),
     portfolioVisible: Boolean(model.portfolioVisible),
-    commentsCount: (model.comments || []).length,
+    commentsCount: (model.comments || []).filter((comment) => !comment.hidden).length,
     counts: modelCounts(model),
     smoothing: model.smoothing !== false,
     partsCount: (model.parts || []).length,
@@ -389,7 +389,7 @@ function modelCounts(model) {
     views: events.filter((e) => e.type === 'view').length,
     downloads: events.filter((e) => e.type === 'download-model').length,
     cards: events.filter((e) => e.type === 'download-card').length,
-    comments: (model.comments || []).length,
+    comments: (model.comments || []).filter((comment) => !comment.hidden).length,
     visitors: Object.keys(model.visitors || {}).length,
   }
 }
@@ -459,6 +459,8 @@ function publicComment(comment) {
     sketch: comment.sketch || null,
     createdAt: comment.createdAt,
     resolved: Boolean(comment.resolved),
+    hidden: Boolean(comment.hidden),
+    hiddenAt: comment.hiddenAt || null,
     reply: comment.reply || null,
     repliedAt: comment.repliedAt || null,
   }
@@ -917,6 +919,10 @@ app.patch('/api/models/:id/comments/:commentId', requireUser, (req, res) => {
   const comment = (model.comments || []).find((c) => c.id === req.params.commentId)
   if (!comment) return res.status(404).json({ error: 'not_found' })
   if (typeof req.body?.resolved === 'boolean') comment.resolved = req.body.resolved
+  if (typeof req.body?.hidden === 'boolean') {
+    comment.hidden = req.body.hidden
+    comment.hiddenAt = req.body.hidden ? new Date().toISOString() : null
+  }
   if (Object.prototype.hasOwnProperty.call(req.body || {}, 'reply')) {
     const raw = String(req.body.reply || '').trim().slice(0, 2000)
     comment.reply = raw || null
@@ -985,7 +991,7 @@ app.get('/api/public/:token', (req, res) => {
         stats: part.stats,
         meshCheck: part.meshCheck,
       })),
-      comments: (model.comments || []).map(publicComment),
+      comments: (model.comments || []).filter((comment) => !comment.hidden).map(publicComment),
     },
     visitor: visitor ? { label: visitor.label } : null,
   })

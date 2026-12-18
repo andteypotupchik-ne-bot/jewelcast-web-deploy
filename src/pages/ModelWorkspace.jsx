@@ -73,7 +73,7 @@ export default function ModelWorkspace() {
   const commentCounts = useMemo(() => {
     const counts = {}
     for (const comment of model?.comments || []) {
-      if (comment.resolved) continue
+      if (comment.resolved || comment.hidden) continue
       const key = comment.partId || 'assembly'
       counts[key] = (counts[key] || 0) + 1
     }
@@ -177,7 +177,7 @@ export default function ModelWorkspace() {
   }, [model?.id, selectedPart])
 
   const annotations = activeComments
-  const unresolvedCount = annotations.filter((comment) => !comment.resolved).length
+  const unresolvedCount = annotations.filter((comment) => !comment.resolved && !comment.hidden).length
 
   const openShare = async () => {
     try {
@@ -256,6 +256,21 @@ export default function ModelWorkspace() {
       setToast(reply ? 'Ответ сохранён' : 'Ответ удалён')
     } catch (err) {
       setError(err.message || 'Не удалось сохранить ответ')
+    } finally {
+      setBusyCommentId('')
+    }
+  }
+
+  const moderateComment = async (comment) => {
+    setBusyCommentId(comment.id)
+    try {
+      const nextHidden = !comment.hidden
+      await api.updateComment(model.id, comment.id, { hidden: nextHidden })
+      if (selectedComment?.id === comment.id) setSelectedComment(null)
+      await load()
+      setToast(nextHidden ? 'Правка скрыта от клиента' : 'Правка снова видна клиенту')
+    } catch (err) {
+      setError(err.message || 'Не удалось изменить видимость правки')
     } finally {
       setBusyCommentId('')
     }
@@ -444,7 +459,7 @@ export default function ModelWorkspace() {
         </div>
 
         <aside className="hidden lg:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
-          <PanelTabs tab={tab} setTab={setTab} commentsCount={annotations.filter((c) => !c.resolved).length} />
+          <PanelTabs tab={tab} setTab={setTab} commentsCount={annotations.filter((c) => !c.resolved && !c.hidden).length} />
           <div className="flex-1 min-h-0 overflow-y-auto">
             {tab === 'info' && (
               <ModelInfoPanel
@@ -471,6 +486,7 @@ export default function ModelWorkspace() {
                 onResolve={resolveComment}
                 onDelete={setCommentToDelete}
                 onReply={replyComment}
+                onModerate={moderateComment}
                 onStartComment={startComment}
                 busyId={busyCommentId}
               />
@@ -504,7 +520,7 @@ export default function ModelWorkspace() {
                 </button>
               </div>
             </div>
-            <PanelTabs tab={tab} setTab={setTab} commentsCount={annotations.filter((c) => !c.resolved).length} />
+            <PanelTabs tab={tab} setTab={setTab} commentsCount={annotations.filter((c) => !c.resolved && !c.hidden).length} />
             <div className="flex-1 min-h-0 overflow-y-auto">
               {tab === 'info' && (
                 <ModelInfoPanel
@@ -531,6 +547,7 @@ export default function ModelWorkspace() {
                   onResolve={resolveComment}
                   onDelete={setCommentToDelete}
                   onReply={replyComment}
+                  onModerate={moderateComment}
                   onStartComment={startComment}
                   busyId={busyCommentId}
                 />
