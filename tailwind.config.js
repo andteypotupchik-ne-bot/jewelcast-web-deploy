@@ -21,5 +21,11 @@ export default {
       },
     },
   },
-  plugins: [],
+  plugins: [
+    function ({ addVariant }) {
+      // «Десктопный» вид только для точного указателя (мышь/трекпад).
+      // На планшетах и тач-ноутбуках даже при ширине ≥1024px остаётся touch-UI.
+      addVariant('desktop', '@media (min-width: 1024px) and (pointer: fine)')
+    },
+  ],
 }

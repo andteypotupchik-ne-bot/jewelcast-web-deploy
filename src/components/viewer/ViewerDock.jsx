@@ -44,7 +44,7 @@ export default function ViewerDock({
     }`
 
   const mobileToolClass = (active) =>
-    `relative flex-1 min-w-0 max-w-[68px] h-[54px] rounded-xl flex flex-col items-center justify-center gap-1 transition-colors ${
+    `relative flex-1 min-w-11 max-w-[68px] h-[54px] rounded-xl flex flex-col items-center justify-center gap-1 transition-colors ${
       active ? 'bg-silver text-bg' : 'text-muted active:bg-panelLight'
     }`
 
@@ -97,7 +97,7 @@ export default function ViewerDock({
   )
 
   const clippingPanel = clippingEnabled && (
-    <div className="w-full bg-panel/95 backdrop-blur border border-border rounded-2xl lg:rounded-xl px-2.5 lg:px-3 py-2.5 shadow-xl flex items-center gap-2 sm:gap-3">
+    <div className="w-full bg-panel/95 backdrop-blur border border-border rounded-2xl desktop:rounded-xl px-2.5 desktop:px-3 py-2.5 shadow-xl flex items-center gap-2 sm:gap-3">
       <div className="flex items-center gap-1 bg-bg p-1 rounded-lg border border-border shrink-0">
         {['x', 'y', 'z'].map((axis) => (
           <button
@@ -105,7 +105,7 @@ export default function ViewerDock({
             type="button"
             onClick={() => { setClippingAxis(axis); setClippingHeight(0) }}
             aria-label={`Сечение по оси ${axis.toUpperCase()}`}
-            className={`w-9 h-9 lg:w-7 lg:h-7 flex items-center justify-center rounded-md text-xs lg:text-[11px] uppercase font-bold ${
+            className={`w-9 h-9 desktop:w-7 desktop:h-7 flex items-center justify-center rounded-md text-xs desktop:text-[11px] uppercase font-bold ${
               clippingAxis === axis ? 'bg-silver text-bg' : 'text-muted hover:text-silver'
             }`}
           >
@@ -121,9 +121,9 @@ export default function ViewerDock({
         step="0.5"
         value={clippingHeight}
         onChange={(event) => setClippingHeight(Number(event.target.value))}
-        className="flex-1 min-w-0 h-9 lg:h-auto accent-silver cursor-pointer"
+        className="flex-1 min-w-0 h-9 desktop:h-auto accent-silver cursor-pointer"
       />
-      <span className="text-xs text-silver w-10 lg:w-9 text-right shrink-0">{clippingHeight.toFixed(1)}</span>
+      <span className="text-xs text-silver w-10 desktop:w-9 text-right shrink-0">{clippingHeight.toFixed(1)}</span>
     </div>
   )
 
@@ -136,7 +136,7 @@ export default function ViewerDock({
       : ''
 
   const hintBar = hint && !clippingEnabled && (
-    <div className="pointer-events-auto max-w-[min(100%,420px)] bg-panel/90 backdrop-blur border border-border rounded-full pl-3 pr-2 py-2 lg:py-1.5 text-[11px] lg:text-[10px] text-silver shadow-xl flex items-center gap-2">
+    <div className="pointer-events-auto max-w-[min(100%,420px)] bg-panel/90 backdrop-blur border border-border rounded-full pl-3 pr-2 py-2 desktop:py-1.5 text-[11px] desktop:text-[10px] text-silver shadow-xl flex items-center gap-2">
       <span className="w-1.5 h-1.5 rounded-full bg-silver animate-pulse-soft shrink-0" />
       <span className="truncate">{hint}</span>
       {activeTool === 'measure' && measurements.length > 0 && (
@@ -162,7 +162,7 @@ export default function ViewerDock({
           onClick={onToggleFocus}
           title={focusMode ? 'Свернуть экран' : 'Во весь экран'}
           aria-label={focusMode ? 'Свернуть экран' : 'Во весь экран'}
-          className="lg:hidden absolute -top-14 right-0 w-11 h-11 rounded-xl border border-border bg-panel/95 backdrop-blur text-silver shadow-xl flex items-center justify-center active:bg-panelLight transition-colors"
+          className="desktop:hidden absolute -top-14 right-0 w-11 h-11 rounded-xl border border-border bg-panel/95 backdrop-blur text-silver shadow-xl flex items-center justify-center active:bg-panelLight transition-colors"
         >
           {focusMode ? <CloseIcon className="w-5 h-5" /> : <FullscreenIcon className="w-5 h-5" />}
         </button>
@@ -173,7 +173,7 @@ export default function ViewerDock({
       {materialMenu}
 
       {/* Мобильная панель: крупные кнопки 48–54 px с подписями, удобно для пальца */}
-      <div className="lg:hidden w-full bg-panel/95 backdrop-blur border border-border rounded-2xl shadow-2xl px-1.5 py-1.5 flex items-stretch justify-between gap-0.5">
+      <div className="viewer-dock-mobile desktop:hidden w-full bg-panel/95 backdrop-blur border border-border rounded-2xl shadow-2xl px-1.5 py-1.5 flex items-stretch justify-between gap-0.5">
         <button type="button" onClick={toggleMeasure} className={mobileToolClass(activeTool === 'measure')} title="Линейка" aria-label="Линейка">
           <RulerIcon className="w-5 h-5" />
           <span className={mobileLabel}>Линейка</span>
@@ -231,7 +231,7 @@ export default function ViewerDock({
       </div>
 
       {/* Десктопная панель */}
-      <div className="hidden lg:flex w-full bg-panel/95 backdrop-blur border border-border rounded-xl shadow-2xl px-2.5 py-2 items-center gap-1.5">
+      <div className="hidden desktop:flex w-full bg-panel/95 backdrop-blur border border-border rounded-xl shadow-2xl px-2.5 py-2 items-center gap-1.5">
         <button type="button" onClick={() => setActiveTool('select')} className={toolClass(activeTool === 'select')} title="Выбор" aria-label="Выбор">
           <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
             <path d="m5 3 6.5 17 2.5-6.5 6.5-2.5L5 3Z" />

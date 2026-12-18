@@ -112,8 +112,7 @@ export default function PublicViewer() {
   const materials = useStore((s) => s.materials)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
   const modelUrl = useStore((s) => s.modelUrl)
-  const isCompact = useMediaQuery('(max-width: 1023px)')
-  const isCoarse = useMediaQuery('(pointer: coarse)')
+  const isTouchUi = useMediaQuery('(max-width: 1023px), (pointer: coarse)')
 
   const [state, setState] = useState('loading')
   const [meta, setMeta] = useState(null)
@@ -322,12 +321,12 @@ export default function PublicViewer() {
       // ignore
     }
     if (seenTour) return
-    if (isCompact || isCoarse) {
+    if (isTouchUi) {
       if (!seenHint) setShowGestureHint(true)
       return
     }
     setTourOpen(true)
-  }, [state, model, isCompact, isCoarse])
+  }, [state, model, isTouchUi])
 
   const hideHint = useCallback(() => {
     setShowGestureHint(false)
@@ -455,8 +454,8 @@ export default function PublicViewer() {
   }, [toast])
 
   const tourSteps = useMemo(
-    () => (isCompact ? MOBILE_PUBLIC_TOUR_STEPS : PUBLIC_TOUR_STEPS),
-    [isCompact],
+    () => (isTouchUi ? MOBILE_PUBLIC_TOUR_STEPS : PUBLIC_TOUR_STEPS),
+    [isTouchUi],
   )
 
   const annotations = activeComments
@@ -655,23 +654,25 @@ export default function PublicViewer() {
         <header className="safe-header relative z-40 bg-panel border-b border-border flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <div className="min-w-0 flex-1">
-              <div className="text-sm font-semibold text-white truncate leading-tight">{model.name}</div>
-              <div className="text-[11px] text-muted truncate leading-tight mt-0.5">
+              <div className="text-sm font-semibold text-white truncate leading-tight max-[319px]:whitespace-normal max-[319px]:line-clamp-2">{model.name}</div>
+              <div className="text-[11px] text-muted truncate leading-tight mt-0.5 max-[319px]:hidden">
                 {activePartName ? `Деталь: ${activePartName}` : model.ownerName ? `Дизайнер: ${model.ownerName}` : 'Просмотр модели'}
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 lg:gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 desktop:gap-2 shrink-0">
             <button
               type="button"
               data-tour="client-download"
               onClick={() => setDownload({ open: true, kind: 'model' })}
-              className="h-11 px-3 lg:h-10 lg:px-3 rounded-xl bg-silver text-bg text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 active:scale-[0.98] transition shrink-0"
+              title="Скачать модель"
+              aria-label="Скачать модель"
+              className="h-11 px-3 desktop:h-10 desktop:px-3 rounded-xl bg-silver text-bg text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 active:scale-[0.98] transition shrink-0 max-[359px]:w-11 max-[359px]:px-0 max-[359px]:justify-center"
             >
               <DownloadIcon className="w-4 h-4" />
-              <span className="hidden sm:inline">Скачать модель</span>
-              <span className="sm:hidden">STL</span>
+              <span className="hidden sm:inline max-[359px]:hidden">Скачать модель</span>
+              <span className="sm:hidden max-[359px]:hidden">STL</span>
             </button>
 
             <button
@@ -680,7 +681,7 @@ export default function PublicViewer() {
               onClick={() => setDownload({ open: true, kind: 'card' })}
               title="Скачать техкарту"
               aria-label="Скачать техкарту"
-              className={`hidden lg:inline-flex ${headerIconBtn}`}
+              className={`hidden desktop:inline-flex ${headerIconBtn}`}
             >
               <RulerIcon className="w-4 h-4" />
             </button>
@@ -690,7 +691,7 @@ export default function PublicViewer() {
               onClick={() => setDeleteOpen(true)}
               title="Удалить модель у себя"
               aria-label="Удалить модель у себя"
-              className={`hidden lg:inline-flex ${headerIconBtn} hover:text-danger hover:border-danger/40`}
+              className={`hidden desktop:inline-flex ${headerIconBtn} hover:text-danger hover:border-danger/40`}
             >
               <TrashIcon className="w-4 h-4" />
             </button>
@@ -698,7 +699,7 @@ export default function PublicViewer() {
             <button
               type="button"
               onClick={() => { setMoreOpen(false); setPanelOpen(true) }}
-              className="h-11 px-3 rounded-xl border border-border text-xs text-silver hover:border-silver/40 transition-colors lg:hidden inline-flex items-center gap-1.5 shrink-0"
+              className="h-11 px-3 rounded-xl border border-border text-xs text-silver hover:border-silver/40 transition-colors desktop:hidden inline-flex items-center gap-1.5 shrink-0"
             >
               Панель
               {unresolvedCount > 0 && (
@@ -708,7 +709,7 @@ export default function PublicViewer() {
               )}
             </button>
 
-            <div className="relative lg:hidden">
+            <div className="relative desktop:hidden">
               <button
                 type="button"
                 data-tour="client-more"
@@ -784,11 +785,11 @@ export default function PublicViewer() {
               onClick={openTour}
               title="Мини-туториал"
               aria-label="Мини-туториал"
-              className={`hidden lg:inline-flex ${headerIconBtn} text-sm font-bold`}
+              className={`hidden desktop:inline-flex ${headerIconBtn} text-sm font-bold`}
             >
               ?
             </button>
-            <Logo compact className="hidden lg:flex ml-1" />
+            <Logo compact className="hidden desktop:flex ml-1" />
           </div>
         </header>
       )}
@@ -837,8 +838,8 @@ export default function PublicViewer() {
               <div className="bg-panel/80 backdrop-blur border border-border rounded-lg px-3 py-2 text-[11px] text-muted inline-flex items-center gap-1.5">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                 <span className="text-silver/90 font-medium truncate">{visitorLabel || 'Гость'}</span>
-                <span className="text-muted/60">·</span>
-                <span className="truncate">правки <span className="hidden xs:inline">точками </span>на модели</span>
+                <span className="text-muted/60 max-[339px]:hidden">·</span>
+                <span className="truncate max-[339px]:hidden">правки <span className="hidden xs:inline">точками </span>на модели</span>
               </div>
             </div>
           )}
@@ -866,7 +867,7 @@ export default function PublicViewer() {
           )}
         </div>
 
-        <aside className="hidden lg:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
+        <aside className="hidden desktop:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
           <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} />
           <div className="flex-1 min-h-0 overflow-y-auto">
             {tab === 'info' && (
@@ -906,7 +907,7 @@ export default function PublicViewer() {
       </div>
 
       {panelOpen && (
-        <div className="fixed inset-0 z-[70] lg:hidden">
+        <div className="fixed inset-0 z-[70] desktop:hidden">
           <button
             type="button"
             aria-label="Закрыть панель"
@@ -914,7 +915,7 @@ export default function PublicViewer() {
             onClick={() => setPanelOpen(false)}
           />
           <div
-            className="absolute inset-x-0 bottom-0 h-[min(82dvh,720px)] max-h-[calc(100dvh-24px)] bg-panel border-t border-border rounded-t-2xl flex flex-col shadow-2xl overflow-hidden animate-slide-up"
+            className="absolute inset-x-0 bottom-0 mx-auto w-full sm:max-w-2xl h-[min(82dvh,720px)] max-h-[calc(100dvh-24px)] bg-panel border-t border-border rounded-t-2xl flex flex-col shadow-2xl overflow-hidden animate-slide-up"
             style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
           >
             <div className="pt-2.5 pb-1 flex justify-center shrink-0" aria-hidden="true">

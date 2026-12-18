@@ -46,6 +46,10 @@ html, body, #root {
   padding-right: max(12px, env(safe-area-inset-right, 0px));
 }
 
+.part-switcher {
+  top: 68px;
+}
+
 .viewer-dock {
   bottom: calc(12px + env(safe-area-inset-bottom, 0px));
 }
@@ -59,15 +63,45 @@ html, body, #root {
   max-height: 92dvh;
 }
 
+.modal-enter {
+  animation: slide-up 0.3s ease-out;
+}
+
+.modal-handle {
+  display: block;
+}
+
 .viewer-hint {
   bottom: calc(150px + env(safe-area-inset-bottom, 0px));
 }
 
-@media (min-width: 1024px) {
+@media (max-width: 339px) {
+  .viewer-dock {
+    width: 100%;
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+  .viewer-dock-mobile {
+    padding-left: 4px;
+    padding-right: 4px;
+    gap: 0;
+  }
+}
+
+@media (min-width: 1024px) and (pointer: fine) {
   .safe-header {
     height: calc(64px + env(safe-area-inset-top, 0px));
     padding-left: max(20px, env(safe-area-inset-left, 0px));
     padding-right: max(20px, env(safe-area-inset-right, 0px));
+  }
+  .part-switcher {
+    top: 16px;
+  }
+  .modal-enter {
+    animation: fade-in 0.22s ease-out;
+  }
+  .modal-handle {
+    display: none;
   }
 }
 

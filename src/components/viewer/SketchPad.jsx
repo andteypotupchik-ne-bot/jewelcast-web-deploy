@@ -75,8 +75,8 @@ export default function SketchPad({ value, onChange, disabled = false }) {
   return (
     <div>
       <div className="flex items-center justify-between mb-1.5">
-        <span className="text-xs lg:text-[11px] uppercase tracking-wider text-muted">Рисунок (необязательно)</span>
-        <button type="button" onClick={clear} className="min-h-11 px-3 -my-2 rounded-lg text-xs lg:text-[11px] text-muted hover:text-silver hover:bg-panelLight transition-colors">
+        <span className="text-xs desktop:text-[11px] uppercase tracking-wider text-muted">Рисунок (необязательно)</span>
+        <button type="button" onClick={clear} className="min-h-11 px-3 -my-2 rounded-lg text-xs desktop:text-[11px] text-muted hover:text-silver hover:bg-panelLight transition-colors">
           Очистить
         </button>
       </div>

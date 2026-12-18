@@ -238,7 +238,7 @@ export default function Viewport({
         </div>
       )}
 
-      <div className="absolute top-4 right-[10px] z-10 hidden lg:block">
+      <div className="absolute top-4 right-[10px] z-10 hidden desktop:block">
         <button
           onClick={() => useStore.getState().resetCamera()}
           title="Сбросить камеру"
@@ -542,7 +542,7 @@ function ModelViewer({
                   event.stopPropagation()
                   onSelectAnnotation?.(annotation)
                 }}
-                className={`flex items-center justify-center w-8 h-8 lg:w-6 lg:h-6 rounded-full text-xs lg:text-[11px] font-bold shadow-lg border transition-transform hover:scale-110 ${
+                className={`flex items-center justify-center w-8 h-8 desktop:w-6 desktop:h-6 rounded-full text-xs desktop:text-[11px] font-bold shadow-lg border transition-transform hover:scale-110 ${
                   hidden
                     ? 'bg-panelLight/80 text-muted border-dashed border-border'
                     : resolved

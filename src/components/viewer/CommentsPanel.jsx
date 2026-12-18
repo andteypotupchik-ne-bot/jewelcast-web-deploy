@@ -79,9 +79,9 @@ export default function CommentsPanel({
             <button
               type="button"
               onClick={onStartComment}
-              className="h-11 px-3.5 lg:h-8 lg:px-2.5 rounded-lg bg-silver text-bg text-xs lg:text-[11px] font-semibold inline-flex items-center gap-1.5 hover:opacity-90 transition shrink-0"
+              className="h-11 px-3.5 desktop:h-8 desktop:px-2.5 rounded-lg bg-silver text-bg text-xs desktop:text-[11px] font-semibold inline-flex items-center gap-1.5 hover:opacity-90 transition shrink-0"
             >
-              <PlusIcon className="w-4 h-4 lg:w-3.5 lg:h-3.5" />
+              <PlusIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />
               Добавить
             </button>
           )}
@@ -103,7 +103,7 @@ export default function CommentsPanel({
                   key={option.id}
                   type="button"
                   onClick={() => setFilter(option.id)}
-                  className={`h-11 px-3 lg:h-7 lg:px-2.5 rounded-full border text-xs lg:text-[10px] font-medium whitespace-nowrap transition-colors ${
+                  className={`h-11 px-3 desktop:h-7 desktop:px-2.5 rounded-full border text-xs desktop:text-[10px] font-medium whitespace-nowrap transition-colors ${
                     active
                       ? 'bg-silver text-bg border-silver'
                       : 'border-border text-muted hover:text-silver hover:border-silver/40'
@@ -142,9 +142,9 @@ export default function CommentsPanel({
                   <button
                     type="button"
                     onClick={onStartComment}
-                    className="mt-3 h-11 px-4 rounded-lg bg-silver text-bg text-xs lg:h-8 lg:px-3 lg:text-[11px] font-semibold inline-flex items-center gap-1.5 hover:opacity-90 transition"
+                    className="mt-3 h-11 px-4 rounded-lg bg-silver text-bg text-xs desktop:h-8 desktop:px-3 desktop:text-[11px] font-semibold inline-flex items-center gap-1.5 hover:opacity-90 transition"
                   >
-                    <PlusIcon className="w-4 h-4 lg:w-3.5 lg:h-3.5" />
+                    <PlusIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />
                     Оставить правку
                   </button>
                 )}
@@ -168,7 +168,7 @@ export default function CommentsPanel({
                 <button
                   type="button"
                   onClick={() => setFilter(filter === 'all' ? 'active' : 'all')}
-                  className="mt-3 h-11 px-4 lg:h-8 lg:px-3 rounded-lg border border-border text-xs lg:text-[11px] text-silver hover:border-silver/50 transition"
+                  className="mt-3 h-11 px-4 desktop:h-8 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition"
                 >
                   {filter === 'all' ? 'Показать активные' : 'Показать все'}
                 </button>
@@ -249,7 +249,7 @@ export default function CommentsPanel({
                       onClick={(event) => { event.stopPropagation(); onModerate(comment) }}
                       title={comment.hidden ? 'Показать правку клиенту' : 'Скрыть правку от клиента'}
                       aria-label={comment.hidden ? 'Показать правку клиенту' : 'Скрыть правку от клиента'}
-                      className={`w-11 h-11 lg:w-6 lg:h-6 rounded-lg lg:rounded-md border transition-colors flex items-center justify-center disabled:opacity-40 ${
+                      className={`w-11 h-11 desktop:w-6 desktop:h-6 rounded-lg desktop:rounded-md border transition-colors flex items-center justify-center disabled:opacity-40 ${
                         comment.hidden
                           ? 'border-silver/40 text-silver hover:border-silver/70'
                           : 'border-border text-muted hover:text-silver hover:border-silver/40'
@@ -271,7 +271,7 @@ export default function CommentsPanel({
                       onClick={(event) => { event.stopPropagation(); onDelete?.(comment) }}
                       title="Удалить правку"
                       aria-label="Удалить правку"
-                      className="w-11 h-11 lg:w-6 lg:h-6 rounded-lg lg:rounded-md border border-border text-muted hover:text-danger hover:border-danger/40 transition-colors flex items-center justify-center disabled:opacity-40"
+                      className="w-11 h-11 desktop:w-6 desktop:h-6 rounded-lg desktop:rounded-md border border-border text-muted hover:text-danger hover:border-danger/40 transition-colors flex items-center justify-center disabled:opacity-40"
                     >
                       <TrashIcon className="w-3.5 h-3.5" />
                     </button>
@@ -323,7 +323,7 @@ export default function CommentsPanel({
                       rows={2}
                       maxLength={2000}
                       placeholder="Что исправлено или что уточнить у клиента"
-                      className="w-full bg-bg border border-border rounded-lg px-2.5 py-2 text-base lg:text-xs text-text placeholder:text-muted/60 outline-none focus:border-silver/60 resize-y"
+                      className="w-full bg-bg border border-border rounded-lg px-2.5 py-2 text-base desktop:text-xs text-text placeholder:text-muted/60 outline-none focus:border-silver/60 resize-y"
                     />
                     <div className="flex items-center gap-1.5">
                       <button
@@ -333,7 +333,7 @@ export default function CommentsPanel({
                           onReply(comment, replyText.trim())
                           setReplyId(null)
                         }}
-                        className="flex-1 h-11 lg:h-8 rounded-lg bg-silver text-bg text-xs lg:text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                        className="flex-1 h-11 desktop:h-8 rounded-lg bg-silver text-bg text-xs desktop:text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
                       >
                         {busyId === comment.id && <Spinner className="w-3.5 h-3.5" />}
                         Сохранить ответ
@@ -341,7 +341,7 @@ export default function CommentsPanel({
                       <button
                         type="button"
                         onClick={() => { setReplyId(null); setReplyText('') }}
-                        className="h-11 lg:h-8 px-3 lg:px-2.5 rounded-lg border border-border text-xs lg:text-[11px] text-muted hover:text-silver transition"
+                        className="h-11 desktop:h-8 px-3 desktop:px-2.5 rounded-lg border border-border text-xs desktop:text-[11px] text-muted hover:text-silver transition"
                       >
                         Отмена
                       </button>
@@ -355,7 +355,7 @@ export default function CommentsPanel({
                       setReplyId(comment.id)
                       setReplyText(comment.reply || '')
                     }}
-                    className="mt-2 w-full h-11 lg:h-8 rounded-lg border border-border text-xs lg:text-[11px] font-medium text-silver hover:border-silver/50 transition-colors"
+                    className="mt-2 w-full h-11 desktop:h-8 rounded-lg border border-border text-xs desktop:text-[11px] font-medium text-silver hover:border-silver/50 transition-colors"
                   >
                     {comment.reply ? 'Изменить ответ' : 'Ответить клиенту'}
                   </button>
@@ -367,7 +367,7 @@ export default function CommentsPanel({
                   type="button"
                   disabled={busyId === comment.id}
                   onClick={(event) => { event.stopPropagation(); onModerate(comment) }}
-                  className="mt-2 w-full h-11 lg:h-8 rounded-lg border border-silver/30 text-xs lg:text-[11px] font-medium text-silver inline-flex items-center justify-center gap-1.5 hover:bg-silver/10 transition-colors disabled:opacity-50"
+                  className="mt-2 w-full h-11 desktop:h-8 rounded-lg border border-silver/30 text-xs desktop:text-[11px] font-medium text-silver inline-flex items-center justify-center gap-1.5 hover:bg-silver/10 transition-colors disabled:opacity-50"
                 >
                   {busyId === comment.id ? <Spinner className="w-3.5 h-3.5" /> : <EyeIcon className="w-3.5 h-3.5" />}
                   Показать клиенту
@@ -379,7 +379,7 @@ export default function CommentsPanel({
                   type="button"
                   disabled={busyId === comment.id}
                   onClick={(event) => { event.stopPropagation(); onResolve?.(comment) }}
-                  className={`mt-2 w-full h-11 lg:h-8 rounded-lg border text-xs lg:text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 ${
+                  className={`mt-2 w-full h-11 desktop:h-8 rounded-lg border text-xs desktop:text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 ${
                     comment.resolved
                       ? 'border-border text-muted hover:text-silver hover:border-silver/40'
                       : 'border-emerald-400/30 text-emerald-300 hover:bg-emerald-400/10'

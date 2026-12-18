@@ -18,16 +18,16 @@ export default function Modal({ open, onClose, title, subtitle, children, footer
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-[200] flex items-end md:items-center justify-center bg-black/70 backdrop-blur-sm p-0 md:p-6">
+    <div className="fixed inset-0 z-[200] flex items-end desktop:items-center justify-center bg-black/70 backdrop-blur-sm p-0 desktop:p-6">
       <button type="button" aria-label="Закрыть" className="absolute inset-0 cursor-default" onClick={onClose} />
       <div
         role="dialog"
         aria-modal="true"
         aria-label={typeof title === 'string' ? title : undefined}
-        className={`modal-sheet relative w-full ${width} bg-panel border-t md:border border-border rounded-t-2xl md:rounded-2xl shadow-2xl flex flex-col animate-slide-up md:animate-fade-in`}
+        className={`modal-enter modal-sheet relative w-full ${width} bg-panel border-t desktop:border border-border rounded-t-2xl desktop:rounded-2xl shadow-2xl flex flex-col`}
       >
-        <div className="mx-auto mt-2.5 h-1 w-10 rounded-full bg-border md:hidden shrink-0" aria-hidden="true" />
-        <div className="flex items-start justify-between gap-4 pl-5 pr-3 md:px-5 pt-3 md:pt-5 pb-4 border-b border-border shrink-0">
+        <div className="modal-handle mx-auto mt-2.5 h-1 w-10 rounded-full bg-border shrink-0" aria-hidden="true" />
+        <div className="flex items-start justify-between gap-4 pl-5 pr-3 desktop:px-5 pt-3 desktop:pt-5 pb-4 border-b border-border shrink-0">
           <div className="min-w-0">
             <div className="text-sm font-bold text-silver uppercase tracking-wider">{title}</div>
             {subtitle && <div className="text-xs text-muted mt-1">{subtitle}</div>}
