@@ -123,3 +123,8 @@ export const ClockIcon = (props) => (
 export const LogoIcon = (props) => (
   <svg {...base} {...props}><path d="M12 2 21 7v10l-9 5-9-5V7l9-5Z" /><path d="M12 12v10" /><path d="m3.5 7.2 8.5 4.8 8.5-4.8" /></svg>
 )
+export const TelegramIcon = (props) => (
+  <svg viewBox="0 0 24 24" fill="currentColor" width="1em" height="1em" aria-hidden="true" {...props}>
+    <path d="M21.66 3.38a1 1 0 0 0-1.05-.16L2.9 10.66a1 1 0 0 0 .07 1.86l4.25 1.42 1.6 5.06a1 1 0 0 0 1.7.35l2.34-2.52 4.27 3.13a1 1 0 0 0 1.58-.6l3.2-15.02a1 1 0 0 0-.25-.96ZM8.64 12.8l8.73-5.4-6.9 6.4-.4 3.08-1.43-4.08Z" />
+  </svg>
+)

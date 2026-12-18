@@ -3,7 +3,7 @@ import { useAuth } from '../AuthContext'
 import { api } from '../api'
 import Modal from './ui/Modal'
 import { Spinner } from './ui/Bits'
-import { UserIcon, TrashIcon, LinkIcon } from './ui/icons'
+import { UserIcon, TrashIcon, LinkIcon, TelegramIcon } from './ui/icons'
 
 function resizeAvatar(file) {
   return new Promise((resolve, reject) => {
@@ -243,91 +243,124 @@ export default function ProfileModal({ open, onClose }) {
           </div>
         </div>
 
-        <div className="border-t border-border pt-4 space-y-3">
-          <div className="flex items-center justify-between gap-3">
-            <div className="text-[11px] uppercase tracking-wider text-muted">Telegram-уведомления</div>
+        <div className="relative overflow-hidden rounded-2xl border border-[#2AABEE]/25 bg-gradient-to-br from-[#2AABEE]/15 via-panelLight/50 to-transparent p-4 space-y-3">
+          <div className="pointer-events-none absolute -right-10 -top-12 w-32 h-32 rounded-full bg-[#2AABEE]/15 blur-2xl" />
+          <div className="relative flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <span className="w-8 h-8 rounded-xl bg-[#2AABEE] text-white flex items-center justify-center shadow-[0_4px_14px_rgba(42,171,238,0.35)] shrink-0">
+                <TelegramIcon className="w-4 h-4" />
+              </span>
+              <div>
+                <div className="text-xs font-semibold text-white">Telegram-уведомления</div>
+                {tgStatus?.configured && (
+                  <div className={`text-[10px] mt-0.5 ${tgStatus.linked ? 'text-emerald-300' : 'text-muted'}`}>
+                    {tgStatus.linked ? 'подключён' : 'пришлём сообщение о новой правке'}
+                  </div>
+                )}
+              </div>
+            </div>
             {tgStatus?.configured && (
-              <span className={`inline-flex items-center gap-1.5 text-[10px] ${tgStatus.linked ? 'text-emerald-300' : 'text-muted'}`}>
+              <span className={`inline-flex items-center gap-1.5 text-[10px] px-2 py-1 rounded-full border ${
+                tgStatus.linked
+                  ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
+                  : 'border-border bg-bg/50 text-muted'
+              }`}>
                 <span className={`w-1.5 h-1.5 rounded-full ${tgStatus.linked ? 'bg-emerald-400' : 'bg-border'}`} />
                 {tgStatus.linked ? 'подключён' : 'не подключён'}
               </span>
             )}
           </div>
+
           {!tgStatus?.configured ? (
-            <div className="text-[11px] text-muted leading-relaxed">
+            <div className="relative text-[11px] text-muted leading-relaxed">
               Бот не настроен на сервере. Добавьте <code className="text-silver">TELEGRAM_BOT_TOKEN</code> в переменные окружения Render.
             </div>
           ) : (
-            <>
+            <div className="relative space-y-3">
               <div className="text-[11px] text-muted leading-relaxed">
                 Бот пришлёт уведомление о новой правке клиента. Один аккаунт — один чат с ботом:
                 при подключении нового чата старый отключается.
               </div>
+
+              {!tgStatus.linked && !tgData && (
+                <button
+                  type="button"
+                  onClick={connectTelegram}
+                  disabled={tgBusy}
+                  className="group w-full h-11 rounded-xl bg-gradient-to-r from-[#2AABEE] to-[#229ED9] text-white text-sm font-semibold shadow-[0_8px_24px_rgba(42,171,238,0.32)] hover:brightness-110 active:scale-[0.99] transition-all disabled:opacity-50 disabled:active:scale-100 inline-flex items-center justify-center gap-2"
+                >
+                  {tgBusy ? <Spinner className="w-4 h-4" /> : <TelegramIcon className="w-5 h-5" />}
+                  Подключить Telegram
+                  <span className="ml-0.5 text-white/80 group-hover:translate-x-0.5 transition-transform">→</span>
+                </button>
+              )}
+
               {tgData && (
-                <div className="rounded-xl border border-silver/30 bg-silver/5 p-3 space-y-2">
+                <div className="rounded-xl border border-[#2AABEE]/30 bg-bg/70 p-3 space-y-2.5">
                   {tgData.deepLink && (
                     <a
                       href={tgData.deepLink}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex h-9 px-3 rounded-lg bg-silver text-bg text-xs font-semibold items-center hover:opacity-90 transition"
+                      className="w-full h-10 rounded-xl bg-[#2AABEE] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 hover:brightness-110 transition shadow-[0_6px_18px_rgba(42,171,238,0.25)]"
                     >
-                      Открыть бота и подключить чат
+                      <TelegramIcon className="w-4 h-4" />
+                      Открыть @{tgData.botUsername || 'бота'} и подключить чат
                     </a>
                   )}
-                  <div className="text-[11px] text-silver">
-                    Или отправьте боту команду:
-                    <code className="ml-1 px-1.5 py-0.5 rounded bg-bg border border-border text-text">/start {tgData.code}</code>
+                  <div className="text-[11px] text-silver text-center">
+                    или отправьте боту команду:
+                    <code className="ml-1.5 px-2 py-1 rounded-lg bg-panelLight border border-border text-text">/start {tgData.code}</code>
                   </div>
-                  <div className="text-[10px] text-muted">
-                    Код одноразовый и действует 10 минут.
+                  <div className="text-[10px] text-muted text-center">
+                    Код одноразовый и действует 10 минут
                   </div>
-                </div>
-              )}
-              <div className="flex flex-wrap gap-2">
-                {!tgStatus.linked ? (
-                  <button
-                    type="button"
-                    onClick={connectTelegram}
-                    disabled={tgBusy}
-                    className="h-8 px-3 rounded-lg border border-border text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-50 inline-flex items-center gap-1.5"
-                  >
-                    {tgBusy && <Spinner className="w-3.5 h-3.5" />}
-                    Подключить Telegram
-                  </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={testTelegram}
-                      disabled={tgBusy}
-                      className="h-8 px-3 rounded-lg border border-border text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-50 inline-flex items-center gap-1.5"
-                    >
-                      {tgBusy && <Spinner className="w-3.5 h-3.5" />}
-                      Проверить уведомление
-                    </button>
+                  <div className="text-center">
                     <button
                       type="button"
                       onClick={connectTelegram}
                       disabled={tgBusy}
-                      className="h-8 px-3 rounded-lg border border-border text-[11px] text-muted hover:text-silver hover:border-silver/50 transition disabled:opacity-50"
+                      className="text-[10px] text-muted hover:text-silver underline underline-offset-2 transition disabled:opacity-40"
                     >
-                      Подключить другой чат
+                      Сгенерировать новый код
                     </button>
-                    <button
-                      type="button"
-                      onClick={unlinkTelegram}
-                      disabled={tgBusy}
-                      className="h-8 px-3 rounded-lg border border-border text-[11px] text-muted hover:text-danger hover:border-danger/40 transition disabled:opacity-50"
-                    >
-                      Отключить
-                    </button>
-                  </>
-                )}
-              </div>
+                  </div>
+                </div>
+              )}
+
+              {tgStatus.linked && (
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={testTelegram}
+                    disabled={tgBusy}
+                    className="flex-1 min-w-[150px] h-9 px-3 rounded-xl bg-[#2AABEE]/15 border border-[#2AABEE]/35 text-[11px] font-semibold text-[#7ED0F7] hover:bg-[#2AABEE]/25 transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                  >
+                    {tgBusy ? <Spinner className="w-3.5 h-3.5" /> : <TelegramIcon className="w-4 h-4" />}
+                    Проверить уведомление
+                  </button>
+                  <button
+                    type="button"
+                    onClick={connectTelegram}
+                    disabled={tgBusy}
+                    className="h-9 px-3 rounded-xl border border-border text-[11px] text-muted hover:text-silver hover:border-silver/50 transition disabled:opacity-50"
+                  >
+                    Другой чат
+                  </button>
+                  <button
+                    type="button"
+                    onClick={unlinkTelegram}
+                    disabled={tgBusy}
+                    className="h-9 px-3 rounded-xl border border-border text-[11px] text-muted hover:text-danger hover:border-danger/40 transition disabled:opacity-50"
+                  >
+                    Отключить
+                  </button>
+                </div>
+              )}
+
               {tgError && <div className="text-xs text-danger">{tgError}</div>}
               {tgMessage && <div className="text-xs text-emerald-300">{tgMessage}</div>}
-            </>
+            </div>
           )}
         </div>
 
