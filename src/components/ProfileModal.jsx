@@ -49,6 +49,11 @@ export default function ProfileModal({ open, onClose }) {
   const [pwBusy, setPwBusy] = useState(false)
   const [pwMessage, setPwMessage] = useState('')
   const [pwError, setPwError] = useState('')
+  const [tgStatus, setTgStatus] = useState({ configured: false, botUsername: '', linked: false })
+  const [tgData, setTgData] = useState(null)
+  const [tgBusy, setTgBusy] = useState(false)
+  const [tgMessage, setTgMessage] = useState('')
+  const [tgError, setTgError] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const fileRef = useRef(null)
@@ -63,8 +68,14 @@ export default function ProfileModal({ open, onClose }) {
     setNewPassword('')
     setPwMessage('')
     setPwError('')
+    setTgData(null)
+    setTgMessage('')
+    setTgError('')
     setError('')
     setBusy(false)
+    api.getTelegram()
+      .then((status) => setTgStatus(status || { configured: false, linked: false }))
+      .catch(() => {})
   }, [open, user])
 
   const pickAvatar = async (event) => {
@@ -118,6 +129,51 @@ export default function ProfileModal({ open, onClose }) {
       setPwError(err.message || 'Не удалось изменить пароль')
     } finally {
       setPwBusy(false)
+    }
+  }
+
+  const connectTelegram = async () => {
+    setTgBusy(true)
+    setTgError('')
+    setTgMessage('')
+    try {
+      const data = await api.linkTelegram()
+      setTgData(data)
+      setTgStatus((prev) => ({ ...prev, ...data, configured: true }))
+    } catch (err) {
+      setTgError(err.message || 'Не удалось создать код подключения')
+    } finally {
+      setTgBusy(false)
+    }
+  }
+
+  const unlinkTelegram = async () => {
+    setTgBusy(true)
+    setTgError('')
+    setTgMessage('')
+    try {
+      const status = await api.unlinkTelegram()
+      setTgStatus((prev) => ({ ...prev, ...status }))
+      setTgData(null)
+      setTgMessage('Telegram отключён')
+    } catch (err) {
+      setTgError(err.message || 'Не удалось отключить Telegram')
+    } finally {
+      setTgBusy(false)
+    }
+  }
+
+  const testTelegram = async () => {
+    setTgBusy(true)
+    setTgError('')
+    setTgMessage('')
+    try {
+      await api.testTelegram()
+      setTgMessage('Тестовое сообщение отправлено в Telegram')
+    } catch (err) {
+      setTgError(err.message || 'Не удалось отправить сообщение')
+    } finally {
+      setTgBusy(false)
     }
   }
 
@@ -246,6 +302,94 @@ export default function ProfileModal({ open, onClose }) {
             {error}
           </div>
         )}
+
+        <div className="border-t border-border pt-4 space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="text-[11px] uppercase tracking-wider text-muted">Telegram-уведомления</div>
+            {tgStatus?.configured && (
+              <span className={`inline-flex items-center gap-1.5 text-[10px] ${tgStatus.linked ? 'text-emerald-300' : 'text-muted'}`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${tgStatus.linked ? 'bg-emerald-400' : 'bg-border'}`} />
+                {tgStatus.linked ? 'подключён' : 'не подключён'}
+              </span>
+            )}
+          </div>
+          {!tgStatus?.configured ? (
+            <div className="text-[11px] text-muted leading-relaxed">
+              Бот не настроен на сервере. Добавьте <code className="text-silver">TELEGRAM_BOT_TOKEN</code> в переменные окружения Render.
+            </div>
+          ) : (
+            <>
+              <div className="text-[11px] text-muted leading-relaxed">
+                Бот пришлёт уведомление о новой правке клиента. Один аккаунт — один чат с ботом:
+                при подключении нового чата старый отключается.
+              </div>
+              {tgData && (
+                <div className="rounded-xl border border-silver/30 bg-silver/5 p-3 space-y-2">
+                  {tgData.deepLink && (
+                    <a
+                      href={tgData.deepLink}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex h-9 px-3 rounded-lg bg-silver text-bg text-xs font-semibold items-center hover:opacity-90 transition"
+                    >
+                      Открыть бота и подключить чат
+                    </a>
+                  )}
+                  <div className="text-[11px] text-silver">
+                    Или отправьте боту команду:
+                    <code className="ml-1 px-1.5 py-0.5 rounded bg-bg border border-border text-text">/start {tgData.code}</code>
+                  </div>
+                  <div className="text-[10px] text-muted">
+                    Код одноразовый и действует 10 минут.
+                  </div>
+                </div>
+              )}
+              <div className="flex flex-wrap gap-2">
+                {!tgStatus.linked ? (
+                  <button
+                    type="button"
+                    onClick={connectTelegram}
+                    disabled={tgBusy}
+                    className="h-8 px-3 rounded-lg border border-border text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-50 inline-flex items-center gap-1.5"
+                  >
+                    {tgBusy && <Spinner className="w-3.5 h-3.5" />}
+                    Подключить Telegram
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={testTelegram}
+                      disabled={tgBusy}
+                      className="h-8 px-3 rounded-lg border border-border text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-50 inline-flex items-center gap-1.5"
+                    >
+                      {tgBusy && <Spinner className="w-3.5 h-3.5" />}
+                      Проверить уведомление
+                    </button>
+                    <button
+                      type="button"
+                      onClick={connectTelegram}
+                      disabled={tgBusy}
+                      className="h-8 px-3 rounded-lg border border-border text-[11px] text-muted hover:text-silver hover:border-silver/50 transition disabled:opacity-50"
+                    >
+                      Подключить другой чат
+                    </button>
+                    <button
+                      type="button"
+                      onClick={unlinkTelegram}
+                      disabled={tgBusy}
+                      className="h-8 px-3 rounded-lg border border-border text-[11px] text-muted hover:text-danger hover:border-danger/40 transition disabled:opacity-50"
+                    >
+                      Отключить
+                    </button>
+                  </>
+                )}
+              </div>
+              {tgError && <div className="text-xs text-danger">{tgError}</div>}
+              {tgMessage && <div className="text-xs text-emerald-300">{tgMessage}</div>}
+            </>
+          )}
+        </div>
 
         <div className="border-t border-border pt-4 space-y-3">
           <div className="text-[11px] uppercase tracking-wider text-muted">Смена пароля</div>

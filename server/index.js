@@ -7,6 +7,19 @@ import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave } 
 import { initPostgres } from './pg.js'
 import { saveUploadFile, ensureLocalFile } from './files.js'
 import { sanitizeVisitorId, sanitizeImageDataUrl, decodeBase64Strict, looksLikeStl } from './validation.js'
+import {
+  initTelegram,
+  ensureTelegramBotInfo,
+  getTelegramBotUsername,
+  getTelegramStatus,
+  getTelegramWebhookSecret,
+  getAppUrl,
+  isTelegramConfigured,
+  notifyNewComment,
+  sendTelegramMessage,
+  sendTestTelegram,
+  escapeHtml,
+} from './telegram.js'
 import { seedDemo } from './seed.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -319,6 +332,101 @@ function verifyLoginPassword(password, user) {
     return false
   }
   return checkPassword(password, user)
+}
+
+function safeSecretEqual(a, b) {
+  const left = Buffer.from(String(a || ''))
+  const right = Buffer.from(String(b || ''))
+  return left.length === right.length && crypto.timingSafeEqual(left, right)
+}
+
+async function handleTelegramUpdate(update) {
+  const message = update?.message
+  if (!message || message.chat?.type !== 'private' || !message.from || message.from.is_bot) return
+  const chatId = String(message.chat?.id || '')
+  const fromId = String(message.from?.id || '')
+  if (!/^\d{5,20}$/.test(chatId) || (fromId && fromId !== chatId)) return
+  const text = String(message.text || '').trim()
+  if (!text.startsWith('/')) return
+  const [rawCommand, ...args] = text.split(/\s+/)
+  const command = rawCommand.split('@')[0].toLowerCase()
+  const appUrl = getAppUrl()
+
+  if (command === '/start' || command === '/link') {
+    const rawCode = String(args[0] || '').trim().toUpperCase()
+    if (!rawCode) {
+      await sendTelegramMessage(
+        chatId,
+        `Привяжите этот чат к аккаунту JewelCast:\n1. Откройте профиль на ${escapeHtml(appUrl)}\n2. Нажмите «Подключить Telegram»\n3. Перейдите по ссылке или отправьте сюда код из профиля.`,
+      )
+      return
+    }
+    if (!checkRateLimit(`telegram-link:${chatId}`, 8, 10 * 60 * 1000)) {
+      await sendTelegramMessage(chatId, 'Слишком много попыток. Попробуйте позже.')
+      return
+    }
+    if (!/^[A-F0-9]{16}$/.test(rawCode)) {
+      await sendTelegramMessage(chatId, 'Код не найден или истёк. Сгенерируйте новый код в профиле JewelCast.')
+      return
+    }
+    const user = db.users.find((item) => (
+      item.telegramLinkCode === rawCode
+      && item.telegramLinkCodeExpiresAt
+      && new Date(item.telegramLinkCodeExpiresAt).getTime() > Date.now()
+    ))
+    if (!user) {
+      await sendTelegramMessage(chatId, 'Код не найден или истёк. Сгенерируйте новый код в профиле JewelCast.')
+      return
+    }
+    const chatOwner = db.users.find((item) => item.telegramChatId === chatId && item.id !== user.id)
+    if (chatOwner) {
+      await sendTelegramMessage(chatId, 'Этот чат уже привязан к другому аккаунту JewelCast. Сначала отправьте /unlink.')
+      return
+    }
+    const previousChatId = user.telegramChatId && user.telegramChatId !== chatId ? user.telegramChatId : null
+    user.telegramChatId = chatId
+    user.telegramLinkCode = null
+    user.telegramLinkCodeExpiresAt = null
+    save()
+    await sendTelegramMessage(
+      chatId,
+      '✅ <b>Telegram подключён к JewelCast</b>\nСюда будут приходить уведомления о новых правках клиентов.\nОтключить: /unlink',
+    )
+    if (previousChatId) {
+      sendTelegramMessage(previousChatId, 'Уведомления JewelCast перенесены на другой чат.').catch(() => {})
+    }
+    return
+  }
+
+  if (command === '/unlink' || command === '/stop') {
+    const user = db.users.find((item) => item.telegramChatId === chatId)
+    if (user) {
+      user.telegramChatId = null
+      user.telegramLinkCode = null
+      user.telegramLinkCodeExpiresAt = null
+      save()
+      await sendTelegramMessage(chatId, 'Telegram отключён от JewelCast. Уведомления больше не будут приходить.')
+    } else {
+      await sendTelegramMessage(chatId, 'Этот чат не привязан ни к одному аккаунту JewelCast.')
+    }
+    return
+  }
+
+  if (command === '/status') {
+    const user = db.users.find((item) => item.telegramChatId === chatId)
+    await sendTelegramMessage(
+      chatId,
+      user
+        ? `Уведомления включены для аккаунта «${escapeHtml(user.name)}».`
+        : 'Чат не привязан. Откройте профиль JewelCast и нажмите «Подключить Telegram».',
+    )
+    return
+  }
+
+  await sendTelegramMessage(
+    chatId,
+    'Команды JewelCast:\n/status — статус подключения\n/unlink — отключить уведомления\n/start <код> — привязать чат из профиля',
+  )
 }
 
 function setDeletedFor(model, visitorId) {
@@ -638,6 +746,76 @@ app.post('/api/me/password', requireUser, (req, res) => {
 
 app.get('/api/stream', requireUser, (req, res) => {
   subscribeUser(req.user.id, req, res)
+})
+
+/* ------------------------------ telegram bot ---------------------------- */
+
+app.get('/api/me/telegram', requireUser, async (req, res) => {
+  if (isTelegramConfigured() && !getTelegramBotUsername()) {
+    await ensureTelegramBotInfo()
+  }
+  res.json(getTelegramStatus(req.user))
+})
+
+app.post('/api/me/telegram/link', requireUser, async (req, res) => {
+  if (!isTelegramConfigured()) {
+    return res.status(503).json({ error: 'telegram_not_configured', message: 'Telegram-бот не настроен' })
+  }
+  if (!checkRateLimit(`telegram-link-request:${req.user.id}`, 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов кода. Попробуйте позже.' })
+  }
+  await ensureTelegramBotInfo()
+  const code = crypto.randomBytes(8).toString('hex').toUpperCase()
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString()
+  req.user.telegramLinkCode = code
+  req.user.telegramLinkCodeExpiresAt = expiresAt
+  save()
+  const username = getTelegramBotUsername()
+  res.json({
+    code,
+    expiresAt,
+    botUsername: username || null,
+    deepLink: username ? `https://t.me/${encodeURIComponent(username)}?start=${code}` : null,
+    linked: Boolean(req.user.telegramChatId),
+  })
+})
+
+app.post('/api/me/telegram/unlink', requireUser, (req, res) => {
+  req.user.telegramChatId = null
+  req.user.telegramLinkCode = null
+  req.user.telegramLinkCodeExpiresAt = null
+  save()
+  res.json(getTelegramStatus(req.user))
+})
+
+app.post('/api/me/telegram/test', requireUser, async (req, res) => {
+  if (!req.user.telegramChatId) {
+    return res.status(400).json({ error: 'telegram_not_linked', message: 'Сначала подключите Telegram' })
+  }
+  if (!checkRateLimit(`telegram-test:${req.user.id}`, 5, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
+  }
+  try {
+    await sendTestTelegram(req.user)
+    res.json({ ok: true })
+  } catch (error) {
+    console.error('Telegram test failed:', error.message)
+    res.status(502).json({ error: 'telegram_failed', message: 'Не удалось отправить сообщение в Telegram' })
+  }
+})
+
+app.post('/api/telegram/webhook', (req, res) => {
+  if (!isTelegramConfigured()) {
+    return res.status(404).json({ error: 'telegram_not_configured' })
+  }
+  const provided = req.headers['x-telegram-bot-api-secret-token'] || ''
+  if (!safeSecretEqual(provided, getTelegramWebhookSecret())) {
+    return res.status(403).json({ error: 'forbidden' })
+  }
+  res.json({ ok: true })
+  Promise.resolve()
+    .then(() => handleTelegramUpdate(req.body))
+    .catch((error) => console.error('Telegram webhook handler failed:', error.message))
 })
 
 /* ------------------------------- models -------------------------------- */
@@ -1079,6 +1257,10 @@ app.post('/api/public/:token/comments', (req, res) => {
   model.comments.push(comment)
   addEvent(model, visitorId, 'comment', { kind: 'client' })
   save()
+  const owner = db.users.find((item) => item.id === model.ownerId)
+  void notifyNewComment({ model, comment, owner, visitorLabel: visitor?.label }).catch((error) => {
+    console.error('Comment notification failed:', error.message)
+  })
   res.json({ comment: publicComment(comment), visitor: visitor ? { label: visitor.label } : null })
 })
 
@@ -1182,4 +1364,7 @@ await flushRemoteSave()
 
 app.listen(PORT, HOST, () => {
   console.log(`JewelCast API: http://${HOST}:${PORT}`)
+  if (isTelegramConfigured()) {
+    void initTelegram().catch((error) => console.error('Telegram init failed:', error.message))
+  }
 })
