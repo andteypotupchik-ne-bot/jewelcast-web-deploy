@@ -26,7 +26,7 @@ export default function Portfolio() {
   const initial = designer?.name?.trim()?.[0] || ''
 
   return (
-    <div className="min-h-screen bg-bg text-text relative overflow-hidden">
+    <div className="brand-bg min-h-screen bg-bg text-text relative overflow-hidden">
       <div className="pointer-events-none absolute inset-0 opacity-60 [background:radial-gradient(ellipse_at_20%_0%,rgba(192,197,206,0.14),transparent_55%),radial-gradient(ellipse_at_90%_80%,rgba(212,175,55,0.10),transparent_50%)]" />
       <div className="pointer-events-none absolute inset-0 opacity-[0.06] [background-image:linear-gradient(rgba(255,255,255,0.6)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.6)_1px,transparent_1px)] [background-size:56px_56px]" />
 
@@ -57,7 +57,7 @@ export default function Portfolio() {
         {!state.loading && designer && (
           <>
             <section className="mt-10 md:mt-14 flex flex-col md:flex-row md:items-start gap-6 border-b border-border pb-10">
-              <div className="w-24 h-24 md:w-28 md:h-28 rounded-2xl overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-4xl font-bold uppercase shrink-0">
+              <div className="brand-avatar w-24 h-24 md:w-28 md:h-28 rounded-2xl overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-4xl font-bold uppercase shrink-0">
                 {designer.avatar ? (
                   <img src={designer.avatar} alt={designer.name} className="w-full h-full object-cover" />
                 ) : initial ? (
@@ -67,7 +67,7 @@ export default function Portfolio() {
                 )}
               </div>
               <div className="min-w-0 flex-1">
-                <div className="text-3xl md:text-4xl font-bold text-white tracking-tight">{designer.name}</div>
+                <div className="brand-metal-text text-3xl md:text-4xl font-bold tracking-tight">{designer.name}</div>
                 <div className="text-xs uppercase tracking-[0.18em] text-muted mt-2">Ювелирный 3D-дизайнер</div>
                 {designer.portfolio && (
                   <p className="text-sm md:text-base text-silver/90 mt-4 whitespace-pre-wrap leading-relaxed max-w-3xl">
@@ -104,7 +104,7 @@ export default function Portfolio() {
               ) : (
                 <div className="mt-5 grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
                   {models.map((model) => (
-                    <article key={model.id} className="bg-panel border border-border rounded-2xl overflow-hidden flex flex-col">
+                    <article key={model.id} className="brand-card bg-panel border border-border rounded-2xl overflow-hidden flex flex-col">
                       <div className="h-44 bg-gradient-to-br from-panelLight to-bg flex items-center justify-center overflow-hidden">
                         {model.thumbnail ? (
                           <img src={model.thumbnail} alt={model.name} className="w-full h-full object-contain p-3" />

@@ -361,7 +361,7 @@ export default function ModelWorkspace() {
 
   if (!model && !error) {
     return (
-      <div className="viewport-shell flex items-center justify-center bg-bg text-muted">
+      <div className="brand-bg viewport-shell flex items-center justify-center bg-bg text-muted">
         <Spinner className="w-6 h-6" />
       </div>
     )
@@ -369,7 +369,7 @@ export default function ModelWorkspace() {
 
   if (!model) {
     return (
-      <div className="viewport-shell flex flex-col items-center justify-center gap-4 bg-bg px-6 text-center">
+      <div className="brand-bg viewport-shell flex flex-col items-center justify-center gap-4 bg-bg px-6 text-center">
         <Logo />
         <div className="text-sm text-danger">{error || 'Модель не найдена'}</div>
         <button onClick={() => navigate('/library')} className="h-11 px-4 rounded-lg bg-silver text-bg text-sm font-semibold">
@@ -382,7 +382,7 @@ export default function ModelWorkspace() {
   const menuItem = 'w-full min-h-12 px-3 rounded-xl text-sm text-silver hover:bg-panelLight active:bg-panelLight transition-colors flex items-center gap-3 text-left'
 
   return (
-    <div className="viewport-shell flex flex-col bg-bg text-text overflow-hidden">
+    <div className="brand-bg viewport-shell flex flex-col bg-bg text-text overflow-hidden">
       <header className="safe-header relative z-40 bg-panel border-b border-border flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 desktop:gap-4 min-w-0 flex-1">
           <button
@@ -539,7 +539,7 @@ export default function ModelWorkspace() {
           />
           {!modelUrl && (
             <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none px-4">
-              <div className="flex items-center gap-2.5 rounded-2xl border border-border bg-panel/90 backdrop-blur px-4 py-3 text-xs text-silver shadow-xl">
+              <div className="brand-glass flex items-center gap-2.5 rounded-2xl border border-border bg-panel/90 backdrop-blur px-4 py-3 text-xs text-silver shadow-xl">
                 <Spinner className="w-4 h-4" />
                 Загружаем модель…
               </div>
@@ -554,7 +554,7 @@ export default function ModelWorkspace() {
           <ViewerDock canComment />
         </div>
 
-        <aside className="hidden desktop:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
+        <aside className="brand-panel hidden desktop:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
           <PanelTabs tab={tab} setTab={setTab} commentsCount={annotations.filter((c) => !c.resolved && !c.hidden).length} />
           <div className="flex-1 min-h-0 overflow-y-auto">
             {tab === 'info' && (
@@ -598,11 +598,11 @@ export default function ModelWorkspace() {
         <div className="fixed inset-0 z-[70] desktop:hidden">
           <button type="button" aria-label="Закрыть панель" className="absolute inset-0 bg-black/65 backdrop-blur-[2px]" onClick={() => setPanelOpen(false)} />
           <div
-            className="absolute inset-x-0 bottom-0 mx-auto w-full sm:max-w-2xl h-[min(82dvh,720px)] max-h-[calc(100dvh-24px)] bg-panel border-t border-border rounded-t-2xl flex flex-col shadow-2xl overflow-hidden animate-slide-up"
+            className="brand-glass absolute inset-x-0 bottom-0 mx-auto w-full sm:max-w-2xl h-[min(82dvh,720px)] max-h-[calc(100dvh-24px)] bg-panel border-t border-border rounded-t-2xl flex flex-col shadow-2xl overflow-hidden animate-slide-up"
             style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
           >
             <div className="pt-2.5 pb-1 flex justify-center shrink-0" aria-hidden="true">
-              <span className="w-10 h-1 rounded-full bg-border" />
+              <span className="brand-handle w-10 h-1 rounded-full bg-border" />
             </div>
             <div className="px-4 pb-2 flex items-center justify-between shrink-0">
               <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted">
@@ -778,13 +778,13 @@ export default function ModelWorkspace() {
           style={{ bottom: 'calc(96px + env(safe-area-inset-bottom, 0px))' }}
         >
           {toast && (
-            <div className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg px-3.5 py-2 shadow-xl animate-fade-in inline-flex items-center gap-2">
+            <div className="brand-glass pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg px-3.5 py-2 shadow-xl animate-fade-in inline-flex items-center gap-2">
               <CheckIcon className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
               {toast}
             </div>
           )}
           {error && model && (
-            <div className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-danger bg-panel border border-danger/40 rounded-lg pl-3.5 pr-1 py-1 shadow-xl animate-fade-in flex items-start gap-2">
+            <div className="brand-glass !border-danger/40 pointer-events-auto max-w-[min(92vw,440px)] text-xs text-danger bg-panel border rounded-lg pl-3.5 pr-1 py-1 shadow-xl animate-fade-in flex items-start gap-2">
               <span className="flex-1 text-left leading-relaxed py-1.5">{error}</span>
               <button
                 type="button"
@@ -813,7 +813,7 @@ function PanelTabs({ tab, setTab, commentsCount = 0 }) {
             type="button"
             onClick={() => setTab(item.id)}
             className={`h-12 flex items-center justify-center gap-1.5 text-[11px] font-medium border-b-2 transition-colors ${
-              active ? 'border-silver text-white bg-panelLight/40' : 'border-transparent text-muted hover:text-silver'
+              active ? 'brand-tab-active border-silver text-white bg-panelLight/40' : 'border-transparent text-muted hover:text-silver'
             }`}
           >
             <item.icon className="w-3.5 h-3.5" />

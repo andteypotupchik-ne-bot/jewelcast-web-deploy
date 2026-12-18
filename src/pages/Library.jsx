@@ -306,8 +306,8 @@ export default function Library() {
   const userInitial = user?.name?.trim()?.[0] || ''
 
   return (
-    <div className="min-h-screen bg-bg text-text">
-      <header className="sticky top-0 z-30 bg-panel/90 backdrop-blur border-b border-border">
+    <div className="brand-bg min-h-screen bg-bg text-text">
+      <header className="brand-header sticky top-0 z-30 bg-panel/90 backdrop-blur border-b border-border">
         <div className="max-w-6xl mx-auto h-16 px-4 md:px-6 flex items-center justify-between gap-3">
           <div className="hidden sm:block text-[11px] uppercase tracking-[0.18em] text-muted truncate">
             Кабинет дизайнера
@@ -330,7 +330,7 @@ export default function Library() {
                 )}
               </button>
               {notifOpen && (
-                <div className="absolute right-0 top-[calc(100%+8px)] w-[min(88vw,340px)] bg-panel border border-border rounded-xl shadow-2xl z-50 overflow-hidden">
+                <div className="brand-glass absolute right-0 top-[calc(100%+8px)] w-[min(88vw,340px)] bg-panel border border-border rounded-xl shadow-2xl z-50 overflow-hidden">
                   <div className="flex items-center justify-between px-3 py-1.5 border-b border-border">
                     <span className="text-[10px] uppercase tracking-[0.16em] text-muted">Уведомления</span>
                     <button
@@ -432,11 +432,11 @@ export default function Library() {
       <main className="max-w-6xl mx-auto px-4 md:px-6 py-8 md:py-10">
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
           <div>
-            <h1 className="text-2xl md:text-3xl font-bold text-white tracking-tight">Библиотека моделей</h1>
+            <h1 className="brand-metal-text text-2xl md:text-3xl font-bold tracking-tight">Библиотека моделей</h1>
           </div>
           <div data-tour="stats" className="grid grid-cols-4 gap-2 md:gap-3 rounded-xl">
             {stats.map((stat) => (
-              <div key={stat.label} className="bg-panel border border-border rounded-xl px-3 py-2.5 min-w-[74px]">
+              <div key={stat.label} className="brand-card bg-panel border border-border rounded-xl px-3 py-2.5 min-w-[74px]">
                 <stat.icon className="w-4 h-4 text-silver/70" />
                 <div className="text-lg font-bold text-white leading-tight mt-1.5">{stat.value}</div>
                 <div className="text-[10px] text-muted">{stat.label}</div>
@@ -574,7 +574,7 @@ export default function Library() {
             return (
             <article
               key={model.id}
-              className="group bg-panel border border-border rounded-2xl overflow-hidden hover:border-silver/40 transition-colors flex flex-col"
+              className="brand-card group bg-panel border border-border rounded-2xl overflow-hidden hover:border-silver/40 transition-colors flex flex-col"
             >
               <button
                 type="button"

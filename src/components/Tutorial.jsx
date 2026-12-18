@@ -123,7 +123,7 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
         role="dialog"
         aria-modal="true"
         aria-label="Мини-туториал"
-        className="fixed z-[150] bg-panel border border-border rounded-2xl shadow-2xl p-4 animate-fade-in"
+        className="brand-glass fixed z-[150] bg-panel border border-border rounded-2xl shadow-2xl p-4 animate-fade-in"
         style={{ left, top, width, maxHeight: 'calc(100dvh - 24px)', overflowY: 'auto' }}
       >
         <div className="flex items-center justify-between gap-3">

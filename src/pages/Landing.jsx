@@ -75,7 +75,7 @@ export default function Landing() {
   }
 
   return (
-    <div className="min-h-screen bg-bg text-text relative overflow-hidden">
+    <div className="brand-bg min-h-screen bg-bg text-text relative overflow-hidden">
       <div className="pointer-events-none absolute inset-0 opacity-60 [background:radial-gradient(ellipse_at_20%_0%,rgba(192,197,206,0.14),transparent_55%),radial-gradient(ellipse_at_90%_80%,rgba(212,175,55,0.10),transparent_50%)]" />
       <div className="pointer-events-none absolute inset-0 opacity-[0.06] [background-image:linear-gradient(rgba(255,255,255,0.6)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.6)_1px,transparent_1px)] [background-size:56px_56px]" />
       <img
@@ -87,13 +87,13 @@ export default function Landing() {
 
       <div className="relative max-w-6xl mx-auto px-5 md:px-8 py-6 md:py-10 flex flex-col min-h-screen">
         <header className="flex items-center justify-between gap-4">
-          <div className="text-[11px] uppercase tracking-[0.2em] text-muted">Сервис для 3D дизайнеров</div>
+          <div className="brand-kicker">Сервис для 3D дизайнеров</div>
           <Logo />
         </header>
 
         <main className="flex-1 grid lg:grid-cols-[1.15fr_0.85fr] gap-10 lg:gap-16 items-center py-10">
           <section>
-            <h1 className="text-4xl md:text-5xl lg:text-[56px] leading-[1.02] font-bold text-white tracking-tight">
+            <h1 className="brand-metal-text text-4xl md:text-5xl lg:text-[56px] leading-[1.02] font-extrabold tracking-tight drop-shadow-[0_2px_22px_rgba(192,197,206,0.12)]">
               JEWELCAST
             </h1>
             <p className="text-silver/90 text-lg md:text-xl mt-4 max-w-xl leading-snug">
@@ -102,8 +102,8 @@ export default function Landing() {
 
             <ol className="mt-8 space-y-3 max-w-2xl">
               {bullets.map((item, index) => (
-                <li key={item} className="flex items-center gap-4 bg-panel/70 border border-border rounded-xl px-4 py-3.5 hover:border-silver/40 transition-colors">
-                  <span className="w-8 h-8 rounded-lg bg-panelLight border border-border text-silver text-xs font-bold flex items-center justify-center shrink-0">
+                <li key={item} className="brand-card flex items-center gap-4 bg-panel/70 border border-border rounded-xl px-4 py-3.5 hover:border-silver/40 transition-colors">
+                  <span className="brand-chip w-8 h-8 rounded-lg bg-panelLight border border-border text-silver text-xs font-bold flex items-center justify-center shrink-0">
                     {index + 1}
                   </span>
                   <span className="text-sm md:text-base text-text font-medium leading-snug">{item}</span>
@@ -113,19 +113,19 @@ export default function Landing() {
           </section>
 
           <section className="w-full max-w-md mx-auto lg:mx-0">
-            <div className="bg-panel/90 border border-border rounded-2xl shadow-2xl overflow-hidden backdrop-blur">
+            <div className="brand-glass bg-panel/90 border border-border rounded-2xl shadow-2xl overflow-hidden backdrop-blur">
               <div className="grid grid-cols-2 text-sm font-semibold">
                 <button
                   type="button"
                   onClick={() => { setMode('login'); setError('') }}
-                  className={`py-3.5 transition-colors ${mode === 'login' ? 'bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
+                  className={`py-3.5 transition-colors ${mode === 'login' ? 'brand-tab-active bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
                 >
                   Вход
                 </button>
                 <button
                   type="button"
                   onClick={() => { setMode('register'); setError('') }}
-                  className={`py-3.5 transition-colors ${mode === 'register' ? 'bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
+                  className={`py-3.5 transition-colors ${mode === 'register' ? 'brand-tab-active bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
                 >
                   Регистрация
                 </button>
@@ -216,7 +216,7 @@ export default function Landing() {
                 <button
                   type="button"
                   onClick={startTelegramConnect}
-                  className="group relative mt-3 w-full h-11 rounded-xl bg-gradient-to-r from-[#2AABEE] to-[#229ED9] text-white text-sm font-semibold shadow-[0_8px_24px_rgba(42,171,238,0.30)] hover:brightness-110 active:scale-[0.99] transition-all inline-flex items-center justify-center gap-2"
+                  className="brand-telegram group relative mt-3 w-full h-11 rounded-xl bg-gradient-to-r from-[#2AABEE] to-[#229ED9] text-white text-sm font-semibold shadow-[0_8px_24px_rgba(42,171,238,0.30)] hover:brightness-110 active:scale-[0.99] transition-all inline-flex items-center justify-center gap-2"
                 >
                   <TelegramIcon className="w-5 h-5" />
                   Подключить Telegram

@@ -186,3 +186,146 @@ input[type='range'] {
 .animate-pulse-soft {
   animation: pulse-soft 2s ease-in-out infinite;
 }
+
+/* ------------------------------------------------------------------ */
+/*  JewelCast brand layer: graphite + brushed silver (from logo mark)  */
+/* ------------------------------------------------------------------ */
+
+.brand-bg {
+  background-color: #0E0E11;
+  background-image:
+    radial-gradient(1100px 640px at 88% -12%, rgba(192, 197, 206, 0.085), transparent 62%),
+    radial-gradient(900px 620px at -10% 112%, rgba(192, 197, 206, 0.05), transparent 64%);
+}
+
+.brand-metal-text {
+  background-image: linear-gradient(180deg, #FFFFFF 0%, #E9ECF1 30%, #C6CBD4 58%, #9299A5 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.brand-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: #AEB4BE;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+}
+.brand-kicker::before {
+  content: '';
+  width: 20px;
+  height: 1px;
+  background: linear-gradient(90deg, #E4E7EC, rgba(192, 197, 206, 0));
+  flex: none;
+}
+
+.safe-header,
+.brand-header {
+  background-color: #131317;
+  background-image:
+    radial-gradient(560px 96px at 14% -40%, rgba(192, 197, 206, 0.13), transparent 72%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.038), rgba(255, 255, 255, 0) 100%);
+  position: relative;
+}
+.safe-header::after,
+.brand-header::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent 2%, rgba(192, 197, 206, 0.4) 22%, rgba(255, 255, 255, 0.3) 50%, rgba(192, 197, 206, 0.34) 78%, transparent 98%);
+  pointer-events: none;
+}
+
+.brand-glass {
+  background-color: #151518;
+  background-image:
+    linear-gradient(155deg, rgba(255, 255, 255, 0.055) 0%, rgba(255, 255, 255, 0.014) 30%, rgba(255, 255, 255, 0) 58%),
+    radial-gradient(120% 100% at 100% 0%, rgba(192, 197, 206, 0.075), transparent 60%);
+  border-color: rgba(192, 197, 206, 0.17);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 24px 60px -28px rgba(0, 0, 0, 0.85);
+}
+
+.brand-panel {
+  background-color: #151518;
+  background-image:
+    radial-gradient(120% 90% at 100% 0%, rgba(192, 197, 206, 0.07), transparent 58%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.028), rgba(255, 255, 255, 0) 32%);
+}
+
+.brand-card {
+  background-color: #151518;
+  background-image: linear-gradient(160deg, rgba(255, 255, 255, 0.04) 0%, rgba(255, 255, 255, 0.008) 34%, rgba(255, 255, 255, 0) 60%);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
+}
+.brand-card:hover {
+  border-color: rgba(192, 197, 206, 0.32);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.065), 0 22px 50px -30px rgba(0, 0, 0, 0.9);
+}
+
+.brand-chip {
+  background-color: #1C1C22;
+  background-image: linear-gradient(145deg, rgba(255, 255, 255, 0.15), rgba(255, 255, 255, 0.02));
+  border-color: rgba(192, 197, 206, 0.26);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+.brand-tab-active {
+  background-image: linear-gradient(180deg, rgba(192, 197, 206, 0.14), rgba(192, 197, 206, 0) 92%);
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.brand-handle,
+.modal-handle {
+  background-color: #C0C5CE;
+  background-image: linear-gradient(90deg, rgba(192, 197, 206, 0.25), #E6E9EE 50%, rgba(192, 197, 206, 0.25));
+}
+
+.modal-sheet {
+  background-color: #151518;
+  background-image:
+    linear-gradient(155deg, rgba(255, 255, 255, 0.055) 0%, rgba(255, 255, 255, 0.012) 32%, rgba(255, 255, 255, 0) 60%),
+    radial-gradient(120% 100% at 100% 0%, rgba(192, 197, 206, 0.07), transparent 60%);
+  border-color: rgba(192, 197, 206, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 30px 80px -32px rgba(0, 0, 0, 0.92);
+}
+
+/* Brushed-silver primary actions everywhere (primary CTA, active dock/tab tile) */
+button.bg-silver,
+a.bg-silver {
+  background-color: #CFD4DC;
+  background-image: linear-gradient(180deg, #F5F7FA 0%, #D9DDE4 42%, #B3B9C4 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.74), inset 0 -1px 0 rgba(0, 0, 0, 0.24), 0 6px 18px -6px rgba(0, 0, 0, 0.55);
+}
+button.bg-silver:hover,
+a.bg-silver:hover {
+  filter: brightness(1.05);
+}
+
+/* Telegram stays in Telegram blue; keep its branded gradient crisp */
+.brand-telegram {
+  background-image: linear-gradient(180deg, #38B6F2 0%, #2AABEE 45%, #229ED9 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 8px 24px rgba(42, 171, 238, 0.32);
+}
+
+.brand-edge {
+  border-color: rgba(192, 197, 206, 0.16);
+}
+
+.brand-avatar {
+  border-color: rgba(192, 197, 206, 0.35);
+  box-shadow: 0 0 0 3px rgba(192, 197, 206, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.brand-watermark {
+  pointer-events: none;
+  user-select: none;
+  opacity: 0.055;
+}
