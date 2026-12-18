@@ -3,7 +3,7 @@ import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.j
 
 // Как "Smooth by angle" в Fusion: рёбра с углом больше порога остаются острыми,
 // более пологие переходы получают общие нормали и выглядят гладко.
-export const AUTO_SMOOTH_ANGLE_DEG = 30
+export const AUTO_SMOOTH_ANGLE_DEG = 60
 
 // Дополнительно сохраняем крупные плоские грани (фасетки камней): даже если
 // соседние треугольники почти компланарны, вся грань остаётся плоской.
@@ -11,7 +11,14 @@ export const AUTO_SMOOTH_ANGLE_DEG = 30
 // плоская ячейка тесселяции цилиндра (кольцо, шинка) превращается в фасетку.
 const COPLANAR_EPS_DEG = 0.08
 const MIN_PATCH_AREA_RATIO = 0.0004
-const MIN_SHARP_BORDER_RATIO = 0.5
+// Граница плоской фасетки камня должна заметно отличаться от соседних граней.
+// Это отдельный, более мягкий порог, чем угол сглаживания: на металле пологие
+// переходы до 60° сглаживаются, а крупные плоские фасетки камней сохраняются.
+const FACET_BORDER_ANGLE_DEG = 18
+// Почти весь контур должен состоять из заметных рёбер. Иначе боковые стенки
+// цилиндра/кольца (у них верх и низ — острые кромки, а боковые стороны — нет)
+// ошибочно считаются плоской фасеткой и превращаются в вертикальные полосы.
+const MIN_SHARP_BORDER_RATIO = 0.98
 
 export function applyAutoSmoothNormals(geometry, angleDeg = AUTO_SMOOTH_ANGLE_DEG) {
   const creaseAngle = THREE.MathUtils.degToRad(angleDeg)
@@ -71,7 +78,7 @@ export function applyAutoSmoothNormals(geometry, angleDeg = AUTO_SMOOTH_ANGLE_DE
   }
 
   const coplanarDot = Math.cos(THREE.MathUtils.degToRad(COPLANAR_EPS_DEG))
-  const creaseDot = Math.cos(creaseAngle)
+  const facetBorderDot = Math.cos(THREE.MathUtils.degToRad(FACET_BORDER_ANGLE_DEG))
   const edgeMap = new Map()
   const edgePairs = []
   for (let t = 0; t < triCount; t++) {
@@ -120,7 +127,7 @@ export function applyAutoSmoothNormals(geometry, angleDeg = AUTO_SMOOTH_ANGLE_DE
       faceNormals[t1 * 3] * faceNormals[t2 * 3] +
       faceNormals[t1 * 3 + 1] * faceNormals[t2 * 3 + 1] +
       faceNormals[t1 * 3 + 2] * faceNormals[t2 * 3 + 2]
-    const sharp = dot <= creaseDot + 1e-6
+    const sharp = dot <= facetBorderDot + 1e-6
     perimeter[r1] += len
     perimeter[r2] += len
     if (sharp) {
