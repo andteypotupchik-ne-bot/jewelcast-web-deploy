@@ -258,12 +258,14 @@ export default function Viewport({
 
       <Canvas
         camera={{ position: [50, 40, 50], fov: 45 }}
-        dpr={coarse ? [1, 1.5] : [1, 2]}
+        // Сглаживание краёв (MSAA) включено и на телефоне: без него на металле и тонких
+        // элементах видны «лесенки». Рендер demand, поэтому цена MSAA платится только при движении.
+        dpr={[1, 2]}
         frameloop="demand"
         gl={{
           localClippingEnabled: true,
           preserveDrawingBuffer: false,
-          antialias: !coarse,
+          antialias: true,
           powerPreference: 'high-performance',
           toneMapping: THREE.ACESFilmicToneMapping,
           toneMappingExposure: 1.05,
