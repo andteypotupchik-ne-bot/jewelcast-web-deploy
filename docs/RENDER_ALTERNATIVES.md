@@ -3,6 +3,15 @@
 Дата: 20.12.2026. Цены и лимиты взяты с официальных страниц провайдеров (ссылки ниже);
 они меняются, перед оплатой проверяйте актуальные условия и регион.
 
+## Итог: выбран Northflank Sandbox + Cloudflare R2 (переезд выполнен 20.12.2026)
+
+- **Приложение:** https://p01--jewelcast-web--7gtw4fb4c5f8.code.run (Northflank, Free Sandbox: `nf-compute-20` 0.2 vCPU / 512 МБ, always-on, авто-деплой из `main` через Dockerfile).
+- **База:** Northflank addon `jewelcast-db`, PostgreSQL 17, 6 ГБ NVMe, приватная сеть; состояние и файлы перенесены с Render через `npm run backup` + `restore-db.mjs --from-s3`; настроен недельный snapshot-бэкап (120 дней хранения).
+- **Файлы:** Cloudflare R2, бакет `jewelcast-files`, 10 ГБ free-tier, zero egress, CORS только для домена приложения и localhost; прямая загрузка STL из браузера по presigned PUT проверена на проде.
+- **Стоимость:** $0 в рамках Sandbox-лимитов (нужна карта для верификации); R2 $0 в рамках 10 ГБ.
+- **Render:** веб-сервис Suspended, Postgres оставлен холодным резервом; старый `keepalive.yml` удалён.
+- **Осталось подключить:** `RESEND_API_KEY`/`EMAIL_FROM` для писем, при желании `SENTRY_DSN` и `METRICS_TOKEN`.
+
 ## Почему текущий Render Free — временное решение
 
 - веб-сервис на Free засыпает после ~15 минут простоя, первый запрос ждёт до ~50 секунд;

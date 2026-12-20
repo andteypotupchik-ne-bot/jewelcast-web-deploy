@@ -2,15 +2,14 @@
 
 ## Основной способ — готовый деплой
 
-Приложение уже опубликовано на бесплатном Render:
+Приложение опубликовано на Northflank (always-on, без сна):
 
-- **Дизайнер:** https://jewelcast-web-deploy.onrender.com
-- **Клиент (модель):** https://jewelcast-web-deploy.onrender.com/#/v/demo-link
+- **Дизайнер:** https://p01--jewelcast-web--7gtw4fb4c5f8.code.run
+- **Клиент (модель):** https://p01--jewelcast-web--7gtw4fb4c5f8.code.run/#/v/demo-link
 - **Демо-доступ:** `demo@jewelcast.local` / `jewelcast`
 
-Первый вход после простоя может занять до ~50 секунд. Данные и STL на проде хранятся
-в Render Postgres и переживают перезапуски и редеплои; на бесплатном инстансе база
-живёт 30 дней после создания и не имеет бэкапов (подробнее — `docs/DEPLOY.md`).
+Данные и метаданные хранятся в Northflank Postgres, новые STL — в Cloudflare R2
+(старые читаются из Postgres как fallback). Подробнее — `docs/DEPLOY.md`.
 
 ## Локальные туннели (если нужно запустить у себя)
 

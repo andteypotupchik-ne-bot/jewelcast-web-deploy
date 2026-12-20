@@ -9,17 +9,17 @@
 [`docs/miro/screens/`](docs/miro/screens/). Продуктовая спецификация и сценарии —
 [`docs/PRODUCT.md`](docs/PRODUCT.md).
 
-## Демо в интернете
+## Деплой (Northflank + R2)
 
-- Приложение: <https://jewelcast-web-deploy.onrender.com>
-- Клиентская страница с моделью: <https://jewelcast-web-deploy.onrender.com/#/v/demo-link>
-- Демо-доступ дизайнера: `demo@jewelcast.local` / `jewelcast`
+- **Приложение:** <https://p01--jewelcast-web--7gtw4fb4c5f8.code.run>
+- **Клиентская страница с моделью:** <https://p01--jewelcast-web--7gtw4fb4c5f8.code.run/#/v/demo-link>
+- **Демо-доступ дизайнера:** `demo@jewelcast.local` / `jewelcast`
 
-Это бесплатный инстанс Render: после простоя он засыпает (первый запрос может
-занять до ~50 секунд). Чтобы данные не терялись, метаданные и STL хранятся в
-Render Postgres; GitHub Actions пингует сайт каждые 5 минут, чтобы он реже засыпал.
-Бесплатная база Render живёт 30 дней после создания. Подробнее —
-[`docs/DEPLOY.md`](docs/DEPLOY.md).
+Прод работает на Northflank Sandbox (always-on, PostgreSQL 17) без сна; файлы STL
+хранятся в Cloudflare R2 (прямая presigned-загрузка из браузера), старые — в Postgres
+как fallback. Backup-схема и переменные окружения — в [`docs/DEPLOY.md`](docs/DEPLOY.md).
+Прежний сервис на Render переведён в Suspended; сравнение площадок и план переезда —
+[`docs/RENDER_ALTERNATIVES.md`](docs/RENDER_ALTERNATIVES.md).
 
 ## Что умеет
 
