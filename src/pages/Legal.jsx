@@ -130,13 +130,13 @@ export default function Legal({ kind = 'privacy' }) {
     <div className="brand-bg min-h-screen bg-bg text-text relative overflow-hidden">
       <div className="pointer-events-none absolute inset-0 opacity-50 [background:radial-gradient(ellipse_at_20%_0%,rgba(192,197,206,0.12),transparent_55%)]" />
       <div className="relative max-w-3xl mx-auto px-5 md:px-8 py-6 md:py-10">
-        <header className="flex items-center justify-between gap-4 mb-8">
-          <Link to="/" className="min-h-11 desktop:min-h-0 inline-flex items-center rounded-lg">
+        <header className="safe-top flex items-center justify-between gap-4 mb-8">
+          <Link to="/" className="min-h-11 desktop:min-h-6 inline-flex items-center rounded-lg">
             <Logo />
           </Link>
           <Link
             to="/"
-            className="min-h-11 desktop:min-h-0 px-3 rounded-lg border border-border bg-panel/70 text-xs text-silver hover:border-silver/50 inline-flex items-center transition-colors"
+            className="min-h-11 desktop:min-h-6 px-3 rounded-lg border border-border bg-panel/70 text-xs text-silver hover:border-silver/50 inline-flex items-center transition-colors"
           >
             ← На главную
           </Link>
@@ -177,9 +177,10 @@ export default function Legal({ kind = 'privacy' }) {
         </article>
 
         <footer className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted mt-6">
-          <a href="#/privacy" className="min-h-11 desktop:min-h-0 inline-flex items-center hover:text-silver transition-colors">Политика конфиденциальности</a>
-          <a href="#/terms" className="min-h-11 desktop:min-h-0 inline-flex items-center hover:text-silver transition-colors">Условия использования</a>
+          <a href="#/privacy" className="min-h-11 desktop:min-h-6 inline-flex items-center hover:text-silver transition-colors">Политика конфиденциальности</a>
+          <a href="#/terms" className="min-h-11 desktop:min-h-6 inline-flex items-center hover:text-silver transition-colors">Условия использования</a>
         </footer>
+        <div className="safe-bottom-spacer" aria-hidden="true" />
       </div>
     </div>
   )

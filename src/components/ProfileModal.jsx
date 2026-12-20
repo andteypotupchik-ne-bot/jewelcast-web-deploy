@@ -81,8 +81,41 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   const [deletePassword, setDeletePassword] = useState('')
   const [deleteBusy, setDeleteBusy] = useState(false)
   const [deleteError, setDeleteError] = useState('')
+  const [section, setSection] = useState('profile')
   const fileRef = useRef(null)
+  const formRef = useRef(null)
   const autoLinkedRef = useRef(false)
+
+  const compareLinks = (rows) => JSON.stringify(
+    (Array.isArray(rows) ? rows : [])
+      .map((item) => ({ label: String(item?.label || '').trim(), url: String(item?.url || '').trim() }))
+      .filter((item) => item.label || item.url),
+  )
+  const dirty = Boolean(
+    name !== (user?.name || '')
+    || (avatar || null) !== (user?.avatar || null)
+    || portfolio !== (user?.portfolio || '')
+    || notifyEmail !== (user?.notifyEmail !== false)
+    || compareLinks(portfolioLinks) !== compareLinks(initialPortfolioLinks(user)),
+  )
+  const showSave = section === 'profile' || section === 'portfolio'
+
+  const requestClose = () => {
+    if (busy) return
+    if (dirty && !window.confirm('Закрыть профиль без сохранения изменений?')) return
+    onClose?.()
+  }
+
+  const reportError = (message, selector) => {
+    setError(message)
+    requestAnimationFrame(() => {
+      const field = selector ? formRef.current?.querySelector(selector) : null
+      if (field) {
+        field.focus({ preventScroll: true })
+        field.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      }
+    })
+  }
 
   useEffect(() => {
     if (!open) {
@@ -114,6 +147,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     setDeletePassword('')
     setDeleteBusy(false)
     setDeleteError('')
+    setSection('profile')
     api.getConfig()
       .then((data) => {
         if (alive) setEmailConfigured(Boolean(data?.email?.configured))
@@ -160,36 +194,46 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     event.preventDefault()
     const cleanName = name.trim()
     if (cleanName.length < 2) {
-      setError('Ник должен быть не короче 2 символов')
+      reportError('Ник должен быть не короче 2 символов', '[data-field="name"]')
+      return
+    }
+    setError('')
+    const cleanLinks = []
+    let hasLinkError = false
+    portfolioLinks.forEach((item, index) => {
+      if (hasLinkError) return
+      let url = String(item.url || '').trim()
+      const label = String(item.label || '').trim().slice(0, 40)
+      if (!url) {
+        if (label) {
+          hasLinkError = true
+          reportError(`Укажите ссылку для «${label}» или удалите строку`, `[data-link-url="${index}"]`)
+        }
+        return
+      }
+      if (!/^https?:\/\//i.test(url)) url = `https://${url}`
+      if (url.length > 500) {
+        hasLinkError = true
+        reportError('Ссылка слишком длинная (максимум 500 символов)', `[data-link-url="${index}"]`)
+        return
+      }
+      try {
+        const parsed = new URL(url)
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('protocol')
+      } catch {
+        hasLinkError = true
+        reportError('Ссылки должны начинаться с http:// или https://', `[data-link-url="${index}"]`)
+        return
+      }
+      cleanLinks.push({ label, url })
+    })
+    if (hasLinkError) return
+    if (cleanLinks.length > 8) {
+      reportError('Можно добавить не больше 8 ссылок', '[data-link-url="0"]')
       return
     }
     setBusy(true)
-    setError('')
     try {
-      const cleanLinks = portfolioLinks
-        .map((item) => {
-          let url = String(item.url || '').trim()
-          if (url && !/^https?:\/\//i.test(url)) url = `https://${url}`
-          return { label: String(item.label || '').trim().slice(0, 40), url }
-        })
-        .filter((item) => item.url)
-      if (cleanLinks.length > 8) {
-        setError('Можно добавить не больше 8 ссылок')
-        return
-      }
-      for (const item of cleanLinks) {
-        if (item.url.length > 500) {
-          setError('Ссылка слишком длинная')
-          return
-        }
-        try {
-          const parsed = new URL(item.url)
-          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('protocol')
-        } catch {
-          setError('Ссылки должны начинаться с http:// или https://')
-          return
-        }
-      }
       await updateProfile({
         name: cleanName,
         avatar,
@@ -330,32 +374,87 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   return (
     <Modal
       open={open}
-      onClose={busy ? undefined : onClose}
+      onClose={busy ? undefined : requestClose}
       title="Профиль"
       subtitle="Аватар и ник видны в кабинете"
       footer={
-        <div className="flex gap-2">
-          <button
-            type="submit"
-            form="profile-form"
-            disabled={busy}
-            className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
-          >
-            {busy && <Spinner className="w-4 h-4" />}
-            Сохранить
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={busy}
-            className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
-          >
-            Отмена
-          </button>
+        <div className="space-y-2.5">
+          {error && (
+            <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
+              {error}
+            </div>
+          )}
+          {showSave ? (
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                form="profile-form"
+                disabled={busy}
+                className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+              >
+                {busy && <Spinner className="w-4 h-4" />}
+                Сохранить
+              </button>
+              <button
+                type="button"
+                onClick={requestClose}
+                disabled={busy}
+                className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
+              >
+                Отмена
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={requestClose}
+              disabled={busy}
+              className="w-full h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-50"
+            >
+              Закрыть
+            </button>
+          )}
         </div>
       }
     >
-      <form id="profile-form" onSubmit={submit} className="space-y-5">
+      <form
+        ref={formRef}
+        id="profile-form"
+        onSubmit={(event) => {
+          if (!showSave) {
+            event.preventDefault()
+            return
+          }
+          submit(event)
+        }}
+        className="space-y-5"
+      >
+        <div role="tablist" aria-label="Разделы профиля" className="grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap">
+          {[
+            { id: 'profile', label: 'Профиль' },
+            { id: 'portfolio', label: 'Портфолио' },
+            { id: 'security', label: 'Безопасность' },
+            { id: 'data', label: 'Данные' },
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={section === item.id}
+              onClick={() => { setSection(item.id); setError('') }}
+              className={`min-h-11 px-3.5 rounded-xl border text-xs font-semibold transition-colors ${
+                section === item.id
+                  ? 'bg-silver text-bg border-silver'
+                  : 'border-border text-muted hover:text-silver hover:border-silver/40'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        {section === 'profile' && (
+          <div role="tabpanel" aria-label="Профиль" className="space-y-5">
         <div className="flex items-center gap-4">
           <div className="w-20 h-20 rounded-full overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-2xl font-bold shrink-0">
             {avatar ? (
@@ -527,6 +626,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
         <label className="block">
           <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">Ник</span>
           <input
+            data-field="name"
             value={name}
             onChange={(event) => setName(event.target.value)}
             maxLength={60}
@@ -582,8 +682,12 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
             </>
           )}
         </div>
+          </div>
+        )}
 
-        <div className="border-t border-border pt-4 space-y-3">
+        {section === 'portfolio' && (
+          <div role="tabpanel" aria-label="Портфолио" className="space-y-3">
+          <div className="border-t border-border pt-4 space-y-3">
           <div className="text-[11px] uppercase tracking-wider text-muted">Портфолио</div>
           <label className="block">
             <span className="block text-[10px] text-muted mb-1.5">О себе и работах</span>
@@ -635,6 +739,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                     />
                     <div className="flex items-center gap-2 flex-1 min-w-0">
                       <input
+                        data-link-url={index}
                         value={item.url}
                         onChange={(event) => setPortfolioLinks((current) => current.map((row) => (
                           row.key === item.key ? { ...row, url: event.target.value } : row
@@ -670,20 +775,18 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               href={`#/p/${user.id}`}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 min-h-11 desktop:min-h-0 text-xs desktop:text-[11px] text-silver/80 hover:text-silver underline underline-offset-2"
-            >
-              <LinkIcon className="w-3.5 h-3.5" />
-              Открыть публичное портфолио
-            </a>
-          )}
+                className="inline-flex items-center gap-1.5 min-h-11 desktop:min-h-6 text-xs desktop:text-[11px] text-silver/80 hover:text-silver underline underline-offset-2"
+              >
+                <LinkIcon className="w-3.5 h-3.5" />
+                Открыть публичное портфолио
+              </a>
+            )}
         </div>
-
-        {error && (
-          <div className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">
-            {error}
-          </div>
+        </div>
         )}
 
+        {section === 'security' && (
+          <div role="tabpanel" aria-label="Безопасность" className="space-y-3">
         <div className="border-t border-border pt-4 space-y-3">
           <div className="text-[11px] uppercase tracking-wider text-muted">Смена пароля</div>
           <div className="grid sm:grid-cols-2 gap-3">
@@ -714,10 +817,14 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
             {pwBusy && <Spinner className="w-3.5 h-3.5" />}
             Изменить пароль
           </button>
-          {pwError && <div className="text-xs text-danger">{pwError}</div>}
+          {pwError && <div className="text-xs text-danger" role="alert">{pwError}</div>}
           {pwMessage && <div className="text-xs text-emerald-300">{pwMessage}</div>}
         </div>
+          </div>
+        )}
 
+        {section === 'data' && (
+          <div role="tabpanel" aria-label="Данные и аккаунт" className="space-y-3">
         <div className="border-t border-border pt-4 space-y-3">
           <div className="text-[11px] uppercase tracking-wider text-muted">Данные и аккаунт</div>
           <div className="flex flex-wrap gap-2">
@@ -787,6 +894,8 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
             </div>
           )}
         </div>
+          </div>
+        )}
       </form>
     </Modal>
   )

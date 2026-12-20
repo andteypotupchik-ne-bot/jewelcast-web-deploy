@@ -86,11 +86,28 @@ export default function Portfolio() {
       <div className="pointer-events-none absolute inset-0 opacity-[0.06] [background-image:linear-gradient(rgba(255,255,255,0.6)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.6)_1px,transparent_1px)] [background-size:56px_56px]" />
 
       <div className="relative max-w-5xl mx-auto px-5 md:px-8 py-6 md:py-10">
-        <header className="flex items-center justify-between gap-4">
-          <Link to="/" className="min-h-11 desktop:min-h-0 inline-flex items-center text-[11px] uppercase tracking-[0.2em] text-muted hover:text-silver transition-colors">
-            JewelCast · портфолио дизайнера
+        <header className="safe-top flex items-center justify-between gap-3">
+          <Link
+            to="/"
+            aria-label="JewelCast — на главную"
+            className="min-h-11 inline-flex items-center gap-2 rounded-lg text-silver hover:text-white transition-colors"
+          >
+            <Logo compact />
+            <span className="brand-metal-text text-sm font-bold tracking-[0.14em]">JEWELCAST</span>
           </Link>
-          <Logo />
+          <div className="flex items-center gap-2 shrink-0">
+            {isOwner && (
+              <Link
+                to="/library"
+                className="min-h-11 inline-flex items-center rounded-lg px-2 text-[11px] font-medium text-muted hover:text-silver transition-colors"
+              >
+                ← В кабинет
+              </Link>
+            )}
+            <span className="text-right text-[10px] uppercase leading-tight tracking-[0.16em] text-muted">
+              портфолио<br />дизайнера
+            </span>
+          </div>
         </header>
 
         {state.loading && (
@@ -302,6 +319,7 @@ export default function Portfolio() {
           </>
         )}
       </div>
+      <div className="safe-bottom-spacer" aria-hidden="true" />
 
       {isOwner && (
         <>

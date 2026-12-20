@@ -237,7 +237,7 @@ export default function NotFound() {
                 {user && (
                   <Link
                     to="/library"
-                    className="mt-2.5 inline-flex min-h-11 items-center text-[11px] font-semibold text-silver underline decoration-silver/30 underline-offset-4 hover:text-white transition-colors desktop:min-h-0"
+                    className="mt-2.5 inline-flex min-h-11 desktop:min-h-6 items-center text-[11px] font-semibold text-silver underline decoration-silver/30 underline-offset-4 hover:text-white transition-colors"
                   >
                     Открыть библиотеку
                   </Link>
@@ -256,15 +256,16 @@ export default function NotFound() {
         <div className="mx-auto flex w-full max-w-6xl flex-col items-start justify-between gap-2 px-5 py-4 text-[11px] text-muted sm:flex-row sm:items-center md:px-8">
           <span>JewelCast, 2026 — 3D-сервис для ювелирных дизайнеров</span>
           <div className="flex items-center gap-4">
-            <Link to="/privacy" className="inline-flex min-h-11 items-center hover:text-silver transition-colors desktop:min-h-0">
+            <Link to="/privacy" className="inline-flex min-h-11 items-center hover:text-silver transition-colors desktop:min-h-6">
               Конфиденциальность
             </Link>
-            <Link to="/terms" className="inline-flex min-h-11 items-center hover:text-silver transition-colors desktop:min-h-0">
+            <Link to="/terms" className="inline-flex min-h-11 items-center hover:text-silver transition-colors desktop:min-h-6">
               Условия
             </Link>
           </div>
         </div>
       </footer>
+      <div className="safe-bottom-spacer" aria-hidden="true" />
     </div>
   )
 }

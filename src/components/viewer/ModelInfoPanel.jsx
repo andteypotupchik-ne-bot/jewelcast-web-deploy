@@ -70,6 +70,7 @@ export default function ModelInfoPanel({
       <div>
         <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Файл</div>
         <div className="space-y-0.5 text-xs">
+          <Row label="Название" value={model.name || '—'} />
           <Row label="Имя" value={model.fileName || '—'} />
           <Row label="Размер" value={formatBytes(model.size)} />
           <Row label="Загружена" value={formatDate(model.createdAt)} />

@@ -83,7 +83,7 @@ function Stat({ label, value, hint, accent = false }) {
       <div className={`mt-1 text-xl desktop:text-2xl font-bold leading-none truncate ${accent ? 'text-[#E2C275]' : 'text-silver'}`}>
         {value}
       </div>
-      {hint && <div className="text-[10px] text-muted mt-1.5 truncate">{hint}</div>}
+      {hint && <div className="text-[11px] text-muted mt-1.5 leading-snug">{hint}</div>}
     </div>
   )
 }
@@ -409,10 +409,10 @@ export default function Admin() {
   return (
     <div className="brand-bg min-h-screen bg-bg text-text relative">
       <div className="pointer-events-none absolute inset-0 opacity-50 [background:radial-gradient(ellipse_at_15%_0%,rgba(192,197,206,0.12),transparent_50%)]" />
-      <header className="relative sticky top-0 z-30 border-b border-border bg-bg/90 backdrop-blur">
+      <header className="safe-top relative sticky top-0 z-30 border-b border-border bg-bg/90 backdrop-blur">
         <div className="max-w-6xl mx-auto px-4 md:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <Link to="/library" className="min-h-11 desktop:min-h-0 inline-flex items-center rounded-lg text-xs text-muted hover:text-silver transition-colors">
+            <Link to="/library" className="min-h-11 desktop:min-h-6 inline-flex items-center rounded-lg text-xs text-muted hover:text-silver transition-colors">
               ← Кабинет
             </Link>
             <span className="w-px h-5 bg-border" />
@@ -642,7 +642,7 @@ export default function Admin() {
           <div className="space-y-4">
             <Card
               title="Пользователи"
-              subtitle="Блокировка завершает сессии и запрещает вход; администраторов и себя блокировать нельзя."
+              subtitle="Блокировка завершает сессии и запрещает вход. Себя и админов — нельзя."
               action={
                 <form onSubmit={applyUsersSearch} className="flex items-center gap-2 w-full sm:w-auto">
                   <div className="relative flex-1 sm:w-56">
@@ -769,7 +769,7 @@ export default function Admin() {
           <div className="space-y-4">
             <Card
               title="Модели"
-              subtitle="Отзыв ссылки закрывает публичный доступ и SSE; удаление убирает файлы модели из хранилища."
+              subtitle="Отзыв ссылки закрывает доступ; удаление убирает файлы из хранилища."
               action={
                 <form onSubmit={applyModelsSearch} className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                   <div className="relative flex-1 sm:w-52">
@@ -879,13 +879,13 @@ export default function Admin() {
           <div className="space-y-4">
             <Card
               title="Администраторы"
-              subtitle="Владелец сервиса задаётся через ADMIN_EMAILS и защищён от снятия и блокировки. Остальных администраторов можно добавлять и снимать; права действуют сразу, без перезахода."
+              subtitle="Владелец из ADMIN_EMAILS защищён. Остальных админов можно добавлять и снимать — права действуют сразу."
             >
               <div className="flex items-start gap-3 rounded-lg border border-silver/20 bg-silver/[0.04] px-3 py-2.5 text-[11px] text-muted leading-relaxed mb-4">
                 <ShieldIcon className="w-4 h-4 text-silver shrink-0 mt-0.5" />
                 <span>
-                  Добавить можно только уже зарегистрированного пользователя. Снять владельца или себя нельзя, последнего администратора — тоже.
-                  {adminsData?.ownerEmails?.length ? ` Владелец: ${adminsData.ownerEmails.join(', ')}.` : ''}
+                  Добавить можно только зарегистрированного пользователя; владельца и себя снять нельзя.{' '}
+                  {adminsData?.ownerEmails?.length ? `Владелец: ${adminsData.ownerEmails.join(', ')}.` : ''}
                 </span>
               </div>
 
@@ -1018,6 +1018,7 @@ export default function Admin() {
           </div>
         )}
       </main>
+      <div className="safe-bottom-spacer" aria-hidden="true" />
     </div>
   )
 }

@@ -18,7 +18,7 @@ import { Spinner } from '../components/ui/Bits'
 import { downloadSTL, shrinkFactor } from '../utils'
 import {
   DownloadIcon, TrashIcon, MessageIcon, RulerIcon, HomeIcon, CloseIcon, CheckIcon, LinkIcon,
-  MoreIcon, FullscreenIcon,
+  MoreIcon, FullscreenIcon, ArrowLeftIcon,
 } from '../components/ui/icons'
 
 const TABS = [
@@ -881,18 +881,24 @@ export default function PublicViewer() {
           />
           {!focusMode && (
             <div className="absolute top-3 left-3 z-10 pointer-events-none max-w-[calc(100%-24px)]">
-              <div className="bg-panel/80 backdrop-blur border border-border rounded-lg px-3 py-2 text-[11px] text-muted inline-flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-                <span className="text-silver/90 font-medium truncate">
-                  {adminPreview
-                    ? 'Предпросмотр администратора'
-                    : portfolioView
-                      ? (model.ownerName ? `Портфолио · ${model.ownerName}` : 'Портфолио')
-                      : (visitorLabel || 'Гость')}
-                </span>
-                <span className="text-muted/60 max-[339px]:hidden">·</span>
-                <span className="truncate max-[339px]:hidden">{readOnlyView ? 'только просмотр' : <>правки <span className="hidden xs:inline">точками </span>на модели</>}</span>
-              </div>
+              {portfolioView ? (
+                <Link
+                  to={model.ownerId ? `/p/${model.ownerId}` : '/'}
+                  aria-label={`Вернуться в портфолио${model.ownerName ? ` ${model.ownerName}` : ''}`}
+                  className="pointer-events-auto inline-flex min-h-11 max-w-full items-center gap-2 rounded-xl border border-border bg-panel/85 px-3 py-2 text-[11px] text-silver backdrop-blur hover:border-silver/45 hover:text-white transition-colors"
+                >
+                  <ArrowLeftIcon className="w-3.5 h-3.5 text-muted shrink-0" />
+                  <span className="truncate font-medium">Портфолио{model.ownerName ? ` · ${model.ownerName}` : ''}</span>
+                  <span className="text-muted shrink-0">· просмотр</span>
+                </Link>
+              ) : (
+                <div className="bg-panel/80 backdrop-blur border border-border rounded-lg px-3 py-2 text-[11px] text-muted inline-flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                  <span className="text-silver/90 font-medium truncate">{adminPreview ? 'Предпросмотр администратора' : (visitorLabel || 'Гость')}</span>
+                  <span className="text-muted/60 max-[339px]:hidden">·</span>
+                  <span className="truncate max-[339px]:hidden">{readOnlyView ? 'только просмотр' : <>правки <span className="hidden xs:inline">точками </span>на модели</>}</span>
+                </div>
+              )}
             </div>
           )}
           <ViewerDock

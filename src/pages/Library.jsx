@@ -11,11 +11,27 @@ import Tutorial from '../components/Tutorial'
 import { Badge, Spinner } from '../components/ui/Bits'
 import {
   UploadIcon, PlusIcon, LinkIcon, TrashIcon, EyeIcon, DownloadIcon, MessageIcon,
-  CubeIcon, LogoutIcon, UserIcon, SearchIcon, ChevronDownIcon, CloseIcon, ClockIcon, TelegramIcon, ShieldIcon,
+  CubeIcon, LogoutIcon, UserIcon, SearchIcon, ChevronDownIcon, CloseIcon, ClockIcon, TelegramIcon, ShieldIcon, BellIcon,
 } from '../components/ui/icons'
 
 const TOUR_KEY = 'jewelcast_tour_v1'
 const TELEGRAM_INTENT_KEY = 'jc_pending_telegram_connect'
+const DESKTOP_POINTER_QUERY = '(min-width: 1024px) and (pointer: fine)'
+
+function useDesktopPointer() {
+  const [matches, setMatches] = useState(() => (
+    typeof window !== 'undefined' && Boolean(window.matchMedia?.(DESKTOP_POINTER_QUERY).matches)
+  ))
+  useEffect(() => {
+    const media = window.matchMedia?.(DESKTOP_POINTER_QUERY)
+    if (!media) return undefined
+    const update = () => setMatches(media.matches)
+    update()
+    media.addEventListener?.('change', update)
+    return () => media.removeEventListener?.('change', update)
+  }, [])
+  return matches
+}
 
 function readTelegramIntent(consume = false) {
   try {
@@ -110,6 +126,27 @@ export default function Library() {
   const [notifOpen, setNotifOpen] = useState(false)
   const [liveToast, setLiveToast] = useState('')
   const [tgLinked, setTgLinked] = useState(false)
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false)
+  const isDesktopPointer = useDesktopPointer()
+
+  useEffect(() => {
+    if (isDesktopPointer) setProfileMenuOpen(false)
+  }, [isDesktopPointer])
+
+  useEffect(() => {
+    if (!profileMenuOpen) return undefined
+    const onKey = (event) => {
+      if (event.key === 'Escape') setProfileMenuOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [profileMenuOpen])
+
+  const tourSteps = useMemo(() => TOUR_STEPS.map((step) => (
+    step.target === 'help' && !isDesktopPointer
+      ? { ...step, target: 'profile', text: 'Запустить этот мини-туториал заново можно в меню профиля: «Мини-туториал».' }
+      : step
+  )), [isDesktopPointer])
 
   const refreshTelegramStatus = useCallback(() => {
     api.getTelegram()
@@ -327,22 +364,27 @@ export default function Library() {
 
   return (
     <div className="brand-bg min-h-screen bg-bg text-text">
-      <header className="brand-header sticky top-0 z-30 bg-panel/90 backdrop-blur border-b border-border">
-        <div className="max-w-6xl mx-auto h-16 px-4 md:px-6 flex items-center justify-between gap-3">
-          <div className="hidden sm:block text-[11px] uppercase tracking-[0.18em] text-muted truncate">
-            Кабинет дизайнера
+      <header className="brand-header safe-top sticky top-0 z-30 bg-panel border-b border-border">
+        <div className="max-w-6xl mx-auto h-16 px-4 md:px-6 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="flex min-[360px]:flex desktop:hidden shrink-0">
+              <Logo compact />
+            </span>
+            <span className="hidden desktop:block text-[11px] uppercase tracking-[0.18em] text-muted truncate">
+              Кабинет дизайнера
+            </span>
           </div>
 
-          <div className="flex items-center gap-1.5 desktop:gap-3 ml-auto">
+          <div className="flex items-center gap-1.5 desktop:gap-3 shrink-0">
             <div className="relative">
               <button
                 type="button"
-                onClick={() => { setNotifOpen((open) => !open); setUnread(0) }}
+                onClick={() => { setNotifOpen((open) => !open); setUnread(0); setProfileMenuOpen(false) }}
                 title="Уведомления"
                 aria-label="Уведомления"
                 className="relative w-11 h-11 desktop:w-9 desktop:h-9 rounded-xl desktop:rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center"
               >
-                <ClockIcon className="w-4 h-4" />
+                <BellIcon className="w-4 h-4" />
                 {unread > 0 && (
                   <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#ff453a] text-white text-[9px] font-bold flex items-center justify-center">
                     {unread > 9 ? '9+' : unread}
@@ -350,13 +392,20 @@ export default function Library() {
                 )}
               </button>
               {notifOpen && (
-                <div className="brand-glass absolute right-0 top-[calc(100%+8px)] w-[min(88vw,340px)] bg-panel border border-border rounded-xl shadow-2xl z-50 overflow-hidden">
+                <>
+                  <button
+                    type="button"
+                    aria-label="Закрыть уведомления"
+                    className="fixed inset-0 z-40 cursor-default"
+                    onClick={() => setNotifOpen(false)}
+                  />
+                <div className="brand-glass fixed right-3 top-[calc(4.5rem+env(safe-area-inset-top,0px))] desktop:absolute desktop:right-0 desktop:top-[calc(100%+8px)] w-[min(92vw,340px)] desktop:w-[min(88vw,340px)] bg-panel border border-border rounded-xl shadow-2xl z-50 overflow-hidden">
                   <div className="flex items-center justify-between px-3 py-1.5 border-b border-border">
                     <span className="text-[10px] uppercase tracking-[0.16em] text-muted">Уведомления</span>
                     <button
                       type="button"
                       onClick={() => setNotifications([])}
-                      className="min-h-11 desktop:min-h-0 px-2 rounded-lg text-[10px] text-muted hover:text-silver hover:bg-panelLight transition-colors"
+                      className="min-h-11 desktop:min-h-6 px-2 rounded-lg text-[10px] text-muted hover:text-silver hover:bg-panelLight transition-colors inline-flex items-center"
                     >
                       Очистить
                     </button>
@@ -382,6 +431,7 @@ export default function Library() {
                     ))}
                   </div>
                 </div>
+                </>
               )}
             </div>
             <button
@@ -390,7 +440,7 @@ export default function Library() {
               onClick={() => openProfile(true)}
               title={tgLinked ? 'Telegram подключён' : 'Telegram-уведомления'}
               aria-label={tgLinked ? 'Telegram подключён' : 'Telegram-уведомления'}
-              className={`w-11 h-11 desktop:w-9 desktop:h-9 rounded-xl desktop:rounded-lg border transition flex items-center justify-center max-[359px]:hidden ${
+              className={`w-11 h-11 desktop:w-9 desktop:h-9 rounded-xl desktop:rounded-lg border transition flex items-center justify-center ${
                 tgLinked
                   ? 'border-border bg-panelLight/60 text-muted hover:text-silver hover:border-silver/40'
                   : 'border-[#2AABEE]/35 bg-[#2AABEE]/15 text-[#7ED0F7] hover:bg-[#2AABEE]/25 hover:border-[#2AABEE]/60 shadow-[0_4px_14px_rgba(42,171,238,0.15)]'
@@ -404,7 +454,7 @@ export default function Library() {
               onClick={() => setTourOpen(true)}
               title="Мини-туториал"
               aria-label="Мини-туториал"
-              className="w-11 h-11 desktop:w-9 desktop:h-9 rounded-xl desktop:rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center text-sm font-bold max-[359px]:hidden"
+              className="hidden desktop:flex w-11 h-11 desktop:w-9 desktop:h-9 rounded-xl desktop:rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition items-center justify-center text-sm font-bold"
             >
               ?
             </button>
@@ -412,43 +462,128 @@ export default function Library() {
               type="button"
               data-tour="upload"
               onClick={() => setUploadOpen(true)}
-              className="h-11 px-3 desktop:h-9 desktop:px-4 rounded-xl desktop:rounded-lg bg-silver text-bg text-xs desktop:text-sm font-semibold hover:opacity-90 transition inline-flex items-center gap-1.5 desktop:gap-2 shrink-0"
+              className="h-11 px-2.5 desktop:h-9 desktop:px-4 rounded-xl desktop:rounded-lg bg-silver text-bg text-xs desktop:text-sm font-semibold hover:opacity-90 transition inline-flex items-center gap-1.5 desktop:gap-2 shrink-0"
             >
               <PlusIcon className="w-4 h-4" />
-              <span className="hidden xs:inline">Загрузить модель</span>
-              <span className="xs:hidden">STL</span>
+              <span className="hidden min-[390px]:inline">Загрузить</span>
+              <span className="min-[390px]:hidden">STL</span>
             </button>
-            <button
-              type="button"
-              data-tour="profile"
-              onClick={() => openProfile(false)}
-              title="Открыть профиль"
-              className="flex items-center gap-2 min-h-11 desktop:min-h-0 md:pl-3 md:pr-2 md:py-1 md:-my-1 md:rounded-lg md:border-l md:border-border hover:bg-panelLight/60 transition-colors text-left"
-            >
-              <span className="w-11 h-11 desktop:w-8 desktop:h-8 rounded-full overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-[11px] font-bold uppercase shrink-0">
-                {user?.avatar ? (
-                  <img src={user.avatar} alt="Аватар" className="w-full h-full object-cover" />
-                ) : userInitial ? (
-                  <span>{userInitial}</span>
-                ) : (
-                  <UserIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />
-                )}
-              </span>
-              <span className="hidden desktop:block leading-tight min-w-0">
-                <span className="block text-xs text-text font-medium max-w-[140px] truncate">{user?.name}</span>
-                <span className="block text-[10px] text-muted max-w-[140px] truncate">{user?.email}</span>
-              </span>
-            </button>
+            <div className="relative">
+              <button
+                type="button"
+                data-tour="profile"
+                onClick={() => {
+                  if (isDesktopPointer) {
+                    openProfile(false)
+                  } else {
+                    setProfileMenuOpen((open) => !open)
+                    setNotifOpen(false)
+                  }
+                }}
+                title={isDesktopPointer ? 'Открыть профиль' : 'Меню профиля'}
+                aria-label={isDesktopPointer ? 'Открыть профиль' : 'Меню профиля'}
+                aria-haspopup={isDesktopPointer ? undefined : 'menu'}
+                aria-expanded={isDesktopPointer ? undefined : profileMenuOpen}
+                className="flex items-center gap-2 min-h-11 desktop:min-h-0 desktop:pl-3 desktop:pr-2 desktop:py-1 desktop:-my-1 desktop:rounded-lg desktop:border-l desktop:border-border hover:bg-panelLight/60 transition-colors text-left rounded-xl"
+              >
+                <span className="w-11 h-11 desktop:w-8 desktop:h-8 rounded-full overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-[11px] font-bold uppercase shrink-0">
+                  {user?.avatar ? (
+                    <img src={user.avatar} alt="Аватар" className="w-full h-full object-cover" />
+                  ) : userInitial ? (
+                    <span>{userInitial}</span>
+                  ) : (
+                    <UserIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />
+                  )}
+                </span>
+                <span className="hidden desktop:block leading-tight min-w-0">
+                  <span className="block text-xs text-text font-medium max-w-[140px] truncate">{user?.name}</span>
+                  <span className="block text-[10px] text-muted max-w-[140px] truncate">{user?.email}</span>
+                </span>
+              </button>
+              {!isDesktopPointer && profileMenuOpen && (
+                <>
+                  <button
+                    type="button"
+                    aria-label="Закрыть меню"
+                    className="fixed inset-0 z-40 cursor-default"
+                    onClick={() => setProfileMenuOpen(false)}
+                  />
+                  <div
+                    role="menu"
+                    aria-label="Меню профиля"
+                    className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(84vw,280px)] overflow-hidden rounded-2xl border border-border bg-panel shadow-2xl animate-fade-in"
+                  >
+                    <div className="border-b border-border px-3.5 py-3">
+                      <div className="truncate text-sm font-semibold text-white">{user?.name || 'Профиль'}</div>
+                      <div className="mt-0.5 truncate text-[11px] text-muted">{user?.email}</div>
+                    </div>
+                    <div className="space-y-0.5 p-1.5">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => { setProfileMenuOpen(false); openProfile(false) }}
+                        className="flex min-h-12 w-full items-center gap-2.5 rounded-xl px-3 text-left text-sm text-silver hover:bg-panelLight transition-colors"
+                      >
+                        <UserIcon className="w-4 h-4 text-muted shrink-0" />
+                        Профиль
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => { setProfileMenuOpen(false); openProfile(true) }}
+                        className="flex min-h-12 w-full items-center gap-2.5 rounded-xl px-3 text-left text-sm text-silver hover:bg-panelLight transition-colors"
+                      >
+                        <TelegramIcon className={`w-4 h-4 shrink-0 ${tgLinked ? 'text-muted' : 'text-[#7ED0F7]'}`} />
+                        <span className="flex-1">Telegram-уведомления</span>
+                        <span className={`text-[10px] ${tgLinked ? 'text-emerald-300' : 'text-muted'}`}>
+                          {tgLinked ? 'подключён' : 'не подключён'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => { setProfileMenuOpen(false); setTourOpen(true) }}
+                        className="flex min-h-12 w-full items-center gap-2.5 rounded-xl px-3 text-left text-sm text-silver hover:bg-panelLight transition-colors"
+                      >
+                        <span className="flex h-4 w-4 items-center justify-center text-xs font-bold text-muted shrink-0">?</span>
+                        Мини-туториал
+                      </button>
+                      {user?.isAdmin && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { setProfileMenuOpen(false); navigate('/admin') }}
+                          className="flex min-h-12 w-full items-center gap-2.5 rounded-xl px-3 text-left text-sm text-silver hover:bg-panelLight transition-colors"
+                        >
+                          <ShieldIcon className="w-4 h-4 text-silver shrink-0" />
+                          Админ-панель
+                        </button>
+                      )}
+                      <div className="my-1 h-px bg-border" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => { setProfileMenuOpen(false); handleLogout() }}
+                        className="flex min-h-12 w-full items-center gap-2.5 rounded-xl px-3 text-left text-sm text-muted hover:bg-danger/10 hover:text-danger transition-colors"
+                      >
+                        <LogoutIcon className="w-4 h-4 shrink-0" />
+                        Выйти
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
             {user?.isAdmin && (
               <button
                 type="button"
                 onClick={() => navigate('/admin')}
                 title="Админ-панель"
                 aria-label="Админ-панель"
-                className="h-11 min-w-11 px-3 desktop:h-9 desktop:px-3.5 rounded-xl desktop:rounded-lg border border-silver/40 bg-silver/10 text-silver hover:bg-silver/20 hover:border-silver/70 transition inline-flex items-center justify-center gap-1.5 text-xs font-semibold shrink-0"
+                className="hidden desktop:inline-flex h-11 min-w-11 px-3 desktop:h-9 desktop:px-3.5 rounded-xl desktop:rounded-lg border border-silver/40 bg-silver/10 text-silver hover:bg-silver/20 hover:border-silver/70 transition items-center justify-center gap-1.5 text-xs font-semibold shrink-0"
               >
                 <ShieldIcon className="w-4 h-4" />
-                <span className="hidden xs:inline">Админ</span>
+                <span>Админ</span>
               </button>
             )}
             <button
@@ -456,7 +591,7 @@ export default function Library() {
               onClick={handleLogout}
               title="Выйти"
               aria-label="Выйти"
-              className="w-11 h-11 desktop:w-8 desktop:h-8 rounded-xl desktop:rounded-lg border border-border text-muted hover:text-white hover:border-silver/40 transition flex items-center justify-center"
+              className="hidden desktop:flex w-11 h-11 desktop:w-8 desktop:h-8 rounded-xl desktop:rounded-lg border border-border text-muted hover:text-white hover:border-silver/40 transition items-center justify-center"
             >
               <LogoutIcon className="w-4 h-4" />
             </button>
@@ -600,7 +735,7 @@ export default function Library() {
               <UploadIcon className="w-6 h-6" />
             </div>
             <div className="text-sm font-semibold text-text">Загрузите первую модель</div>
-            <div className="text-xs text-muted">Перетащите STL сюда или нажмите — посчитаем объём и вес</div>
+            <div className="text-xs text-muted">Выберите файл STL или перетащите его сюда — посчитаем объём и вес</div>
           </button>
         )}
 
@@ -667,7 +802,7 @@ export default function Library() {
                   <button
                     type="button"
                     onClick={() => navigate(`/model/${model.id}`)}
-                    className="flex-1 h-11 desktop:h-9 rounded-lg bg-panelLight border border-border text-xs font-semibold text-silver hover:border-silver/40 transition"
+                    className="flex-1 h-11 desktop:h-9 px-3 rounded-lg bg-panelLight border border-border text-xs font-semibold text-silver hover:border-silver/40 transition"
                   >
                     Открыть
                   </button>
@@ -677,18 +812,20 @@ export default function Library() {
                     disabled={busyId === model.id}
                     title={linkAlive ? 'Ссылка для клиента' : 'Создать ссылку для клиента'}
                     aria-label={linkAlive ? 'Ссылка для клиента' : 'Создать ссылку для клиента'}
-                    className="w-11 h-11 desktop:w-9 desktop:h-9 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center disabled:opacity-40"
+                    className="h-11 px-2.5 desktop:w-9 desktop:h-9 desktop:px-0 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition inline-flex items-center justify-center gap-1.5 disabled:opacity-40 shrink-0"
                   >
                     {busyId === model.id ? <Spinner className="w-4 h-4" /> : <LinkIcon className="w-4 h-4" />}
+                    <span className="desktop:hidden text-[11px] font-medium">Ссылка</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setDeleteTarget(model)}
                     title="Удалить модель"
                     aria-label="Удалить модель"
-                    className="w-11 h-11 desktop:w-9 desktop:h-9 rounded-lg border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center"
+                    className="h-11 px-2.5 desktop:w-9 desktop:h-9 desktop:px-0 rounded-lg border border-border text-muted hover:text-danger hover:border-danger/40 transition inline-flex items-center justify-center gap-1.5 shrink-0"
                   >
                     <TrashIcon className="w-4 h-4" />
+                    <span className="desktop:hidden text-[11px] font-medium">Удалить</span>
                   </button>
                 </div>
               </div>
@@ -698,6 +835,7 @@ export default function Library() {
         </div>
         </div>
       </main>
+      <div className="safe-bottom-spacer" aria-hidden="true" />
 
       {liveToast && (
         <div className="fixed bottom-5 inset-x-0 z-[90] flex justify-center px-4 pointer-events-none">
@@ -718,7 +856,7 @@ export default function Library() {
           refreshTelegramStatus()
         }}
       />
-      <Tutorial open={tourOpen} steps={TOUR_STEPS} onClose={closeTour} onAction={handleTourAction} />
+      <Tutorial open={tourOpen} steps={tourSteps} onClose={closeTour} onAction={handleTourAction} />
       <ShareModal
         open={share.open}
         onClose={() => setShare({ open: false, token: '', modelName: '', id: '' })}

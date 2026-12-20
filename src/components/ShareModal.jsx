@@ -3,7 +3,7 @@ import QRCode from 'qrcode'
 import Modal from './ui/Modal'
 import { useAuth } from '../AuthContext'
 import { api } from '../api'
-import { CopyIcon, CheckIcon, LinkIcon } from './ui/icons'
+import { CopyIcon, CheckIcon, LinkIcon, ChevronDownIcon } from './ui/icons'
 
 function toLocalInput(value) {
   if (!value) return ''
@@ -34,6 +34,7 @@ export default function ShareModal({
   const [savingSettings, setSavingSettings] = useState(false)
   const [settingsMessage, setSettingsMessage] = useState('')
   const [settingsError, setSettingsError] = useState('')
+  const [settingsOpen, setSettingsOpen] = useState(false)
 
   const link = useMemo(() => {
     if (!token) return ''
@@ -58,6 +59,7 @@ export default function ShareModal({
     setRemovePassword(false)
     setSettingsMessage('')
     setSettingsError('')
+    setSettingsOpen(Boolean(shareExpiresAt || shareHasPassword))
     // Обновляем поля только при открытии окна, чтобы не сбрасывать введённые значения
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
@@ -206,10 +208,23 @@ export default function ShareModal({
 
         {modelId && (
           <div className="border-t border-border pt-4 space-y-3">
-            <div className="text-[10px] uppercase tracking-[0.16em] text-muted">Настройки ссылки</div>
+            <button
+              type="button"
+              aria-expanded={settingsOpen}
+              onClick={() => setSettingsOpen((open) => !open)}
+              className="flex min-h-11 w-full items-center justify-between gap-3 rounded-xl border border-border bg-bg/40 px-3 text-left transition-colors hover:border-silver/40"
+            >
+              <span className="text-xs font-medium text-silver">
+                Настройки ссылки
+                <span className="font-normal text-muted"> · срок и пароль</span>
+              </span>
+              <ChevronDownIcon className={`h-4 w-4 shrink-0 text-muted transition-transform ${settingsOpen ? 'rotate-180' : ''}`} />
+            </button>
+            {settingsOpen && (
+              <div className="space-y-3">
             <div className="grid sm:grid-cols-2 gap-3">
               <label className="block">
-                <span className="block text-[10px] text-muted mb-1">Действует до</span>
+                <span className="block text-[11px] text-muted mb-1">Действует до</span>
                 <input
                   type="datetime-local"
                   value={expiresAt}
@@ -218,7 +233,7 @@ export default function ShareModal({
                 />
               </label>
               <label className="block">
-                <span className="block text-[10px] text-muted mb-1">
+                <span className="block text-[11px] text-muted mb-1">
                   Пароль {hasPassword ? '(установлен)' : '(необязательно)'}
                 </span>
                 <input
@@ -236,7 +251,7 @@ export default function ShareModal({
                 type="button"
                 onClick={saveSettings}
                 disabled={savingSettings}
-                className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-50"
+                className="h-11 desktop:h-9 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-50"
               >
                 {savingSettings ? 'Сохраняем…' : 'Сохранить настройки'}
               </button>
@@ -244,7 +259,7 @@ export default function ShareModal({
                 <button
                   type="button"
                   onClick={() => { setRemovePassword(true); setSettingsMessage('') }}
-                  className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-muted hover:text-danger hover:border-danger/40 transition"
+                  className="h-11 desktop:h-9 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-muted hover:text-danger hover:border-danger/40 transition"
                 >
                   Снять пароль
                 </button>
@@ -253,17 +268,19 @@ export default function ShareModal({
                 <button
                   type="button"
                   onClick={() => setRemovePassword(false)}
-                  className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver transition"
+                  className="h-11 desktop:h-9 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver transition"
                 >
                   Вернуть пароль
                 </button>
               )}
             </div>
-            {settingsError && <div className="text-[11px] text-danger">{settingsError}</div>}
+            {settingsError && <div className="text-[11px] text-danger" role="alert">{settingsError}</div>}
             {settingsMessage && <div className="text-[11px] text-emerald-300">{settingsMessage}</div>}
-            <div className="text-[10px] text-muted leading-relaxed">
+            <div className="text-[11px] text-muted leading-relaxed">
               Если оставить поле пароля пустым, действующий пароль не изменится. Срок жизни можно снять, очистив дату.
             </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -288,7 +305,7 @@ export default function ShareModal({
               if (revokeArmed) onRevoke()
               else setRevokeArmed(true)
             }}
-            className={`min-h-11 desktop:min-h-0 px-2 desktop:px-0 -mx-2 desktop:mx-0 rounded-lg text-xs desktop:text-[11px] transition-colors underline underline-offset-2 ${
+            className={`min-h-11 desktop:min-h-6 px-2 desktop:px-0 -mx-2 desktop:mx-0 rounded-lg text-xs desktop:text-[11px] transition-colors underline underline-offset-2 ${
               revokeArmed ? 'text-danger' : 'text-muted hover:text-danger'
             }`}
           >

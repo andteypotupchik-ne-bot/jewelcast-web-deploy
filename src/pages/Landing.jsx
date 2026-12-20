@@ -91,22 +91,22 @@ export default function Landing() {
         className="pointer-events-none select-none absolute -right-40 bottom-[-10vh] w-[900px] max-w-none opacity-[0.055]"
       />
 
-      <div className="relative max-w-6xl mx-auto px-5 md:px-8 py-6 md:py-10 flex flex-col min-h-screen">
-        <header className="flex items-center justify-between gap-4">
+      <div className="relative max-w-6xl mx-auto px-5 md:px-8 py-5 md:py-10 flex flex-col min-h-screen">
+        <header className="safe-top flex items-center justify-between gap-4">
           <div className="brand-kicker">Сервис для 3D дизайнеров</div>
           <Logo />
         </header>
 
-        <main className="flex-1 grid lg:grid-cols-[1.15fr_0.85fr] gap-10 lg:gap-16 items-center py-10">
-          <section>
+        <main className="flex-1 grid lg:grid-cols-[1.15fr_0.85fr] gap-5 lg:gap-16 items-center py-6 lg:py-10">
+          <section className="flex flex-col">
             <h1 className="brand-metal-text text-4xl md:text-5xl lg:text-[56px] leading-[1.02] font-extrabold tracking-tight drop-shadow-[0_2px_22px_rgba(192,197,206,0.12)]">
               JEWELCAST
             </h1>
-            <p className="text-silver/90 text-lg md:text-xl mt-4 max-w-xl leading-snug">
+            <p className="text-silver/90 text-lg md:text-xl mt-3 md:mt-4 max-w-xl leading-snug">
               Веб-сервис для передачи, хранения и анализа 3D моделей
             </p>
 
-            <ol className="mt-8 space-y-3 max-w-2xl">
+            <ol className="hidden lg:block mt-8 space-y-3 max-w-2xl">
               {bullets.map((item, index) => (
                 <li key={item} className="brand-card flex items-center gap-4 bg-panel/70 border border-border rounded-xl px-4 py-3.5 hover:border-silver/40 transition-colors">
                   <span className="brand-chip w-8 h-8 rounded-lg bg-panelLight border border-border text-silver text-xs font-bold flex items-center justify-center shrink-0">
@@ -181,7 +181,7 @@ export default function Landing() {
                     <button
                       type="button"
                       onClick={openForgot}
-                      className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg text-xs text-silver/75 hover:text-silver underline underline-offset-2"
+                      className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center text-xs text-silver/75 hover:text-silver underline underline-offset-2"
                     >
                       Забыли пароль?
                     </button>
@@ -189,12 +189,12 @@ export default function Landing() {
                 )}
 
                 {notice && (
-                  <div className="text-xs text-silver bg-silver/10 border border-silver/25 rounded-lg px-3 py-2.5 leading-relaxed">
+                  <div role="status" aria-live="polite" className="text-xs text-silver bg-silver/10 border border-silver/25 rounded-lg px-3 py-2.5 leading-relaxed">
                     {notice}
                   </div>
                 )}
                 {error && (
-                  <div className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">
+                  <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">
                     {error}
                   </div>
                 )}
@@ -212,7 +212,7 @@ export default function Landing() {
                   <button
                     type="button"
                     onClick={() => { setMode('login'); setError(''); setNotice('') }}
-                    className="w-full min-h-11 desktop:min-h-0 rounded-lg text-xs text-muted hover:text-silver transition-colors"
+                    className="w-full min-h-11 desktop:min-h-6 rounded-lg text-xs text-muted hover:text-silver transition-colors inline-flex items-center justify-center"
                   >
                     ← Вернуться ко входу
                   </button>
@@ -239,7 +239,7 @@ export default function Landing() {
                       setNotice('')
                       setForm({ name: '', email: 'demo@jewelcast.local', password: 'jewelcast' })
                     }}
-                    className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg inline-flex items-center text-[11px] text-silver/70 hover:text-silver hover:bg-panelLight desktop:hover:bg-transparent underline underline-offset-2 shrink-0"
+                    className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center text-[11px] desktop:text-xs text-silver/70 hover:text-silver hover:bg-panelLight desktop:hover:bg-transparent underline underline-offset-2 shrink-0"
                   >
                     Демо-доступ
                   </button>
@@ -247,23 +247,37 @@ export default function Landing() {
               </form>
             </div>
 
-            <div className="flex items-center justify-center gap-2 mt-5 text-[11px] text-muted">
+            <div className="flex items-center justify-center gap-2 mt-5 text-xs text-muted">
               <span className="w-1 h-1 rounded-full bg-muted" />
               STL · вес по металлу · техкарта · усадка
             </div>
           </section>
+
+          <section className="lg:hidden -mt-1">
+            <div className="text-[11px] uppercase tracking-[0.16em] text-muted mb-2">Что умеет JewelCast</div>
+            <ul className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-2">
+              {bullets.map((item, index) => (
+                <li key={item} className="flex items-start gap-2.5 rounded-xl border border-border bg-panel/70 px-3 py-2.5">
+                  <span className="w-5 h-5 mt-px rounded-md bg-panelLight border border-border text-silver text-[10px] font-bold flex items-center justify-center shrink-0">
+                    {index + 1}
+                  </span>
+                  <span className="text-xs text-text/90 leading-snug">{item}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
         </main>
 
-        <footer className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-muted border-t border-border/60 pt-4">
+        <footer className="safe-bottom-pad flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-muted border-t border-border/60 pt-4">
           <span>JewelCast, 2026</span>
           <div className="flex flex-wrap items-center gap-x-2">
-            <a href="#/privacy" className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg inline-flex items-center hover:text-silver transition-colors">
+            <a href="#/privacy" className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center hover:text-silver transition-colors">
               Конфиденциальность
             </a>
-            <a href="#/terms" className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg inline-flex items-center hover:text-silver transition-colors">
+            <a href="#/terms" className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center hover:text-silver transition-colors">
               Условия
             </a>
-            <a href="https://github.com/fhrest/jewelcast-web" className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg inline-flex items-center hover:text-silver transition-colors" target="_blank" rel="noreferrer">
+            <a href="https://github.com/fhrest/jewelcast-web" className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center hover:text-silver transition-colors" target="_blank" rel="noreferrer">
               GitHub
             </a>
           </div>

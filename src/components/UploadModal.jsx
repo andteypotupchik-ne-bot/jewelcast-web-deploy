@@ -272,7 +272,7 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
               <button
                 type="button"
                 onClick={() => { setPrepared(null); setParts([]); setError('') }}
-                className="min-h-11 desktop:min-h-0 inline-flex items-center text-xs desktop:text-[11px] text-muted hover:text-silver underline underline-offset-2 transition-colors"
+                className="min-h-11 desktop:min-h-6 inline-flex items-center text-xs desktop:text-[11px] text-muted hover:text-silver underline underline-offset-2 transition-colors"
               >
                 Выбрать другую сборку
               </button>

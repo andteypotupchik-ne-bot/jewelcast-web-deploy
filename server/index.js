@@ -1930,6 +1930,7 @@ app.get('/api/public/:token', async (req, res) => {
         thumbnail: model.thumbnail || null,
         createdAt: model.createdAt,
         ownerName: model.ownerName,
+        ownerId: portfolioView ? model.ownerId : undefined,
         smoothing: model.smoothing !== false,
         fileUrl: `/api/public/${req.params.token}/model`,
         parts: (model.parts || []).map((part) => ({

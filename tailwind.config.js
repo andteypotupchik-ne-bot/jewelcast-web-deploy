@@ -16,7 +16,7 @@ export default {
         border: '#2A2A33',    // Рамки
         silver: '#C0C5CE',    // Серебро (акцент)
         text: '#E2E4E9',      // Белый текст
-        muted: '#7A7D85',     // Серый текст
+        muted: '#8C919B',     // Серый текст (контраст ≥ 5.3:1 на panelLight)
         danger: '#E74C3C',
       },
     },
