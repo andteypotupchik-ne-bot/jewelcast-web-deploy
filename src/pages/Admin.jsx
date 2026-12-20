@@ -63,7 +63,7 @@ function Card({ title, subtitle, action, children, className = '' }) {
   return (
     <section className={`brand-card bg-panel/90 border border-border rounded-2xl p-4 desktop:p-5 ${className}`}>
       {(title || action) && (
-        <div className="flex items-start justify-between gap-3 mb-3">
+        <div className="flex flex-wrap items-start justify-between gap-3 mb-3">
           <div className="min-w-0">
             {title && <h2 className="text-sm font-semibold text-white">{title}</h2>}
             {subtitle && <p className="text-[11px] text-muted mt-1 leading-relaxed">{subtitle}</p>}
@@ -436,7 +436,7 @@ export default function Admin() {
           </div>
         </div>
         <div className="max-w-6xl mx-auto px-4 md:px-6 pb-2">
-          <div className="flex gap-1.5 overflow-x-auto no-scrollbar -mx-1 px-1">
+          <div className="flex flex-wrap gap-1.5">
             {TABS.map((item) => (
               <button
                 key={item.id}
@@ -900,10 +900,10 @@ export default function Admin() {
                   type="email"
                   value={adminEmailInput}
                   onChange={(event) => setAdminEmailInput(event.target.value)}
-                  placeholder="email зарегистрированного пользователя"
+                  placeholder="email пользователя"
                   aria-label="Email нового администратора"
                   autoComplete="off"
-                  className="flex-1 h-11 desktop:h-10 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
+                  className="w-full sm:flex-1 sm:w-auto h-11 desktop:h-10 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
                 />
                 <button
                   type="submit"

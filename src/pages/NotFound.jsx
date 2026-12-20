@@ -135,7 +135,7 @@ export default function NotFound() {
 
       <header className="safe-header relative z-10 border-b border-border">
         <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-4 px-5 py-3 md:px-8">
-          <Link to="/" className="inline-flex min-h-11 items-center gap-2 rounded-lg text-silver hover:text-white transition-colors">
+          <Link to="/" className="inline-flex min-h-11 min-w-11 justify-center items-center gap-2 rounded-lg text-silver hover:text-white transition-colors">
             <Logo compact />
             <span className="brand-metal-text hidden text-sm font-bold tracking-[0.15em] xs:inline">JEWELCAST</span>
           </Link>

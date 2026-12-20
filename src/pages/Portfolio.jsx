@@ -10,6 +10,14 @@ import {
   CubeIcon, LinkIcon, UserIcon, UploadIcon, PlusIcon, TrashIcon, EyeIcon, ShieldIcon,
 } from '../components/ui/icons'
 
+function worksLabel(count) {
+  const n10 = count % 10
+  const n100 = count % 100
+  if (n10 === 1 && n100 !== 11) return `${count} работа`
+  if (n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14)) return `${count} работы`
+  return `${count} работ`
+}
+
 function portfolioLinksOf(designer) {
   const list = Array.isArray(designer?.portfolioLinks) ? designer.portfolioLinks : []
   if (list.length > 0) return list
@@ -199,7 +207,7 @@ export default function Portfolio() {
                     Модели в портфолио · только просмотр, без скачивания
                   </div>
                 </div>
-                <div className="text-xs text-muted">{models.length} работ</div>
+                <div className="text-xs text-muted">{worksLabel(models.length)}</div>
               </div>
 
               {models.length === 0 ? (

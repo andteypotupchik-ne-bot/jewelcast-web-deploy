@@ -121,7 +121,7 @@ export default function DownloadModal({ open, onClose, onConfirm, material, stat
                       <div
                         id="ink-saver-help"
                         role="tooltip"
-                        className="absolute bottom-full right-0 z-40 mb-1 w-[min(280px,calc(100vw-72px))] rounded-xl border border-border bg-panel p-3 text-[11px] leading-relaxed text-muted shadow-2xl animate-fade-in"
+                        className="absolute bottom-full -right-6 z-40 mb-1 w-[min(280px,calc(100vw-72px))] rounded-xl border border-border bg-panel p-3 text-[11px] leading-relaxed text-muted shadow-2xl animate-fade-in"
                       >
                         <div className="text-xs font-semibold text-silver mb-1">Режим экономии краски</div>
                         Убирает тёмную шапку, серую подложку и заливку модели: лист остаётся белым — только тонкие контуры, размеры и текст. Данные, паспорт и логотип не меняются. Меньше тонера и краски при печати.

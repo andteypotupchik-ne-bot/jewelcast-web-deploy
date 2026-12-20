@@ -445,7 +445,7 @@ export default function Library() {
                 onClick={() => navigate('/admin')}
                 title="Админ-панель"
                 aria-label="Админ-панель"
-                className="h-11 px-3 desktop:h-9 desktop:px-3.5 rounded-xl desktop:rounded-lg border border-silver/40 bg-silver/10 text-silver hover:bg-silver/20 hover:border-silver/70 transition inline-flex items-center justify-center gap-1.5 text-xs font-semibold shrink-0"
+                className="h-11 min-w-11 px-3 desktop:h-9 desktop:px-3.5 rounded-xl desktop:rounded-lg border border-silver/40 bg-silver/10 text-silver hover:bg-silver/20 hover:border-silver/70 transition inline-flex items-center justify-center gap-1.5 text-xs font-semibold shrink-0"
               >
                 <ShieldIcon className="w-4 h-4" />
                 <span className="hidden xs:inline">Админ</span>
@@ -615,6 +615,7 @@ export default function Library() {
               <button
                 type="button"
                 onClick={() => navigate(`/model/${model.id}`)}
+                aria-label={`Открыть модель ${model.name}`}
                 className="relative h-44 bg-gradient-to-br from-panelLight to-bg flex items-center justify-center overflow-hidden text-left"
               >
                 {model.thumbnail ? (
