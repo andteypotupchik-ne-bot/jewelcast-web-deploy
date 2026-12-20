@@ -29,6 +29,7 @@ const ACTION_LABELS = {
   'model.delete': 'Удаление модели',
   'admin.add': 'Назначение администратора',
   'admin.remove': 'Снятие администратора',
+  'model.preview': 'Предпросмотр модели администратором',
 }
 
 function num(value) {
@@ -354,6 +355,30 @@ export default function Admin() {
     setModelsQuery(modelsQueryInput.trim().slice(0, 100))
   }
 
+  const openModelPreview = async (model) => {
+    const key = `preview:${model.id}`
+    setBusy(key)
+    setError('')
+    setNotice('')
+    let tab = null
+    try {
+      tab = window.open('about:blank', '_blank')
+    } catch {
+      tab = null
+    }
+    try {
+      const data = await api.adminPreviewModel(model.id)
+      const target = new URL(data.url, window.location.origin).href
+      if (tab) tab.location.href = target
+      else window.location.hash = data.url.replace(/^\/?#/, '#')
+    } catch (err) {
+      if (tab) tab.close()
+      setError(err?.message || 'Не удалось открыть модель')
+    } finally {
+      setBusy('')
+    }
+  }
+
   const addAdminByEmail = (email, source = 'tab') => {
     const clean = String(email || '').trim().toLowerCase()
     if (!clean) {
@@ -671,6 +696,15 @@ export default function Admin() {
                             </div>
                           </div>
                           <div className="flex flex-wrap items-center gap-2">
+                            <a
+                              href={`#/p/${item.id}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              title={`Открыть профиль ${item.email}`}
+                              className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center"
+                            >
+                              Профиль
+                            </a>
                             {!item.isAdmin && (
                               <button
                                 type="button"
@@ -791,6 +825,16 @@ export default function Admin() {
                         </div>
                         {!model.deletedAt && (
                           <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={Boolean(busy)}
+                              onClick={() => openModelPreview(model)}
+                              title="Открыть модель как по публичной ссылке (в новой вкладке)"
+                              className="h-11 desktop:h-9 px-3 rounded-lg bg-silver text-bg text-xs desktop:text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center gap-1.5"
+                            >
+                              {busy === `preview:${model.id}` ? <Spinner className="w-3.5 h-3.5" /> : <EyeIcon className="w-3.5 h-3.5" />}
+                              Открыть
+                            </button>
                             <button
                               type="button"
                               disabled={Boolean(busy) || !model.shareAlive}

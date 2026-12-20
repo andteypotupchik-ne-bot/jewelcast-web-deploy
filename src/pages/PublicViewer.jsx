@@ -148,6 +148,7 @@ export default function PublicViewer() {
   const [tourOpen, setTourOpen] = useState(false)
 
   const visitorLabel = meta?.visitor?.label || ''
+  const adminPreview = Boolean(meta?.adminPreview)
   const model = meta?.model
   const parts = model?.parts || []
   const activePart = selectedPart === 'assembly' ? null : parts.find((part) => part.id === selectedPart) || null
@@ -269,7 +270,7 @@ export default function PublicViewer() {
   }, [model?.fileUrl, selectedPart, token, password])
 
   useEffect(() => {
-    if (state !== 'ready' || !model?.fileUrl) return
+    if (state !== 'ready' || !model?.fileUrl || adminPreview) return
     const controller = new AbortController()
     let refreshTimer = null
     const handlePayload = (payload) => {
@@ -308,10 +309,10 @@ export default function PublicViewer() {
       clearTimeout(refreshTimer)
       controller.abort()
     }
-  }, [state, model?.fileUrl, token, password, load])
+  }, [state, model?.fileUrl, token, password, load, adminPreview])
 
   useEffect(() => {
-    if (state !== 'ready' || !model) return
+    if (state !== 'ready' || !model || adminPreview) return
     let seenTour = false
     let seenHint = false
     try {
@@ -326,7 +327,7 @@ export default function PublicViewer() {
       return
     }
     setTourOpen(true)
-  }, [state, model, isTouchUi])
+  }, [state, model, isTouchUi, adminPreview])
 
   const hideHint = useCallback(() => {
     setShowGestureHint(false)
@@ -686,15 +687,17 @@ export default function PublicViewer() {
               <RulerIcon className="w-4 h-4" />
             </button>
 
-            <button
-              type="button"
-              onClick={() => setDeleteOpen(true)}
-              title="Удалить модель у себя"
-              aria-label="Удалить модель у себя"
-              className={`hidden desktop:inline-flex ${headerIconBtn} hover:text-danger hover:border-danger/40`}
-            >
-              <TrashIcon className="w-4 h-4" />
-            </button>
+            {!adminPreview && (
+              <button
+                type="button"
+                onClick={() => setDeleteOpen(true)}
+                title="Удалить модель у себя"
+                aria-label="Удалить модель у себя"
+                className={`hidden desktop:inline-flex ${headerIconBtn} hover:text-danger hover:border-danger/40`}
+              >
+                <TrashIcon className="w-4 h-4" />
+              </button>
+            )}
 
             <button
               type="button"
@@ -764,16 +767,20 @@ export default function PublicViewer() {
                       <span className="w-4 text-center text-xs font-bold text-muted shrink-0" aria-hidden="true">?</span>
                       <span className="flex-1">Как смотреть</span>
                     </button>
-                    <div className="my-1.5 h-px bg-border" />
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => { setMoreOpen(false); setDeleteOpen(true) }}
-                      className={`${menuItem} text-danger hover:bg-danger/10`}
-                    >
-                      <TrashIcon className="w-4 h-4 shrink-0" />
-                      <span className="flex-1">Удалить модель у себя</span>
-                    </button>
+                    {!adminPreview && (
+                      <>
+                        <div className="my-1.5 h-px bg-border" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { setMoreOpen(false); setDeleteOpen(true) }}
+                          className={`${menuItem} text-danger hover:bg-danger/10`}
+                        >
+                          <TrashIcon className="w-4 h-4 shrink-0" />
+                          <span className="flex-1">Удалить модель у себя</span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 </>
               )}
@@ -813,7 +820,11 @@ export default function PublicViewer() {
             tourId="client-view"
             annotations={annotations}
             selectedAnnotationId={selectedComment?.id}
-            onAnnotationClick={(point) => { setCommentPoint(point); setCommentOpen(true) }}
+            onAnnotationClick={(point) => {
+              if (adminPreview) return
+              setCommentPoint(point)
+              setCommentOpen(true)
+            }}
             onSelectAnnotation={(comment) => { setSelectedComment(comment); setTab('comments'); setPanelOpen(true) }}
             fallbackTestObject={false}
             onUserInteract={() => { if (showGestureHint) hideHint() }}
@@ -836,14 +847,14 @@ export default function PublicViewer() {
             <div className="absolute top-3 left-3 z-10 pointer-events-none max-w-[calc(100%-24px)]">
               <div className="bg-panel/80 backdrop-blur border border-border rounded-lg px-3 py-2 text-[11px] text-muted inline-flex items-center gap-1.5">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-                <span className="text-silver/90 font-medium truncate">{visitorLabel || 'Гость'}</span>
+                <span className="text-silver/90 font-medium truncate">{adminPreview ? 'Предпросмотр администратора' : (visitorLabel || 'Гость')}</span>
                 <span className="text-muted/60 max-[339px]:hidden">·</span>
-                <span className="truncate max-[339px]:hidden">правки <span className="hidden xs:inline">точками </span>на модели</span>
+                <span className="truncate max-[339px]:hidden">{adminPreview ? 'только просмотр' : <>правки <span className="hidden xs:inline">точками </span>на модели</>}</span>
               </div>
             </div>
           )}
           <ViewerDock
-            canComment
+            canComment={!adminPreview}
             tourId="client-dock"
             focusMode={focusMode}
             onToggleFocus={toggleFocus}
@@ -890,16 +901,16 @@ export default function PublicViewer() {
                 visitorLabel={visitorLabel}
                 selectedId={selectedComment?.id}
                 onSelect={setSelectedComment}
-                onDelete={setCommentToDelete}
-                onStartComment={startComment}
+                onDelete={adminPreview ? undefined : setCommentToDelete}
+                onStartComment={adminPreview ? undefined : startComment}
               />
             )}
           </div>
           <div className="px-4 py-3 border-t border-border text-[10px] text-muted flex items-center justify-between">
-            <span>Без регистрации</span>
+            <span>{adminPreview ? 'Предпросмотр админа' : 'Без регистрации'}</span>
             <span className="inline-flex items-center gap-1.5">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              Живая ссылка
+              {adminPreview ? 'Только просмотр' : 'Живая ссылка'}
             </span>
           </div>
         </aside>
@@ -956,8 +967,8 @@ export default function PublicViewer() {
                   visitorLabel={visitorLabel}
                   selectedId={selectedComment?.id}
                   onSelect={setSelectedComment}
-                  onDelete={setCommentToDelete}
-                  onStartComment={startComment}
+                  onDelete={adminPreview ? undefined : setCommentToDelete}
+                  onStartComment={adminPreview ? undefined : startComment}
                 />
               )}
             </div>

@@ -136,6 +136,7 @@ export const api = {
   adminRevokeModelLink: (modelId) => request(`/api/admin/models/${encodeURIComponent(modelId)}/revoke-link`, { method: 'POST' }),
   adminDeleteModel: (modelId) => request(`/api/admin/models/${encodeURIComponent(modelId)}`, { method: 'DELETE' }),
   adminAdmins: () => request('/api/admin/admins'),
+  adminPreviewModel: (modelId) => request(`/api/admin/models/${encodeURIComponent(modelId)}/preview`, { method: 'POST' }),
   adminAddAdmin: (email) => request('/api/admin/admins', { method: 'POST', body: { email } }),
   adminRemoveAdmin: (userId) => request(`/api/admin/admins/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
 

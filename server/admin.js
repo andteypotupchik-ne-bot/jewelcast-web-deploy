@@ -3,6 +3,7 @@ import express from 'express'
 import { db, save, flushRemoteSave, isAdminUser, isOwnerUser, envAdminEmails } from './db.js'
 import { deleteUploadFile, getFileStorageBackend } from './files.js'
 import { pgConfigured, isPgReady } from './pg.js'
+import { createPreviewToken } from './preview.js'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const SESSION_TTL = 30 * DAY_MS
@@ -628,6 +629,24 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
     addAudit(req, 'model.revoke_link', { type: 'model', id: model.id, label: model.name }, { ownerId: model.ownerId })
     await persistNow()
     res.json({ ok: true })
+  })
+
+  router.post('/models/:id/preview', writeLimit, async (req, res) => {
+    const model = (db.models || []).find((item) => item.id === req.params.id)
+    if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+    const { token, expiresAt } = createPreviewToken({ adminId: req.user.id, modelId: model.id })
+    addAudit(req, 'model.preview', { type: 'model', id: model.id, label: model.name }, {
+      ownerId: model.ownerId,
+      deleted: Boolean(model.deletedAt),
+      tokenExpiresAt: new Date(expiresAt).toISOString(),
+    })
+    await persistNow()
+    res.json({
+      ok: true,
+      token,
+      url: `/#/v/${token}`,
+      expiresAt: new Date(expiresAt).toISOString(),
+    })
   })
 
   router.delete('/models/:id', writeLimit, async (req, res) => {

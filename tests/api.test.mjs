@@ -856,6 +856,37 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(victimShare.status, 200)
     const victimToken = victimShare.data.token
 
+    // Предпросмотр модели администратором: ссылка-как-по-ссылке, только для этого админа и только чтение
+    const adminPreview = await admin.request(`/api/admin/models/${moderatedModelId}/preview`, { method: 'POST' })
+    assert.equal(adminPreview.status, 200)
+    assert.ok(adminPreview.data.token.startsWith('pv_'))
+    assert.equal(adminPreview.data.url, `/#/v/${adminPreview.data.token}`)
+    const previewToken = adminPreview.data.token
+    assert.equal((await fetch(`${base}/api/public/${previewToken}`)).status, 403)
+    assert.equal((await victim.request(`/api/public/${previewToken}`)).status, 403)
+    assert.equal((await victim.request(`/api/admin/models/${moderatedModelId}/preview`, { method: 'POST' })).status, 403)
+    const previewMeta = await admin.request(`/api/public/${previewToken}`)
+    assert.equal(previewMeta.status, 200)
+    assert.equal(previewMeta.data.adminPreview, true)
+    assert.equal(previewMeta.data.model.name, 'Модель для модерации')
+    const previewFile = await fetch(`${base}/api/public/${previewToken}/model`, { headers: { cookie: admin.cookie } })
+    assert.equal(previewFile.status, 200)
+    assert.equal(previewFile.headers.get('content-type'), 'model/stl')
+    const previewComment = await admin.request(`/api/public/${previewToken}/comments`, {
+      method: 'POST',
+      json: { visitorId: VISITOR_A, text: 'нельзя', point: { x: 0, y: 0, z: 0 } },
+    })
+    assert.equal(previewComment.status, 403)
+    assert.equal(previewComment.data.error, 'admin_preview_readonly')
+    assert.equal(
+      (await admin.request(`/api/public/${previewToken}/events`, { method: 'POST', json: { visitorId: VISITOR_A, type: 'view' } })).status,
+      403,
+    )
+    assert.equal(
+      (await admin.request(`/api/public/${previewToken}/delete`, { method: 'POST', json: { visitorId: VISITOR_A } })).status,
+      403,
+    )
+
     const adminModels = await admin.request(`/api/admin/models?q=${encodeURIComponent('модерации')}`)
     assert.equal(adminModels.status, 200)
     assert.equal(adminModels.data.models.length, 1)
@@ -912,6 +943,9 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(revokeLink.status, 200)
     const revokedPublic = await fetch(`${base}/api/public/${victimToken}`)
     assert.equal(revokedPublic.status, 404)
+    const previewAfterRevoke = await admin.request(`/api/public/${previewToken}`)
+    assert.equal(previewAfterRevoke.status, 200)
+    assert.equal(previewAfterRevoke.data.adminPreview, true)
     const deleteModel = await admin.request(`/api/admin/models/${moderatedModelId}`, { method: 'DELETE' })
     assert.equal(deleteModel.status, 200)
     assert.equal(fs.existsSync(moderatedFile), false)
@@ -925,7 +959,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     const audit = await admin.request('/api/admin/audit')
     assert.equal(audit.status, 200)
     const actions = audit.data.entries.map((entry) => entry.action)
-    for (const expected of ['user.block', 'user.unblock', 'user.revoke_sessions', 'model.revoke_link', 'model.delete', 'admin.add', 'admin.remove']) {
+    for (const expected of ['user.block', 'user.unblock', 'user.revoke_sessions', 'model.revoke_link', 'model.delete', 'model.preview', 'admin.add', 'admin.remove']) {
       assert.ok(actions.includes(expected), `audit should contain ${expected}`)
     }
     const firstEntry = audit.data.entries[0]

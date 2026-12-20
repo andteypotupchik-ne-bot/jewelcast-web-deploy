@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave, isAdminUser } from './db.js'
 import { initPostgres, isPgReady, pgConfigured, closePool, pingPostgres } from './pg.js'
 import { createAdminRouter } from './admin.js'
+import { getPreviewToken } from './preview.js'
 import { saveUploadFile, ensureLocalFile, deleteUploadFile, getFileStorageBackend } from './files.js'
 import { sanitizeVisitorId, sanitizeImageDataUrl, decodeBase64Strict, looksLikeStl, looksLikeStlPrefix } from './validation.js'
 import { isS3Configured, headS3File, getS3FileRange, presignS3Put } from './s3.js'
@@ -342,6 +343,16 @@ async function linkPasswordOk(req, model) {
 }
 
 async function checkPublicAccess(req, res, model) {
+  const preview = getPreviewToken(req.params.token)
+  if (preview) {
+    const session = currentSession(req)
+    const viewer = session ? db.users.find((user) => user.id === session.userId) : null
+    if (!model || !viewer || viewer.blocked || !isAdminUser(viewer) || viewer.id !== preview.adminId || model.id !== preview.modelId) {
+      res.status(403).json({ error: 'admin_preview_forbidden', message: 'Предпросмотр доступен только администратору' })
+      return false
+    }
+    return true
+  }
   if (!isLinkAlive(model)) {
     res.status(404).json({
       error: 'not_found',
@@ -764,7 +775,11 @@ function addEvent(model, visitorId, type, extra = {}) {
 }
 
 function findModelByToken(token) {
-  return db.models.find((m) => m.shareToken === token)
+  const direct = db.models.find((m) => m.shareToken === token)
+  if (direct) return direct
+  const preview = getPreviewToken(token)
+  if (!preview) return null
+  return db.models.find((m) => m.id === preview.modelId)
 }
 
 function isLinkAlive(model) {
@@ -1826,9 +1841,38 @@ app.get('/api/public/:token', async (req, res) => {
   if (!checkRateLimit(`public-meta:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
+  const preview = Boolean(getPreviewToken(req.params.token))
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
-  if (rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (!preview && rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (preview) {
+    return res.json({
+      deleted: false,
+      adminPreview: true,
+      model: {
+        name: model.name,
+        fileName: model.fileName,
+        size: model.size,
+        stats: model.stats,
+        meshCheck: model.meshCheck,
+        thumbnail: model.thumbnail || null,
+        createdAt: model.createdAt,
+        ownerName: model.ownerName,
+        smoothing: model.smoothing !== false,
+        fileUrl: `/api/public/${req.params.token}/model`,
+        parts: (model.parts || []).map((part) => ({
+          id: part.id,
+          name: part.name,
+          fileName: part.fileName,
+          size: part.size,
+          stats: part.stats,
+          meshCheck: part.meshCheck,
+        })),
+        comments: (model.comments || []).filter((comment) => !comment.hidden).map(publicComment),
+      },
+      visitor: null,
+    })
+  }
   const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
   if (visitorId && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
     return res.json({ deleted: true, model: { name: model.name } })
@@ -1875,9 +1919,11 @@ app.get('/api/public/:token/model', async (req, res) => {
   }
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
-  if (rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
-  if (visitorId && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
-    return res.status(410).json({ error: 'deleted_for_visitor' })
+  if (!getPreviewToken(req.params.token)) {
+    if (rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+    if (visitorId && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
+      return res.status(410).json({ error: 'deleted_for_visitor' })
+    }
   }
   const resolved = resolveModelFile(model, req.query.part)
   if (!resolved) return res.status(404).json({ error: 'part_not_found' })
@@ -1894,6 +1940,7 @@ app.get('/api/public/:token/model', async (req, res) => {
 app.post('/api/public/:token/events', async (req, res) => {
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
+  if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'Предпросмотр доступен только для просмотра' })
   if (!checkRateLimit(`public-events:${model.id}:${req.ip}`, 400, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много событий. Попробуйте позже.' })
   }
@@ -1923,6 +1970,7 @@ app.post('/api/public/:token/events', async (req, res) => {
 app.post('/api/public/:token/comments', async (req, res) => {
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
+  if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя оставлять правки' })
   if (!checkRateLimit(`public-comment:${req.ip}:${model.id}`, 60, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много правок подряд. Попробуйте позже.' })
   }
@@ -1970,6 +2018,7 @@ app.post('/api/public/:token/comments', async (req, res) => {
 app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
+  if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя изменять правки' })
   if (!checkRateLimit(`public-comment-delete:${req.ip}`, 120, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
@@ -1991,6 +2040,7 @@ app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
 app.post('/api/public/:token/delete', async (req, res) => {
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
+  if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя удалять модель' })
   if (!checkRateLimit(`public-delete:${req.ip}`, 60, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
