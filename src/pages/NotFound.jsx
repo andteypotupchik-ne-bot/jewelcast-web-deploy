@@ -246,7 +246,7 @@ export default function NotFound() {
             </div>
           </section>
 
-          <section className="mx-auto w-full max-w-[340px] animate-fade-in lg:max-w-none">
+          <section className="hidden w-full animate-fade-in lg:block">
             <MissingGemArt />
           </section>
         </div>
