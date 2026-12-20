@@ -42,6 +42,7 @@ export async function seedDemo() {
     name: 'Анна Ювелир',
     salt,
     passwordHash,
+    emailVerified: true,
     createdAt: new Date().toISOString(),
   }
   db.users.push(user)

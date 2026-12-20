@@ -81,6 +81,12 @@ export const api = {
   register: (payload) => request('/api/auth/register', { method: 'POST', body: payload }),
   login: (payload) => request('/api/auth/login', { method: 'POST', body: payload }),
   logout: () => request('/api/auth/logout', { method: 'POST' }),
+  forgotPassword: (email) => request('/api/auth/forgot-password', { method: 'POST', body: { email } }),
+  resetPassword: (payload) => request('/api/auth/reset-password', { method: 'POST', body: payload }),
+  verifyEmail: (token) => request('/api/auth/verify-email', { method: 'POST', body: { token } }),
+  resendVerification: () => request('/api/me/verify-email/resend', { method: 'POST' }),
+  exportData: () => request('/api/me/export', { raw: true }),
+  deleteAccount: (password) => request('/api/me', { method: 'DELETE', body: { password } }),
 
   listModels: () => request('/api/models'),
   getModel: (id) => request(`/api/models/${id}`),

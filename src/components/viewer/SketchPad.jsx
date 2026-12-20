@@ -61,7 +61,7 @@ export default function SketchPad({ value, onChange, disabled = false }) {
     } catch {
       /* noop */
     }
-    onChange?.(canvasRef.current.toDataURL('image/png'))
+    onChange?.(canvasRef.current.toDataURL('image/jpeg', 0.86))
   }
 
   const clear = () => {

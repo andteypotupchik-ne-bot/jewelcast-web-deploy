@@ -52,8 +52,25 @@
 - `MAX_COMMENTS_PER_MODEL` — лимит правок у одной модели (по умолчанию `2000`)
 - `JEWELCAST_DATA_DIR` — каталог локального JSON и кэша файлов (по умолчанию `server/data`)
 - `TRUST_PROXY=0` — отключить доверие `X-Forwarded-For` (в production/Render включено по умолчанию)
+- `RESEND_API_KEY` и `EMAIL_FROM` — отправка писем (подтверждение email, сброс пароля) через Resend; без них в production письма не отправляются, а API восстановления отвечает `503`
+- `EMAIL_DEV_MODE=1` — печатать письма в лог сервера (локальная разработка; в production не используйте)
+- `SUPPORT_EMAIL` — контактный email, который показывается на страницах политики и условий
+- `DELETED_MODEL_RETENTION_DAYS` — сколько дней хранить мягко удалённые модели (по умолчанию `30`)
 
 Health-check сервиса: `GET /api/health` (используется в `render.yaml` и keepalive).
+
+### Бэкапы
+
+```powershell
+# с DATABASE_URL (Postgres) или без него (локальный server/data)
+npm run backup
+# восстановление (перезаписывает текущие данные)
+npm run restore -- backups/jewelcast-ГГГГММДД-ЧЧММСС --yes
+```
+
+Для прода настройте регулярный запуск `npm run backup` (Render Cron Job / GitHub Actions с
+секретом `DATABASE_URL`) и храните копии вне сервера. Бесплатный Render Postgres живёт
+30 дней и не имеет встроенных бэкапов — для прода нужен платный план с PITR.
 
 ### Telegram-бот
 

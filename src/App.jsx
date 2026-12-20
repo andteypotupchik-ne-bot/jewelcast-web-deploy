@@ -6,6 +6,9 @@ import Library from './pages/Library'
 import ModelWorkspace from './pages/ModelWorkspace'
 import PublicViewer from './pages/PublicViewer'
 import Portfolio from './pages/Portfolio'
+import ResetPassword from './pages/ResetPassword'
+import VerifyEmail from './pages/VerifyEmail'
+import Legal from './pages/Legal'
 import { useStore } from './store'
 import { Spinner } from './components/ui/Bits'
 import ErrorBoundary from './components/ErrorBoundary'
@@ -52,6 +55,10 @@ export default function App() {
           <Route path="/model/:id" element={<RequireAuth><ModelWorkspace /></RequireAuth>} />
           <Route path="/v/:token" element={<PublicViewer />} />
           <Route path="/p/:userId" element={<Portfolio />} />
+          <Route path="/reset-password" element={<ResetPassword />} />
+          <Route path="/verify-email" element={<VerifyEmail />} />
+          <Route path="/privacy" element={<Legal kind="privacy" />} />
+          <Route path="/terms" element={<Legal kind="terms" />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
         </ErrorBoundary>

@@ -21,6 +21,7 @@ import {
   escapeHtml,
 } from './telegram.js'
 import { seedDemo } from './seed.js'
+import { canDeliverEmail, sendEmail } from './email.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(__dirname, '..')
@@ -39,6 +40,7 @@ function envNumber(name, fallback) {
 const MAX_COMMENTS_PER_MODEL = Math.floor(envNumber('MAX_COMMENTS_PER_MODEL', 2000))
 const MAX_MODELS_PER_USER = Math.floor(envNumber('MAX_MODELS_PER_USER', 100))
 const MAX_USER_STORAGE_BYTES = Math.floor(envNumber('MAX_USER_STORAGE_MB', 500) * 1024 * 1024)
+const DELETED_MODEL_RETENTION_DAYS = Math.max(1, Math.floor(envNumber('DELETED_MODEL_RETENTION_DAYS', 30)))
 
 const app = express()
 app.disable('x-powered-by')
@@ -570,6 +572,32 @@ function resolvePartId(model, value) {
   return (model.parts || []).some((p) => p.id === partId) ? partId : null
 }
 
+async function purgeExpiredDeletedModels() {
+  const cutoff = Date.now() - DELETED_MODEL_RETENTION_DAYS * 24 * 60 * 60 * 1000
+  const expired = db.models.filter((model) => {
+    if (!model.deletedAt) return false
+    const deletedAt = new Date(model.deletedAt).getTime()
+    return Number.isFinite(deletedAt) && deletedAt < cutoff
+  })
+  if (expired.length === 0) return 0
+  db.models = db.models.filter((model) => !expired.includes(model))
+  save()
+  const files = expired
+    .flatMap((model) => [model.storedName, ...(model.parts || []).map((part) => part.storedName)])
+    .filter(Boolean)
+  const results = await Promise.allSettled(files.map((name) => deleteUploadFile(name)))
+  for (const result of results) {
+    if (result.status === 'rejected') console.error('Не удалось удалить файл удалённой модели:', result.reason?.message || result.reason)
+  }
+  try {
+    await flushRemoteSave()
+  } catch (error) {
+    console.error('Не удалось сохранить очистку удалённых моделей:', error.message)
+  }
+  console.log(`Удалено навсегда старых моделей: ${expired.length}`)
+  return expired.length
+}
+
 function contentDisposition(fileName, inline = false) {
   const raw = String(fileName || 'model.stl').replace(/[\r\n"\\]/g, '_').slice(0, 200) || 'model.stl'
   const ascii = raw.replace(/[^\x20-\x7e]/g, '_')
@@ -693,6 +721,67 @@ function sanitizeStats(stats) {
   }
 }
 
+function hashToken(value) {
+  return crypto.createHash('sha256').update(String(value)).digest('hex')
+}
+
+function createEmailToken() {
+  const raw = crypto.randomBytes(32).toString('hex')
+  return { raw, hash: hashToken(raw) }
+}
+
+function escapeAttr(value) {
+  return escapeHtml(value).replaceAll('"', '&quot;').replaceAll("'", '&#39;')
+}
+
+function buildEmailHtml({ title, paragraphs, link, linkLabel }) {
+  const body = paragraphs.map((text) => `<p style="margin:0 0 12px;color:#2b2b30;font-size:14px;line-height:1.55">${escapeHtml(text)}</p>`).join('')
+  const button = link
+    ? `<p style="margin:20px 0"><a href="${escapeAttr(link)}" style="display:inline-block;background:#151518;color:#f4f4f5;text-decoration:none;padding:11px 18px;border-radius:8px;font-size:14px;font-weight:600">${escapeHtml(linkLabel || 'Открыть JewelCast')}</a></p><p style="margin:0 0 12px;color:#6b6b72;font-size:12px;line-height:1.5;word-break:break-all">Если кнопка не работает, скопируйте ссылку:<br />${escapeHtml(link)}</p>`
+    : ''
+  return `<div style="background:#f4f4f5;padding:24px;font-family:Arial,Helvetica,sans-serif"><div style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #e4e4e7;border-radius:12px;padding:24px"><div style="font-size:12px;letter-spacing:0.14em;text-transform:uppercase;color:#71717a;margin-bottom:14px">JewelCast</div><h1 style="margin:0 0 16px;color:#151518;font-size:20px;line-height:1.25">${escapeHtml(title)}</h1>${body}${button}<p style="margin:18px 0 0;color:#a1a1aa;font-size:11px;line-height:1.5">Письмо отправлено автоматически. Если вы не запрашивали его, просто проигнорируйте.</p></div></div>`
+}
+
+async function sendVerificationEmail(user, rawToken) {
+  const link = `${getAppUrl()}/#/verify-email?token=${rawToken}`
+  const text = `Здравствуйте, ${user.name}!\n\nПодтвердите email для аккаунта JewelCast:\n${link}\n\nСсылка действует 24 часа. Если вы не регистрировались, просто проигнорируйте письмо.`
+  try {
+    await sendEmail({
+      to: user.email,
+      subject: 'JewelCast — подтверждение email',
+      text,
+      html: buildEmailHtml({
+        title: 'Подтвердите email',
+        paragraphs: [`Здравствуйте, ${user.name}!`, 'Подтвердите email для аккаунта JewelCast. Ссылка действует 24 часа.'],
+        link,
+        linkLabel: 'Подтвердить email',
+      }),
+    })
+  } catch (error) {
+    console.error('Не удалось отправить письмо подтверждения:', error.message)
+  }
+}
+
+async function sendPasswordResetEmail(user, rawToken) {
+  const link = `${getAppUrl()}/#/reset-password?token=${rawToken}`
+  const text = `Здравствуйте, ${user.name}!\n\nВы запросили сброс пароля JewelCast. Перейдите по ссылке и задайте новый пароль:\n${link}\n\nСсылка действует 30 минут. Если вы не запрашивали сброс, просто проигнорируйте письмо.`
+  try {
+    await sendEmail({
+      to: user.email,
+      subject: 'JewelCast — сброс пароля',
+      text,
+      html: buildEmailHtml({
+        title: 'Сброс пароля',
+        paragraphs: [`Здравствуйте, ${user.name}!`, 'Вы запросили сброс пароля. Нажмите кнопку ниже и задайте новый пароль. Ссылка действует 30 минут.'],
+        link,
+        linkLabel: 'Задать новый пароль',
+      }),
+    })
+  } catch (error) {
+    console.error('Не удалось отправить письмо для сброса пароля:', error.message)
+  }
+}
+
 /* -------------------------------- auth --------------------------------- */
 
 app.post('/api/auth/register', async (req, res) => {
@@ -716,6 +805,7 @@ app.post('/api/auth/register', async (req, res) => {
   if (db.users.some((u) => u.email === email)) {
     return res.status(409).json({ error: 'email_taken', message: 'Такой email уже зарегистрирован' })
   }
+  const verify = createEmailToken()
   const user = {
     id: crypto.randomUUID(),
     email,
@@ -725,12 +815,16 @@ app.post('/api/auth/register', async (req, res) => {
     portfolioLink: '',
     salt,
     passwordHash: hash,
+    emailVerified: false,
+    verifyTokenHash: verify.hash,
+    verifyTokenExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
     createdAt: new Date().toISOString(),
   }
   db.users.push(user)
   const token = createSession(user.id)
   setSessionCookie(res, token)
   save()
+  if (canDeliverEmail()) void sendVerificationEmail(user, verify.raw)
   res.json({ user: publicUser(user) })
 })
 
@@ -763,6 +857,101 @@ app.post('/api/auth/logout', (req, res) => {
     saveSoon()
   }
   clearSessionCookie(res)
+  res.json({ ok: true })
+})
+
+function findUserByEmailToken(hashField, expiresField, rawToken) {
+  if (!/^[a-f0-9]{64}$/.test(rawToken)) return null
+  const hash = hashToken(rawToken)
+  for (const user of db.users) {
+    if (!user[hashField] || !safeSecretEqual(user[hashField], hash)) continue
+    const expiresAt = user[expiresField] ? new Date(user[expiresField]).getTime() : 0
+    if (Number.isFinite(expiresAt) && expiresAt > Date.now()) return user
+  }
+  return null
+}
+
+app.post('/api/auth/forgot-password', async (req, res) => {
+  if (!canDeliverEmail()) {
+    return res.status(503).json({ error: 'email_not_configured', message: 'Восстановление пароля по почте пока не настроено на сервере' })
+  }
+  if (!checkRateLimit(`forgot-ip:${req.ip}`, 25, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
+  const email = normalizeEmail(req.body?.email).slice(0, 254)
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: 'bad_email', message: 'Укажите корректный email' })
+  }
+  if (!checkRateLimit(`forgot-email:${req.ip}:${email}`, 5, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
+  const generic = {
+    ok: true,
+    message: 'Если аккаунт с таким email существует, мы отправили на него ссылку для сброса пароля.',
+  }
+  const user = db.users.find((u) => u.email === email)
+  if (user) {
+    const reset = createEmailToken()
+    user.resetTokenHash = reset.hash
+    user.resetTokenExpiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString()
+    save()
+    await sendPasswordResetEmail(user, reset.raw)
+  }
+  res.json(generic)
+})
+
+app.post('/api/auth/reset-password', async (req, res) => {
+  if (!checkRateLimit(`reset-ip:${req.ip}`, 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  const rawToken = String(req.body?.token || '').trim().toLowerCase()
+  const password = String(req.body?.password || '')
+  if (!/^[a-f0-9]{64}$/.test(rawToken)) {
+    return res.status(400).json({ error: 'bad_token', message: 'Ссылка устарела или недействительна. Запросите новую.' })
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: 'bad_password', message: 'Пароль минимум 8 символов' })
+  }
+  if (password.length > 200) {
+    return res.status(400).json({ error: 'bad_password', message: 'Пароль слишком длинный' })
+  }
+  const user = findUserByEmailToken('resetTokenHash', 'resetTokenExpiresAt', rawToken)
+  if (!user) {
+    return res.status(400).json({ error: 'bad_token', message: 'Ссылка устарела или недействительна. Запросите новую.' })
+  }
+  const { salt, hash } = await hashPassword(password)
+  // Токен мог быть использован параллельным запросом, пока считался хеш
+  const still = findUserByEmailToken('resetTokenHash', 'resetTokenExpiresAt', rawToken)
+  if (!still || still.id !== user.id) {
+    return res.status(400).json({ error: 'bad_token', message: 'Ссылка устарела или недействительна. Запросите новую.' })
+  }
+  user.salt = salt
+  user.passwordHash = hash
+  user.emailVerified = true
+  delete user.resetTokenHash
+  delete user.resetTokenExpiresAt
+  for (const [token, session] of Object.entries(db.sessions)) {
+    if (session.userId === user.id) delete db.sessions[token]
+  }
+  const token = createSession(user.id)
+  setSessionCookie(res, token)
+  save()
+  res.json({ ok: true, user: publicUser(user) })
+})
+
+app.post('/api/auth/verify-email', (req, res) => {
+  if (!checkRateLimit(`verify-email:${req.ip}`, 30, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  const rawToken = String(req.body?.token || '').trim().toLowerCase()
+  const user = findUserByEmailToken('verifyTokenHash', 'verifyTokenExpiresAt', rawToken)
+  if (!user) {
+    return res.status(400).json({ error: 'bad_token', message: 'Ссылка подтверждения устарела или недействительна' })
+  }
+  user.emailVerified = true
+  delete user.verifyTokenHash
+  delete user.verifyTokenExpiresAt
+  save()
   res.json({ ok: true })
 })
 
@@ -842,6 +1031,128 @@ app.post('/api/me/password', requireUser, async (req, res) => {
   res.json({ ok: true })
 })
 
+app.post('/api/me/verify-email/resend', requireUser, async (req, res) => {
+  if (!canDeliverEmail()) {
+    return res.status(503).json({ error: 'email_not_configured', message: 'Отправка писем пока не настроена на сервере' })
+  }
+  if (req.user.emailVerified) return res.json({ ok: true, alreadyVerified: true })
+  if (!checkRateLimit(`verify-resend:${req.user.id}`, 3, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
+  }
+  const verify = createEmailToken()
+  req.user.verifyTokenHash = verify.hash
+  req.user.verifyTokenExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+  save()
+  await sendVerificationEmail(req.user, verify.raw)
+  res.json({ ok: true })
+})
+
+app.get('/api/me/export', requireUser, (req, res) => {
+  if (!checkRateLimit(`export:${req.user.id}`, 10, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
+  }
+  const models = db.models
+    .filter((m) => m.ownerId === req.user.id)
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .map((model) => ({
+      id: model.id,
+      name: model.name,
+      fileName: model.fileName,
+      size: model.size,
+      stats: model.stats,
+      meshCheck: model.meshCheck,
+      smoothing: model.smoothing !== false,
+      portfolioVisible: Boolean(model.portfolioVisible),
+      createdAt: model.createdAt,
+      updatedAt: model.updatedAt,
+      deletedAt: model.deletedAt || null,
+      share: {
+        token: model.shareToken || null,
+        revokedAt: model.shareRevokedAt || null,
+        expiresAt: model.shareExpiresAt || null,
+        hasPassword: Boolean(model.sharePasswordHash),
+      },
+      parts: (model.parts || []).map((part) => ({
+        id: part.id,
+        name: part.name,
+        fileName: part.fileName,
+        size: part.size,
+        stats: part.stats,
+        meshCheck: part.meshCheck,
+      })),
+      counts: modelCounts(model),
+      comments: (model.comments || []).map((comment) => ({
+        id: comment.id,
+        authorType: comment.authorType,
+        authorName: comment.authorName,
+        partId: comment.partId || 'assembly',
+        text: comment.text,
+        point: comment.point,
+        sketch: comment.sketch || null,
+        createdAt: comment.createdAt,
+        resolved: Boolean(comment.resolved),
+        hidden: Boolean(comment.hidden),
+        hiddenAt: comment.hiddenAt || null,
+        reply: comment.reply || null,
+        repliedAt: comment.repliedAt || null,
+      })),
+      events: (model.events || []).map((event) => ({
+        id: event.id,
+        type: event.type,
+        at: event.at,
+        visitorLabel: model.visitors?.[event.visitorId]?.label || null,
+        kind: event.kind || null,
+        shrinkPct: event.shrinkPct ?? null,
+      })),
+    }))
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    service: 'JewelCast',
+    user: publicUser(req.user),
+    telegramLinked: Boolean(req.user.telegramChatId),
+    models,
+  }
+  res.setHeader('Content-Disposition', contentDisposition('jewelcast-data-export.json', false))
+  res.json(payload)
+})
+
+app.delete('/api/me', requireUser, async (req, res) => {
+  if (!checkRateLimit(`account-delete:${req.user.id}`, 5, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
+  }
+  const password = String(req.body?.password || '')
+  if (!password || password.length > 200 || !(await checkPassword(password, req.user))) {
+    return res.status(400).json({ error: 'bad_password', message: 'Неверный пароль' })
+  }
+  const userId = req.user.id
+  const owned = db.models.filter((m) => m.ownerId === userId)
+  const files = owned
+    .flatMap((m) => [m.storedName, ...(m.parts || []).map((part) => part.storedName)])
+    .filter(Boolean)
+  db.models = db.models.filter((m) => m.ownerId !== userId)
+  db.users = db.users.filter((u) => u.id !== userId)
+  for (const [token, session] of Object.entries(db.sessions)) {
+    if (session.userId === userId) delete db.sessions[token]
+  }
+  clearSessionCookie(res)
+  save()
+  for (const model of owned) {
+    closeModelStreams(model.id)
+    closeStreamSet(ownerModelStreams, model.id)
+  }
+  closeStreamSet(userStreams, userId)
+  const results = await Promise.allSettled(files.map((name) => deleteUploadFile(name)))
+  for (const result of results) {
+    if (result.status === 'rejected') console.error('Не удалось удалить файл при удалении аккаунта:', result.reason?.message || result.reason)
+  }
+  try {
+    await flushRemoteSave()
+  } catch (error) {
+    console.error('Не удалось сохранить удаление аккаунта в Postgres:', error.message)
+  }
+  res.json({ ok: true })
+})
+
 app.get('/api/stream', requireUser, (req, res) => {
   if (!subscribeUser(req.user.id, req, res)) {
     return res.status(429).json({ error: 'too_many_streams', message: 'Слишком много открытых подключений. Закройте лишние вкладки.' })
@@ -852,7 +1163,11 @@ app.get('/api/stream', requireUser, (req, res) => {
 
 app.get('/api/config', (req, res) => {
   const status = getTelegramStatus(null)
-  res.json({ telegram: { configured: status.configured, botUsername: status.botUsername } })
+  res.json({
+    telegram: { configured: status.configured, botUsername: status.botUsername },
+    email: { configured: canDeliverEmail() },
+    supportEmail: process.env.SUPPORT_EMAIL || '',
+  })
 })
 
 app.get('/api/me/telegram', requireUser, async (req, res) => {
@@ -1546,7 +1861,12 @@ await initStorage()
 await hydrateFromPostgres()
 if (pruneSessions()) save()
 await seedDemo()
+await purgeExpiredDeletedModels()
 await flushRemoteSave()
+const purgeTimer = setInterval(() => {
+  void purgeExpiredDeletedModels().catch((error) => console.error('Очистка удалённых моделей не удалась:', error.message))
+}, 6 * 60 * 60 * 1000)
+purgeTimer.unref?.()
 
 const server = app.listen(PORT, HOST, () => {
   console.log(`JewelCast API: http://${HOST}:${PORT} (storage: ${pgConfigured ? 'postgres' : 'local'})`)
@@ -1562,6 +1882,7 @@ async function shutdown(signal) {
   console.log(`JewelCast: получен ${signal}, завершаю работу`)
   const forceExit = setTimeout(() => process.exit(0), 8000)
   forceExit.unref()
+  clearInterval(purgeTimer)
   for (const map of [modelStreams, ownerModelStreams, userStreams]) {
     for (const key of Array.from(map.keys())) closeStreamSet(map, key)
   }

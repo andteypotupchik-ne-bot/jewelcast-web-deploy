@@ -39,7 +39,7 @@ function resizeAvatar(file) {
 }
 
 export default function ProfileModal({ open, onClose, autoConnectTelegram = false }) {
-  const { user, updateProfile } = useAuth()
+  const { user, updateProfile, logout } = useAuth()
   const [name, setName] = useState('')
   const [avatar, setAvatar] = useState(null)
   const [portfolio, setPortfolio] = useState('')
@@ -56,6 +56,17 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   const [tgError, setTgError] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [emailConfigured, setEmailConfigured] = useState(false)
+  const [verifyBusy, setVerifyBusy] = useState(false)
+  const [verifyMessage, setVerifyMessage] = useState('')
+  const [verifyError, setVerifyError] = useState('')
+  const [exportBusy, setExportBusy] = useState(false)
+  const [exportMessage, setExportMessage] = useState('')
+  const [exportError, setExportError] = useState('')
+  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [deletePassword, setDeletePassword] = useState('')
+  const [deleteBusy, setDeleteBusy] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
   const fileRef = useRef(null)
   const autoLinkedRef = useRef(false)
 
@@ -78,6 +89,21 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     setTgError('')
     setError('')
     setBusy(false)
+    setVerifyBusy(false)
+    setVerifyMessage('')
+    setVerifyError('')
+    setExportBusy(false)
+    setExportMessage('')
+    setExportError('')
+    setDeleteOpen(false)
+    setDeletePassword('')
+    setDeleteBusy(false)
+    setDeleteError('')
+    api.getConfig()
+      .then((data) => {
+        if (alive) setEmailConfigured(Boolean(data?.email?.configured))
+      })
+      .catch(() => {})
     api.getTelegram()
       .then((status) => {
         if (!alive) return
@@ -198,6 +224,60 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       setTgError(err.message || 'Не удалось отправить сообщение')
     } finally {
       setTgBusy(false)
+    }
+  }
+
+  const resendVerification = async () => {
+    setVerifyBusy(true)
+    setVerifyMessage('')
+    setVerifyError('')
+    try {
+      await api.resendVerification()
+      setVerifyMessage(`Письмо с подтверждением отправлено на ${user?.email || 'вашу почту'}`)
+    } catch (err) {
+      setVerifyError(err.message || 'Не удалось отправить письмо')
+    } finally {
+      setVerifyBusy(false)
+    }
+  }
+
+  const exportData = async () => {
+    setExportBusy(true)
+    setExportMessage('')
+    setExportError('')
+    try {
+      const response = await api.exportData()
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `jewelcast-data-${new Date().toISOString().slice(0, 10)}.json`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(url)
+      setExportMessage('Файл с вашими данными скачан')
+    } catch (err) {
+      setExportError(err.message || 'Не удалось подготовить экспорт данных')
+    } finally {
+      setExportBusy(false)
+    }
+  }
+
+  const deleteAccount = async () => {
+    if (!deletePassword) {
+      setDeleteError('Введите пароль для подтверждения')
+      return
+    }
+    setDeleteBusy(true)
+    setDeleteError('')
+    try {
+      await api.deleteAccount(deletePassword)
+      onClose?.()
+      await logout()
+    } catch (err) {
+      setDeleteError(err.message || 'Не удалось удалить аккаунт')
+      setDeleteBusy(false)
     }
   }
 
@@ -401,9 +481,32 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
 
         <div>
           <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">Email</span>
-          <div className="h-11 bg-bg/50 border border-border rounded-lg px-3.5 text-sm text-muted flex items-center">
-            {user?.email || '—'}
+          <div className="min-h-11 bg-bg/50 border border-border rounded-lg px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm text-muted break-all">{user?.email || '—'}</span>
+            {user?.emailVerified ? (
+              <span className="inline-flex items-center gap-1.5 text-[10px] px-2 py-1 rounded-full border border-emerald-400/30 bg-emerald-400/10 text-emerald-300">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                подтверждён
+              </span>
+            ) : emailConfigured ? (
+              <button
+                type="button"
+                onClick={resendVerification}
+                disabled={verifyBusy}
+                className="h-11 desktop:h-8 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-50 inline-flex items-center gap-1.5"
+              >
+                {verifyBusy && <Spinner className="w-3.5 h-3.5" />}
+                Подтвердить email
+              </button>
+            ) : (
+              <span className="text-[10px] text-muted">подтверждение почты не настроено</span>
+            )}
           </div>
+          {!user?.emailVerified && emailConfigured && !verifyMessage && !verifyError && (
+            <div className="text-[10px] text-muted mt-1.5">Подтвердите email, чтобы получать письма и восстанавливать пароль.</div>
+          )}
+          {verifyError && <div className="text-xs text-danger mt-1.5">{verifyError}</div>}
+          {verifyMessage && <div className="text-xs text-emerald-300 mt-1.5">{verifyMessage}</div>}
         </div>
 
         <div className="border-t border-border pt-4 space-y-3">
@@ -480,6 +583,76 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
           </button>
           {pwError && <div className="text-xs text-danger">{pwError}</div>}
           {pwMessage && <div className="text-xs text-emerald-300">{pwMessage}</div>}
+        </div>
+
+        <div className="border-t border-border pt-4 space-y-3">
+          <div className="text-[11px] uppercase tracking-wider text-muted">Данные и аккаунт</div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={exportData}
+              disabled={exportBusy}
+              className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-50 inline-flex items-center gap-2"
+            >
+              {exportBusy && <Spinner className="w-3.5 h-3.5" />}
+              Скачать мои данные
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDeleteOpen((value) => !value)
+                setDeletePassword('')
+                setDeleteError('')
+              }}
+              disabled={deleteBusy}
+              className="h-11 desktop:h-9 px-3 rounded-lg border border-danger/35 text-xs desktop:text-[11px] text-danger hover:bg-danger/10 transition disabled:opacity-50 inline-flex items-center gap-2"
+            >
+              <TrashIcon className="w-3.5 h-3.5" />
+              Удалить аккаунт
+            </button>
+          </div>
+          {exportError && <div className="text-xs text-danger">{exportError}</div>}
+          {exportMessage && <div className="text-xs text-emerald-300">{exportMessage}</div>}
+          {deleteOpen && (
+            <div className="rounded-xl border border-danger/30 bg-danger/[0.06] p-3 space-y-2.5">
+              <div className="text-xs text-text/90 leading-relaxed">
+                Аккаунт, все модели, публичные ссылки, правки и загруженные файлы будут удалены безвозвратно.
+                Скачайте нужные данные заранее.
+              </div>
+              <input
+                type="password"
+                value={deletePassword}
+                onChange={(event) => setDeletePassword(event.target.value)}
+                placeholder="Текущий пароль для подтверждения"
+                autoComplete="current-password"
+                className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-danger/60 transition"
+              />
+              {deleteError && <div className="text-xs text-danger">{deleteError}</div>}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={deleteAccount}
+                  disabled={deleteBusy || !deletePassword}
+                  className="flex-1 min-w-[140px] h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                >
+                  {deleteBusy && <Spinner className="w-4 h-4" />}
+                  Удалить навсегда
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteOpen(false)
+                    setDeletePassword('')
+                    setDeleteError('')
+                  }}
+                  disabled={deleteBusy}
+                  className="h-11 px-4 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40"
+                >
+                  Отмена
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </form>
     </Modal>

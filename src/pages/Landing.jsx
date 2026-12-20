@@ -20,6 +20,8 @@ export default function Landing() {
   const [form, setForm] = useState({ name: '', email: '', password: '' })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [emailConfigured, setEmailConfigured] = useState(false)
   const [telegram, setTelegram] = useState({ configured: false, botUsername: '' })
   const [telegramPrompt, setTelegramPrompt] = useState(false)
 
@@ -27,7 +29,9 @@ export default function Landing() {
     let alive = true
     api.getConfig()
       .then((data) => {
-        if (alive && data?.telegram) setTelegram(data.telegram)
+        if (!alive || !data) return
+        if (data.telegram) setTelegram(data.telegram)
+        setEmailConfigured(Boolean(data.email?.configured))
       })
       .catch(() => {})
     return () => {
@@ -59,8 +63,15 @@ export default function Landing() {
   const submit = async (event) => {
     event.preventDefault()
     setError('')
+    setNotice('')
     setBusy(true)
     try {
+      if (mode === 'forgot') {
+        const data = await api.forgotPassword(form.email)
+        setNotice(data?.message || 'Если аккаунт с таким email существует, мы отправили ссылку для сброса пароля.')
+        setForm({ ...form, password: '' })
+        return
+      }
       if (mode === 'login') {
         await login(form.email, form.password)
       } else {
@@ -72,6 +83,16 @@ export default function Landing() {
     } finally {
       setBusy(false)
     }
+  }
+
+  const openForgot = () => {
+    setError('')
+    setNotice('')
+    if (!emailConfigured) {
+      setNotice('Восстановление пароля по почте пока не настроено на сервере. Если вы вошли в аккаунт, смените пароль в профиле; иначе обратитесь к владельцу сервиса.')
+      return
+    }
+    setMode('forgot')
   }
 
   return (
@@ -117,14 +138,14 @@ export default function Landing() {
               <div className="grid grid-cols-2 text-sm font-semibold">
                 <button
                   type="button"
-                  onClick={() => { setMode('login'); setError('') }}
+                  onClick={() => { setMode('login'); setError(''); setNotice('') }}
                   className={`py-3.5 transition-colors ${mode === 'login' ? 'brand-tab-active bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
                 >
                   Вход
                 </button>
                 <button
                   type="button"
-                  onClick={() => { setMode('register'); setError('') }}
+                  onClick={() => { setMode('register'); setError(''); setNotice('') }}
                   className={`py-3.5 transition-colors ${mode === 'register' ? 'brand-tab-active bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
                 >
                   Регистрация
@@ -151,17 +172,42 @@ export default function Landing() {
                   autoComplete="email"
                   required
                 />
-                <Field
-                  label="Пароль"
-                  type="password"
-                  value={form.password}
-                  onChange={(v) => setForm({ ...form, password: v })}
-                  placeholder={mode === 'register' ? 'Минимум 8 символов' : '••••••'}
-                  minLength={mode === 'register' ? 8 : undefined}
-                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                  required
-                />
+                {mode !== 'forgot' && (
+                  <Field
+                    label="Пароль"
+                    type="password"
+                    value={form.password}
+                    onChange={(v) => setForm({ ...form, password: v })}
+                    placeholder={mode === 'register' ? 'Минимум 8 символов' : '••••••'}
+                    minLength={mode === 'register' ? 8 : undefined}
+                    autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                    required
+                  />
+                )}
 
+                {mode === 'forgot' && (
+                  <p className="text-xs text-muted leading-relaxed">
+                    Укажите email аккаунта — пришлём ссылку для смены пароля. Она действует 30 минут.
+                  </p>
+                )}
+
+                {mode === 'login' && (
+                  <div className="flex justify-end -mt-1">
+                    <button
+                      type="button"
+                      onClick={openForgot}
+                      className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg text-xs text-silver/75 hover:text-silver underline underline-offset-2"
+                    >
+                      Забыли пароль?
+                    </button>
+                  </div>
+                )}
+
+                {notice && (
+                  <div className="text-xs text-silver bg-silver/10 border border-silver/25 rounded-lg px-3 py-2.5 leading-relaxed">
+                    {notice}
+                  </div>
+                )}
                 {error && (
                   <div className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">
                     {error}
@@ -174,8 +220,27 @@ export default function Landing() {
                   className="w-full h-11 rounded-lg bg-silver text-bg font-semibold text-sm hover:opacity-90 transition disabled:opacity-50 flex items-center justify-center gap-2"
                 >
                   {busy && <Spinner className="w-4 h-4" />}
-                  {mode === 'login' ? 'Войти в кабинет' : 'Создать кабинет дизайнера'}
+                  {mode === 'forgot' ? 'Отправить ссылку' : mode === 'login' ? 'Войти в кабинет' : 'Создать кабинет дизайнера'}
                 </button>
+
+                {mode === 'forgot' && (
+                  <button
+                    type="button"
+                    onClick={() => { setMode('login'); setError(''); setNotice('') }}
+                    className="w-full min-h-11 desktop:min-h-0 rounded-lg text-xs text-muted hover:text-silver transition-colors"
+                  >
+                    ← Вернуться ко входу
+                  </button>
+                )}
+
+                {mode === 'register' && (
+                  <p className="text-[11px] text-muted leading-relaxed">
+                    Создавая аккаунт, вы принимаете{' '}
+                    <a href="#/terms" className="text-silver/80 hover:text-silver underline underline-offset-2">условия использования</a>
+                    {' '}и{' '}
+                    <a href="#/privacy" className="text-silver/80 hover:text-silver underline underline-offset-2">политику конфиденциальности</a>.
+                  </p>
+                )}
 
                 <div className="flex items-center justify-between gap-3">
                   <p className="text-[11px] text-muted leading-relaxed">
@@ -186,6 +251,7 @@ export default function Landing() {
                     onClick={() => {
                       setMode('login')
                       setError('')
+                      setNotice('')
                       setForm({ name: '', email: 'demo@jewelcast.local', password: 'jewelcast' })
                     }}
                     className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg inline-flex items-center text-[11px] text-silver/70 hover:text-silver hover:bg-panelLight desktop:hover:bg-transparent underline underline-offset-2 shrink-0"
@@ -232,11 +298,19 @@ export default function Landing() {
           </section>
         </main>
 
-        <footer className="flex items-center justify-between text-[11px] text-muted border-t border-border/60 pt-4">
+        <footer className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-muted border-t border-border/60 pt-4">
           <span>JewelCast, 2026</span>
-          <a href="https://github.com/fhrest/jewelcast-web" className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg inline-flex items-center hover:text-silver transition-colors" target="_blank" rel="noreferrer">
-            GitHub
-          </a>
+          <div className="flex flex-wrap items-center gap-x-2">
+            <a href="#/privacy" className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg inline-flex items-center hover:text-silver transition-colors">
+              Конфиденциальность
+            </a>
+            <a href="#/terms" className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg inline-flex items-center hover:text-silver transition-colors">
+              Условия
+            </a>
+            <a href="https://github.com/fhrest/jewelcast-web" className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg inline-flex items-center hover:text-silver transition-colors" target="_blank" rel="noreferrer">
+              GitHub
+            </a>
+          </div>
         </footer>
       </div>
     </div>

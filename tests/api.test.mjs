@@ -187,6 +187,22 @@ function tinyBinaryStl() {
   return buffer
 }
 
+async function waitForEmailToken(srv, email, kind, timeoutMs = 3000) {
+  const needle = `[email:dev] to=${email} `
+  const pattern = new RegExp(`#/${kind}\\?token=([a-f0-9]{64})`)
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const logs = srv.logs()
+    const idx = logs.lastIndexOf(needle)
+    if (idx >= 0) {
+      const match = logs.slice(idx, idx + 2000).match(pattern)
+      if (match) return match[1]
+    }
+    await new Promise((resolve) => setTimeout(resolve, 30))
+  }
+  return null
+}
+
 test('backend API: auth, security, SSE and public link flow', async (t) => {
   const server = await startServer({ MAX_MODELS_PER_USER: '3' })
   t.after(() => server.stop())
@@ -303,6 +319,155 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
       lastStatus = response.status
     }
     assert.equal(lastStatus, 429)
+  })
+
+  await t.test('email verification and password reset work', async () => {
+    const config = await fetch(`${base}/api/config`).then((response) => response.json())
+    assert.equal(config.email.configured, true)
+    assert.equal(typeof config.supportEmail, 'string')
+
+    // Регистрация отправляет письмо подтверждения (в тестовом режиме — в лог сервера)
+    const verifyClient = createClient(base)
+    const register = await verifyClient.request('/api/auth/register', {
+      method: 'POST',
+      json: { email: 'verify@example.test', name: 'Верифай', password: 'verify-pass-1' },
+    })
+    assert.equal(register.status, 200)
+    assert.equal(register.data.user.emailVerified, false)
+    const verifyToken = await waitForEmailToken(server, 'verify@example.test', 'verify-email')
+    assert.ok(verifyToken)
+
+    const verify = await fetch(`${base}/api/auth/verify-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: verifyToken }),
+    })
+    assert.equal(verify.status, 200)
+    assert.equal((await verifyClient.request('/api/me')).data.user.emailVerified, true)
+    const verifyAgain = await fetch(`${base}/api/auth/verify-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: verifyToken }),
+    })
+    assert.equal(verifyAgain.status, 400)
+    const resendVerified = await verifyClient.request('/api/me/verify-email/resend', { method: 'POST' })
+    assert.equal(resendVerified.status, 200)
+    assert.equal(resendVerified.data.alreadyVerified, true)
+
+    // Сброс пароля: письмо, одноразовый токен, инвалидация старых сессий
+    const resetClient = createClient(base)
+    const resetRegister = await resetClient.request('/api/auth/register', {
+      method: 'POST',
+      json: { email: 'reset@example.test', name: 'Сброс', password: 'reset-old-1' },
+    })
+    assert.equal(resetRegister.status, 200)
+    // ждём письмо подтверждения, чтобы не перепутать его с письмом сброса
+    assert.ok(await waitForEmailToken(server, 'reset@example.test', 'verify-email'))
+
+    const forgotUnknown = await createClient(base).request('/api/auth/forgot-password', {
+      method: 'POST',
+      json: { email: 'nobody@example.test' },
+    })
+    assert.equal(forgotUnknown.status, 200)
+    assert.equal(forgotUnknown.data.ok, true)
+
+    const forgotBad = await createClient(base).request('/api/auth/forgot-password', {
+      method: 'POST',
+      json: { email: 'not-an-email' },
+    })
+    assert.equal(forgotBad.status, 400)
+
+    const forgot = await createClient(base).request('/api/auth/forgot-password', {
+      method: 'POST',
+      json: { email: 'reset@example.test' },
+    })
+    assert.equal(forgot.status, 200)
+    assert.equal(forgot.data.ok, true)
+    const resetToken = await waitForEmailToken(server, 'reset@example.test', 'reset-password')
+    assert.ok(resetToken)
+
+    const badReset = await createClient(base).request('/api/auth/reset-password', {
+      method: 'POST',
+      json: { token: resetToken, password: 'short' },
+    })
+    assert.equal(badReset.status, 400)
+
+    const reset = await createClient(base).request('/api/auth/reset-password', {
+      method: 'POST',
+      json: { token: resetToken, password: 'reset-new-2' },
+    })
+    assert.equal(reset.status, 200)
+    assert.equal(reset.data.user.email, 'reset@example.test')
+    assert.equal(reset.data.user.emailVerified, true)
+    assert.equal((await resetClient.request('/api/me')).data.user, null)
+
+    const reused = await createClient(base).request('/api/auth/reset-password', {
+      method: 'POST',
+      json: { token: resetToken, password: 'reset-new-3' },
+    })
+    assert.equal(reused.status, 400)
+
+    const oldLogin = await createClient(base).request('/api/auth/login', {
+      method: 'POST',
+      json: { email: 'reset@example.test', password: 'reset-old-1' },
+    })
+    assert.equal(oldLogin.status, 401)
+    const newLogin = await createClient(base).request('/api/auth/login', {
+      method: 'POST',
+      json: { email: 'reset@example.test', password: 'reset-new-2' },
+    })
+    assert.equal(newLogin.status, 200)
+  })
+
+  await t.test('account data export and account deletion work', async () => {
+    const client = createClient(base)
+    const register = await client.request('/api/auth/register', {
+      method: 'POST',
+      json: { email: 'delete@example.test', name: 'Удаляемый', password: 'delete-pass-1' },
+    })
+    assert.equal(register.status, 200)
+    const upload = await client.request('/api/models', {
+      method: 'POST',
+      json: { name: 'Модель на удаление', fileName: 'bye.stl', dataBase64: tinyBinaryStl().toString('base64') },
+    })
+    assert.equal(upload.status, 200)
+    const modelId = upload.data.model.id
+    const storedFile = path.join(server.dataDir, 'uploads', `${modelId}.stl`)
+    assert.equal(fs.existsSync(storedFile), true)
+
+    const unauthorizedExport = await fetch(`${base}/api/me/export`)
+    assert.equal(unauthorizedExport.status, 401)
+
+    const exported = await client.request('/api/me/export')
+    assert.equal(exported.status, 200)
+    assert.match(exported.headers.get('content-disposition'), /jewelcast-data-export\.json/)
+    assert.equal(exported.data.user.email, 'delete@example.test')
+    assert.equal(exported.data.models.length, 1)
+    assert.equal(exported.data.models[0].id, modelId)
+    assert.equal(Array.isArray(exported.data.models[0].comments), true)
+    assert.equal(Array.isArray(exported.data.models[0].events), true)
+    for (const secret of ['passwordHash', 'resetTokenHash', 'verifyTokenHash', 'visitorId', '"salt"']) {
+      assert.equal(exported.text.includes(secret), false, `export must not contain ${secret}`)
+    }
+
+    const wrongPassword = await client.request('/api/me', {
+      method: 'DELETE',
+      json: { password: 'wrong-password' },
+    })
+    assert.equal(wrongPassword.status, 400)
+
+    const deleted = await client.request('/api/me', {
+      method: 'DELETE',
+      json: { password: 'delete-pass-1' },
+    })
+    assert.equal(deleted.status, 200)
+    assert.equal(fs.existsSync(storedFile), false)
+    assert.equal((await client.request('/api/me')).data.user, null)
+    const afterLogin = await createClient(base).request('/api/auth/login', {
+      method: 'POST',
+      json: { email: 'delete@example.test', password: 'delete-pass-1' },
+    })
+    assert.equal(afterLogin.status, 401)
   })
 
   const owner = createClient(base)

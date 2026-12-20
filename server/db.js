@@ -165,5 +165,6 @@ export function publicUser(user) {
     portfolio: user.portfolio || '',
     portfolioLink: user.portfolioLink || '',
     createdAt: user.createdAt,
+    emailVerified: Boolean(user.emailVerified),
   }
 }

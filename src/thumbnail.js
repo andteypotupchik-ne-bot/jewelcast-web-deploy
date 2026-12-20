@@ -51,7 +51,8 @@ export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height =
     camera.lookAt(0, 0, 0)
 
     renderer.render(scene, camera)
-    const dataUrl = renderer.domElement.toDataURL('image/png')
+    // WebP заметно легче PNG для состояния в БД; если браузер не умеет WebP, toDataURL вернёт PNG
+    const dataUrl = renderer.domElement.toDataURL('image/webp', 0.82)
 
     geo.dispose()
     mesh.material.dispose()
