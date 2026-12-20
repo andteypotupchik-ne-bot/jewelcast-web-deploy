@@ -7,6 +7,9 @@ export default function DownloadModal({ open, onClose, onConfirm, material, stat
   const [shrink, setShrink] = useState(false)
   const [format, setFormat] = useState('png')
   const [inkSaver, setInkSaver] = useState(false)
+  const [inkHelpHover, setInkHelpHover] = useState(false)
+  const [inkHelpOpen, setInkHelpOpen] = useState(false)
+  const showInkHelp = inkHelpHover || inkHelpOpen
   const isCard = kind === 'card'
 
   useEffect(() => {
@@ -14,6 +17,8 @@ export default function DownloadModal({ open, onClose, onConfirm, material, stat
       setShrink(false)
       setFormat('png')
       setInkSaver(false)
+      setInkHelpHover(false)
+      setInkHelpOpen(false)
     }
   }, [open, kind])
 
@@ -92,37 +97,57 @@ export default function DownloadModal({ open, onClose, onConfirm, material, stat
               </div>
             </div>
 
-            <div className="bg-bg border border-border rounded-xl p-3.5 space-y-2.5">
-              <div className="flex items-start justify-between gap-3">
+            <div className="bg-bg border border-border rounded-xl p-3.5">
+              <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div id="ink-saver-label" className="text-sm text-text font-medium">Режим экономии краски</div>
                   <div className="text-[11px] text-muted mt-0.5">Для печати черновиков и на домашнем принтере</div>
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={inkSaver}
-                  aria-labelledby="ink-saver-label"
-                  onClick={() => setInkSaver((value) => !value)}
-                  className="relative w-12 h-11 shrink-0 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-silver/50"
-                >
-                  <span
-                    className={`absolute left-1 top-1/2 -translate-y-1/2 w-10 h-6 rounded-full border transition-colors ${
-                      inkSaver ? 'bg-silver border-silver' : 'bg-panelLight border-border'
-                    }`}
-                  />
-                  <span
-                    className={`absolute top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-white shadow-sm transition-all ${
-                      inkSaver ? 'left-[22px]' : 'left-[6px]'
-                    }`}
-                  />
-                </button>
-              </div>
-              <div className="flex items-start gap-2 text-[11px] text-muted leading-relaxed bg-panelLight/40 border border-border rounded-lg px-3 py-2">
-                <span className="mt-0.5 w-4 h-4 rounded-full border border-border text-[10px] font-semibold text-silver flex items-center justify-center shrink-0" aria-hidden="true">i</span>
-                <span>
-                  Убирает тёмную шапку, серую подложку и заливку модели: лист остаётся белым, только тонкие контуры, размеры и текст. Данные, паспорт и логотип не меняются — экономится тонер и краска.
-                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  <div className="relative">
+                    <button
+                      type="button"
+                      aria-label="Как работает режим экономии краски"
+                      aria-expanded={showInkHelp}
+                      aria-describedby={showInkHelp ? 'ink-saver-help' : undefined}
+                      onPointerEnter={(event) => { if (event.pointerType === 'mouse') setInkHelpHover(true) }}
+                      onPointerLeave={(event) => { if (event.pointerType === 'mouse') setInkHelpHover(false) }}
+                      onClick={() => setInkHelpOpen((value) => !value)}
+                      className="w-11 h-11 rounded-lg text-muted hover:text-silver focus:outline-none focus-visible:ring-2 focus-visible:ring-silver/50 flex items-center justify-center"
+                    >
+                      <span className="w-6 h-6 rounded-full border border-border text-xs font-bold flex items-center justify-center" aria-hidden="true">?</span>
+                    </button>
+                    {showInkHelp && (
+                      <div
+                        id="ink-saver-help"
+                        role="tooltip"
+                        className="absolute bottom-full right-0 z-40 mb-1 w-[min(280px,calc(100vw-72px))] rounded-xl border border-border bg-panel p-3 text-[11px] leading-relaxed text-muted shadow-2xl animate-fade-in"
+                      >
+                        <div className="text-xs font-semibold text-silver mb-1">Режим экономии краски</div>
+                        Убирает тёмную шапку, серую подложку и заливку модели: лист остаётся белым — только тонкие контуры, размеры и текст. Данные, паспорт и логотип не меняются. Меньше тонера и краски при печати.
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={inkSaver}
+                    aria-labelledby="ink-saver-label"
+                    onClick={() => setInkSaver((value) => !value)}
+                    className="relative w-12 h-11 shrink-0 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-silver/50"
+                  >
+                    <span
+                      className={`absolute left-1 top-1/2 -translate-y-1/2 w-10 h-6 rounded-full border transition-colors ${
+                        inkSaver ? 'bg-silver border-silver' : 'bg-panelLight border-border'
+                      }`}
+                    />
+                    <span
+                      className={`absolute top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-white shadow-sm transition-all ${
+                        inkSaver ? 'left-[22px]' : 'left-[6px]'
+                      }`}
+                    />
+                  </button>
+                </div>
               </div>
             </div>
           </>
