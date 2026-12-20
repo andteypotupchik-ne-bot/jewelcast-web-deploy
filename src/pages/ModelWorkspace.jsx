@@ -36,6 +36,7 @@ export default function ModelWorkspace() {
   const setActiveTool = useStore((s) => s.setActiveTool)
   const setIsExporting = useStore((s) => s.setIsExporting)
   const setExportShrink = useStore((s) => s.setExportShrink)
+  const setExportInkSaver = useStore((s) => s.setExportInkSaver)
   const setExportFormat = useStore((s) => s.setExportFormat)
   const setClippingEnabled = useStore((s) => s.setClippingEnabled)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
@@ -346,7 +347,8 @@ export default function ModelWorkspace() {
     }
   }
 
-  const downloadCard = ({ format = 'png' } = {}) => {
+  const downloadCard = ({ format = 'png', inkSaver = false } = {}) => {
+    setExportInkSaver(Boolean(inkSaver))
     setExportShrink(0)
     setExportFormat(format)
     setIsExporting(true)

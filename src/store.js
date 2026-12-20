@@ -76,6 +76,8 @@ export const useStore = create((set) => ({
   setExportShrink: (val) => set({ exportShrink: val }),
   exportFormat: 'png',
   setExportFormat: (val) => set({ exportFormat: val }),
+  exportInkSaver: false,
+  setExportInkSaver: (val) => set({ exportInkSaver: Boolean(val) }),
     // Модальное окно расчетов
   isCalcOpen: false,
   setIsCalcOpen: (val) => set({ isCalcOpen: val }),

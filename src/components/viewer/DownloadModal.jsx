@@ -6,12 +6,14 @@ import { shrinkFactor, scaledStats } from '../../utils'
 export default function DownloadModal({ open, onClose, onConfirm, material, stats, kind = 'model', busy }) {
   const [shrink, setShrink] = useState(false)
   const [format, setFormat] = useState('png')
+  const [inkSaver, setInkSaver] = useState(false)
   const isCard = kind === 'card'
 
   useEffect(() => {
     if (open) {
       setShrink(false)
       setFormat('png')
+      setInkSaver(false)
     }
   }, [open, kind])
 
@@ -29,7 +31,7 @@ export default function DownloadModal({ open, onClose, onConfirm, material, stat
         <div className="flex gap-2">
           <button
             type="button"
-            onClick={() => onConfirm?.({ shrinkPct: appliedShrink ? material?.shrinkage || 0 : 0, format })}
+            onClick={() => onConfirm?.({ shrinkPct: appliedShrink ? material?.shrinkage || 0 : 0, format, inkSaver: isCard ? inkSaver : false })}
             disabled={busy}
             className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
           >
@@ -65,29 +67,65 @@ export default function DownloadModal({ open, onClose, onConfirm, material, stat
         </div>
 
         {isCard && (
-          <div className="bg-bg border border-border rounded-xl p-3.5">
-            <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Формат файла</div>
-            <div className="grid grid-cols-2 gap-2">
-              {[
-                { id: 'png', label: 'PNG', hint: 'A4, 3508×2480' },
-                { id: 'pdf', label: 'PDF', hint: 'A4, для печати' },
-              ].map((option) => (
-                <button
-                  key={option.id}
-                  type="button"
-                  onClick={() => setFormat(option.id)}
-                  className={`rounded-lg border px-3 py-2 text-left transition-colors ${
-                    format === option.id
-                      ? 'border-silver bg-silver/10 text-white'
-                      : 'border-border text-muted hover:text-silver hover:border-silver/40'
-                  }`}
-                >
-                  <div className="text-xs font-semibold">{option.label}</div>
-                  <div className="text-[10px] text-muted mt-0.5">{option.hint}</div>
-                </button>
-              ))}
+          <>
+            <div className="bg-bg border border-border rounded-xl p-3.5">
+              <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Формат файла</div>
+              <div className="grid grid-cols-2 gap-2">
+                {[
+                  { id: 'png', label: 'PNG', hint: 'A4, 3508×2480' },
+                  { id: 'pdf', label: 'PDF', hint: 'A4, для печати' },
+                ].map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    onClick={() => setFormat(option.id)}
+                    className={`rounded-lg border px-3 py-2 text-left transition-colors ${
+                      format === option.id
+                        ? 'border-silver bg-silver/10 text-white'
+                        : 'border-border text-muted hover:text-silver hover:border-silver/40'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">{option.label}</div>
+                    <div className="text-[10px] text-muted mt-0.5">{option.hint}</div>
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+
+            <div className="bg-bg border border-border rounded-xl p-3.5 space-y-2.5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div id="ink-saver-label" className="text-sm text-text font-medium">Режим экономии краски</div>
+                  <div className="text-[11px] text-muted mt-0.5">Для печати черновиков и на домашнем принтере</div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={inkSaver}
+                  aria-labelledby="ink-saver-label"
+                  onClick={() => setInkSaver((value) => !value)}
+                  className="relative w-12 h-11 shrink-0 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-silver/50"
+                >
+                  <span
+                    className={`absolute left-1 top-1/2 -translate-y-1/2 w-10 h-6 rounded-full border transition-colors ${
+                      inkSaver ? 'bg-silver border-silver' : 'bg-panelLight border-border'
+                    }`}
+                  />
+                  <span
+                    className={`absolute top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-white shadow-sm transition-all ${
+                      inkSaver ? 'left-[22px]' : 'left-[6px]'
+                    }`}
+                  />
+                </button>
+              </div>
+              <div className="flex items-start gap-2 text-[11px] text-muted leading-relaxed bg-panelLight/40 border border-border rounded-lg px-3 py-2">
+                <span className="mt-0.5 w-4 h-4 rounded-full border border-border text-[10px] font-semibold text-silver flex items-center justify-center shrink-0" aria-hidden="true">i</span>
+                <span>
+                  Убирает тёмную шапку, серую подложку и заливку модели: лист остаётся белым, только тонкие контуры, размеры и текст. Данные, паспорт и логотип не меняются — экономится тонер и краска.
+                </span>
+              </div>
+            </div>
+          </>
         )}
 
         {!isCard && (
