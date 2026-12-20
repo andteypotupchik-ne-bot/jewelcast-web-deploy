@@ -4,7 +4,9 @@ import { fileURLToPath } from 'node:url'
 import { isPgReady, loadState, saveState } from './pg.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-export const DATA_DIR = path.join(__dirname, 'data')
+export const DATA_DIR = process.env.JEWELCAST_DATA_DIR
+  ? path.resolve(process.env.JEWELCAST_DATA_DIR)
+  : path.join(__dirname, 'data')
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads')
 const DB_FILE = path.join(DATA_DIR, 'db.json')
 
@@ -26,6 +28,11 @@ function load() {
     }
   } catch (error) {
     console.error('Не удалось прочитать базу, создаю новую:', error.message)
+    try {
+      fs.copyFileSync(DB_FILE, `${DB_FILE}.corrupt-${Date.now()}.bak`)
+    } catch {
+      // не удалось сохранить копию повреждённого файла — продолжаем с пустой базой
+    }
     return structuredClone(EMPTY_DB)
   }
 }
@@ -60,9 +67,15 @@ export async function hydrateFromPostgres() {
 
 let saveTimer = null
 let remoteTimer = null
+let remoteRetryTimer = null
 let remoteQueue = Promise.resolve()
+let remoteDirty = false
 
 export function save() {
+  if (saveTimer) {
+    clearTimeout(saveTimer)
+    saveTimer = null
+  }
   ensureDirs()
   const tmp = `${DB_FILE}.tmp`
   fs.writeFileSync(tmp, JSON.stringify(db, null, 2))
@@ -71,29 +84,70 @@ export function save() {
 }
 
 export function saveSoon() {
-  clearTimeout(saveTimer)
-  saveTimer = setTimeout(save, 150)
+  if (saveTimer) clearTimeout(saveTimer)
+  saveTimer = setTimeout(() => {
+    saveTimer = null
+    save()
+  }, 150)
+}
+
+function takeSnapshot() {
+  return JSON.parse(JSON.stringify(db))
+}
+
+function scheduleRemoteRetry() {
+  if (remoteRetryTimer || !isPgReady()) return
+  remoteRetryTimer = setTimeout(() => {
+    remoteRetryTimer = null
+    if (remoteDirty) void pushLatestToRemote()
+  }, 5000)
+}
+
+function pushLatestToRemote() {
+  if (!isPgReady() || !remoteDirty) return remoteQueue
+  remoteDirty = false
+  const snapshot = takeSnapshot()
+  const task = remoteQueue.then(() => saveState(snapshot))
+  remoteQueue = task.catch((error) => {
+    console.error('Postgres save failed:', error.message)
+    remoteDirty = true
+    scheduleRemoteRetry()
+  })
+  return remoteQueue
 }
 
 function scheduleRemoteSave() {
   if (!isPgReady()) return
-  clearTimeout(remoteTimer)
+  remoteDirty = true
+  // throttle, а не debounce: при непрерывном потоке событий состояние всё равно уходит в Postgres
+  if (remoteTimer || remoteRetryTimer) return
   remoteTimer = setTimeout(() => {
-    const snapshot = JSON.parse(JSON.stringify(db))
-    remoteQueue = remoteQueue
-      .then(() => saveState(snapshot))
-      .catch((error) => console.error('Postgres save failed:', error.message))
+    remoteTimer = null
+    void pushLatestToRemote()
   }, 400)
 }
 
 export async function flushRemoteSave() {
   if (!isPgReady()) return
-  clearTimeout(remoteTimer)
-  const snapshot = JSON.parse(JSON.stringify(db))
-  remoteQueue = remoteQueue
-    .then(() => saveState(snapshot))
-    .catch((error) => console.error('Postgres flush failed:', error.message))
-  await remoteQueue
+  if (remoteTimer) {
+    clearTimeout(remoteTimer)
+    remoteTimer = null
+  }
+  if (remoteRetryTimer) {
+    clearTimeout(remoteRetryTimer)
+    remoteRetryTimer = null
+  }
+  remoteDirty = false
+  const snapshot = takeSnapshot()
+  const task = remoteQueue.then(() => saveState(snapshot))
+  remoteQueue = task.catch(() => {})
+  try {
+    await task
+  } catch (error) {
+    remoteDirty = true
+    scheduleRemoteRetry()
+    throw error
+  }
 }
 
 function safeAvatar(value) {

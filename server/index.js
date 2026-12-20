@@ -4,8 +4,8 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave } from './db.js'
-import { initPostgres } from './pg.js'
-import { saveUploadFile, ensureLocalFile } from './files.js'
+import { initPostgres, isPgReady, pgConfigured, closePool } from './pg.js'
+import { saveUploadFile, ensureLocalFile, deleteUploadFile } from './files.js'
 import { sanitizeVisitorId, sanitizeImageDataUrl, decodeBase64Strict, looksLikeStl } from './validation.js'
 import {
   initTelegram,
@@ -26,13 +26,26 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(__dirname, '..')
 const DIST = path.join(ROOT, 'dist')
 const PORT = Number(process.env.PORT || 3001)
-const HOST = process.env.HOST || '127.0.0.1'
+const isProductionLike = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER) || Boolean(process.env.RENDER_EXTERNAL_URL)
+const HOST = process.env.HOST || (isProductionLike ? '0.0.0.0' : '127.0.0.1')
 const SESSION_COOKIE = 'jc_sid'
 const SESSION_TTL = 1000 * 60 * 60 * 24 * 30
 
+function envNumber(name, fallback) {
+  const value = Number(process.env[name])
+  return Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
+const MAX_COMMENTS_PER_MODEL = Math.floor(envNumber('MAX_COMMENTS_PER_MODEL', 2000))
+const MAX_MODELS_PER_USER = Math.floor(envNumber('MAX_MODELS_PER_USER', 100))
+const MAX_USER_STORAGE_BYTES = Math.floor(envNumber('MAX_USER_STORAGE_MB', 500) * 1024 * 1024)
+
 const app = express()
 app.disable('x-powered-by')
-app.set('trust proxy', process.env.TRUST_PROXY === '1' || process.env.NODE_ENV === 'production' ? 1 : false)
+app.set(
+  'trust proxy',
+  process.env.TRUST_PROXY === '1' || (process.env.TRUST_PROXY !== '0' && isProductionLike) ? 1 : false,
+)
 
 const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
@@ -91,6 +104,7 @@ app.use((req, res, next) => {
 /* ------------------------------- helpers ------------------------------- */
 
 const modelStreams = new Map()
+const ownerModelStreams = new Map()
 const userStreams = new Map()
 const rateBuckets = new Map()
 const DUMMY_PASSWORD_SALT = '00000000000000000000000000000000'
@@ -143,27 +157,42 @@ function sessionKey(token) {
 
 function pruneSessions() {
   const now = Date.now()
+  let removed = 0
   for (const [key, session] of Object.entries(db.sessions)) {
     // Удаляем истёкшие и устаревшие сессии, сохранённые в старом формате (без хеша токена)
     if (!/^[0-9a-f]{64}$/.test(key) || now - new Date(session.createdAt).getTime() > SESSION_TTL) {
       delete db.sessions[key]
+      removed += 1
     }
   }
+  return removed
 }
 
-function attachStream(map, key, req, res) {
+function attachStream(map, key, req, res, options = {}) {
+  const { maxTotal = 200, maxPerIp = 0 } = options
+  const existing = map.get(key)
+  if (existing && existing.size >= maxTotal) return false
+  const ip = String(req.ip || '')
+  if (existing && maxPerIp > 0) {
+    let sameIp = 0
+    for (const client of existing) {
+      if (client.ip === ip) sameIp += 1
+    }
+    if (sameIp >= maxPerIp) return false
+  }
   res.setHeader('Content-Type', 'text/event-stream')
   res.setHeader('Cache-Control', 'no-cache, no-transform')
   res.setHeader('Connection', 'keep-alive')
   res.setHeader('X-Accel-Buffering', 'no')
   res.flushHeaders?.()
   res.write('data: {"kind":"connected"}\n\n')
-  let set = map.get(key)
+  let set = existing
   if (!set) {
     set = new Set()
     map.set(key, set)
   }
-  set.add(res)
+  const client = { res, ip }
+  set.add(client)
   const heartbeat = setInterval(() => {
     try {
       res.write(': ping\n\n')
@@ -171,37 +200,74 @@ function attachStream(map, key, req, res) {
       // соединение уже закрыто
     }
   }, 25_000)
+  let cleaned = false
   const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
     clearInterval(heartbeat)
-    set.delete(res)
-    if (set.size === 0) map.delete(key)
+    set.delete(client)
+    if (set.size === 0 && map.get(key) === set) map.delete(key)
   }
   req.on('close', cleanup)
   req.on('aborted', cleanup)
+  return true
 }
 
 function broadcast(map, key, payload) {
   const set = map.get(key)
   if (!set || set.size === 0) return
   const chunk = `data: ${JSON.stringify(payload)}\n\n`
-  for (const res of set) {
+  for (const client of set) {
+    if (client.res.writableEnded) {
+      set.delete(client)
+      continue
+    }
     try {
-      res.write(chunk)
+      client.res.write(chunk)
     } catch {
-      set.delete(res)
+      set.delete(client)
     }
   }
+  if (set.size === 0 && map.get(key) === set) map.delete(key)
 }
 
-function broadcastModel(model, payload) {
+function closeStreamSet(map, key) {
+  const set = map.get(key)
+  if (!set) return
+  for (const client of set) {
+    try {
+      client.res.end()
+    } catch {
+      // уже закрыто
+    }
+  }
+  set.clear()
+  map.delete(key)
+}
+
+function closeModelStreams(modelId) {
+  if (!modelId) return
+  closeStreamSet(modelStreams, modelId)
+}
+
+function broadcastModel(model, payload, options = {}) {
   if (!model) return
   const data = { ...payload, modelId: model.id, modelName: model.name }
-  broadcast(modelStreams, model.id, data)
+  if (isLinkAlive(model)) {
+    const publicData = options.publicPayload
+      ? { ...options.publicPayload, modelId: model.id, modelName: model.name }
+      : data
+    broadcast(modelStreams, model.id, publicData)
+  } else {
+    // Ссылку отозвали, удалили или у неё истёк срок — закрываем публичные SSE-подписки
+    closeStreamSet(modelStreams, model.id)
+  }
+  broadcast(ownerModelStreams, model.id, data)
   if (model.ownerId) broadcast(userStreams, model.ownerId, data)
 }
 
 function subscribeUser(userId, req, res) {
-  attachStream(userStreams, userId, req, res)
+  return attachStream(userStreams, userId, req, res, { maxTotal: 20 })
 }
 
 /* --------------------------- public link access ------------------------- */
@@ -212,14 +278,14 @@ function isLinkExpired(model) {
   return Number.isFinite(time) && time < Date.now()
 }
 
-function linkPasswordOk(req, model) {
+async function linkPasswordOk(req, model) {
   if (!model?.sharePasswordHash || !model?.sharePasswordSalt) return true
   const password = String(req.headers['x-link-password'] || '')
   if (!password || password.length > 100) return false
   return checkPassword(password, { salt: model.sharePasswordSalt, passwordHash: model.sharePasswordHash })
 }
 
-function checkPublicAccess(req, res, model) {
+async function checkPublicAccess(req, res, model) {
   if (!isLinkAlive(model)) {
     res.status(404).json({
       error: 'not_found',
@@ -238,7 +304,7 @@ function checkPublicAccess(req, res, model) {
     res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток ввода пароля. Попробуйте позже.' })
     return false
   }
-  if (!linkPasswordOk(req, model)) {
+  if (!(await linkPasswordOk(req, model))) {
     recordRateLimitFailure(rateKey, 10 * 60 * 1000)
     res.status(401).json({ error: 'bad_password', message: 'Неверный пароль' })
     return false
@@ -313,22 +379,35 @@ function clearSessionCookie(res) {
   res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${cookieSecureFlag()}`)
 }
 
-function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex')
-  return { salt, hash }
+function scryptAsync(password, salt) {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(String(password), String(salt), 64, (error, derivedKey) => {
+      if (error) reject(error)
+      else resolve(derivedKey)
+    })
+  })
 }
 
-function checkPassword(password, user) {
+async function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+  const derived = await scryptAsync(password, salt)
+  return { salt, hash: derived.toString('hex') }
+}
+
+async function checkPassword(password, user) {
   if (!user?.salt || !user?.passwordHash) return false
-  const { hash } = hashPassword(password, user.salt)
-  const a = Buffer.from(hash, 'hex')
-  const b = Buffer.from(user.passwordHash, 'hex')
-  return a.length === b.length && crypto.timingSafeEqual(a, b)
+  let derived
+  try {
+    derived = await scryptAsync(password, user.salt)
+  } catch {
+    return false
+  }
+  const expected = Buffer.from(String(user.passwordHash), 'hex')
+  return expected.length === derived.length && crypto.timingSafeEqual(expected, derived)
 }
 
-function verifyLoginPassword(password, user) {
+async function verifyLoginPassword(password, user) {
   if (!user) {
-    checkPassword(password, { salt: DUMMY_PASSWORD_SALT, passwordHash: DUMMY_PASSWORD_HASH })
+    await checkPassword(password, { salt: DUMMY_PASSWORD_SALT, passwordHash: DUMMY_PASSWORD_HASH })
     return false
   }
   return checkPassword(password, user)
@@ -491,6 +570,13 @@ function resolvePartId(model, value) {
   return (model.parts || []).some((p) => p.id === partId) ? partId : null
 }
 
+function contentDisposition(fileName, inline = false) {
+  const raw = String(fileName || 'model.stl').replace(/[\r\n"\\]/g, '_').slice(0, 200) || 'model.stl'
+  const ascii = raw.replace(/[^\x20-\x7e]/g, '_')
+  const encoded = encodeURIComponent(raw).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)
+  return `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${encoded}`
+}
+
 function modelCounts(model) {
   const events = model.events || []
   return {
@@ -524,28 +610,36 @@ function ensureVisitor(model, rawVisitorId, userAgent, referrer = '') {
   return visitor
 }
 
-function addEvent(model, visitorId, type, meta = {}) {
+function addEvent(model, visitorId, type, extra = {}) {
   const events = model.events || (model.events = [])
   const event = {
     id: crypto.randomUUID(),
     visitorId: visitorId || null,
     type,
     at: new Date().toISOString(),
-    ...meta,
+    ...extra,
   }
   events.push(event)
   if (events.length > 2000) events.splice(0, events.length - 2000)
-  broadcastModel(model, {
-    kind: 'event',
-    event: {
-      id: event.id,
-      type: event.type,
-      at: event.at,
-      visitorId: event.visitorId,
-      visitorLabel: model.visitors?.[event.visitorId]?.label || (event.visitorId ? 'Гость' : 'Дизайнер'),
-      meta: event.kind || event.shrinkPct ? { kind: event.kind || null, shrinkPct: event.shrinkPct ?? null } : null,
+  const visitorLabel = model.visitors?.[event.visitorId]?.label || (event.visitorId ? 'Гость' : 'Дизайнер')
+  const eventMeta = event.kind || event.shrinkPct ? { kind: event.kind || null, shrinkPct: event.shrinkPct ?? null } : null
+  // Публичным зрителям не отдаём visitorId: это фактически секрет гостя (по нему можно удалять его правки)
+  const publicEvent = { id: event.id, type: event.type, at: event.at, meta: eventMeta }
+  broadcastModel(
+    model,
+    {
+      kind: 'event',
+      event: {
+        id: event.id,
+        type: event.type,
+        at: event.at,
+        visitorId: event.visitorId,
+        visitorLabel,
+        meta: eventMeta,
+      },
     },
-  })
+    { publicPayload: { kind: 'event', event: publicEvent } },
+  )
 }
 
 function findModelByToken(token) {
@@ -601,7 +695,7 @@ function sanitizeStats(stats) {
 
 /* -------------------------------- auth --------------------------------- */
 
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
   const email = normalizeEmail(req.body?.email).slice(0, 254)
   const name = String(req.body?.name || '').trim().slice(0, 60)
   const password = String(req.body?.password || '')
@@ -617,7 +711,11 @@ app.post('/api/auth/register', (req, res) => {
   if (db.users.some((u) => u.email === email)) {
     return res.status(409).json({ error: 'email_taken', message: 'Такой email уже зарегистрирован' })
   }
-  const { salt, hash } = hashPassword(password)
+  const { salt, hash } = await hashPassword(password)
+  // Повторная проверка после await: два параллельных запроса не должны создать дубль email
+  if (db.users.some((u) => u.email === email)) {
+    return res.status(409).json({ error: 'email_taken', message: 'Такой email уже зарегистрирован' })
+  }
   const user = {
     id: crypto.randomUUID(),
     email,
@@ -636,7 +734,7 @@ app.post('/api/auth/register', (req, res) => {
   res.json({ user: publicUser(user) })
 })
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   const email = normalizeEmail(req.body?.email).slice(0, 254)
   const password = String(req.body?.password || '')
   if (
@@ -649,7 +747,7 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(401).json({ error: 'bad_credentials', message: 'Неверный email или пароль' })
   }
   const user = db.users.find((u) => u.email === email)
-  if (!verifyLoginPassword(password, user)) {
+  if (!(await verifyLoginPassword(password, user))) {
     return res.status(401).json({ error: 'bad_credentials', message: 'Неверный email или пароль' })
   }
   const token = createSession(user.id)
@@ -717,13 +815,13 @@ app.patch('/api/me', requireUser, (req, res) => {
   res.json({ user: publicUser(req.user) })
 })
 
-app.post('/api/me/password', requireUser, (req, res) => {
+app.post('/api/me/password', requireUser, async (req, res) => {
   if (!checkRateLimit(`password-change:${req.ip}:${req.user.id}`, 20, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
   }
   const current = String(req.body?.currentPassword || '')
   const next = String(req.body?.newPassword || '')
-  if (!current || current.length > 200 || !checkPassword(current, req.user)) {
+  if (!current || current.length > 200 || !(await checkPassword(current, req.user))) {
     return res.status(400).json({ error: 'bad_current_password', message: 'Неверный текущий пароль' })
   }
   if (next.length < 8) {
@@ -732,7 +830,7 @@ app.post('/api/me/password', requireUser, (req, res) => {
   if (next.length > 200) {
     return res.status(400).json({ error: 'bad_password', message: 'Пароль слишком длинный' })
   }
-  const { salt, hash } = hashPassword(next)
+  const { salt, hash } = await hashPassword(next)
   req.user.salt = salt
   req.user.passwordHash = hash
   // Завершаем остальные сессии пользователя, текущую оставляем
@@ -745,7 +843,9 @@ app.post('/api/me/password', requireUser, (req, res) => {
 })
 
 app.get('/api/stream', requireUser, (req, res) => {
-  subscribeUser(req.user.id, req, res)
+  if (!subscribeUser(req.user.id, req, res)) {
+    return res.status(429).json({ error: 'too_many_streams', message: 'Слишком много открытых подключений. Закройте лишние вкладки.' })
+  }
 })
 
 /* ------------------------------ telegram bot ---------------------------- */
@@ -844,6 +944,14 @@ app.get('/api/models', requireUser, (req, res) => {
 
 app.post('/api/models', requireUser, jsonUpload, async (req, res) => {
   const { name, fileName, dataBase64, thumbnail, stats, meshCheck, smoothing, parts } = req.body || {}
+  const activeModels = db.models.filter((m) => m.ownerId === req.user.id && !m.deletedAt)
+  if (activeModels.length >= MAX_MODELS_PER_USER) {
+    return res.status(409).json({ error: 'too_many_models', message: `Достигнут лимит моделей (макс. ${MAX_MODELS_PER_USER})` })
+  }
+  const usedBytes = activeModels.reduce(
+    (sum, m) => sum + (Number(m.size) || 0) + (m.parts || []).reduce((partSum, p) => partSum + (Number(p.size) || 0), 0),
+    0,
+  )
   const cleanName = String(name || fileName || 'Без названия').trim().slice(0, 160) || 'Без названия'
   const cleanFileName = String(fileName || 'model.stl').replace(/[\\/:*?"<>|]/g, '_').slice(0, 200)
   const decoded = decodeBase64Strict(dataBase64, 150 * 1024 * 1024)
@@ -879,6 +987,13 @@ app.post('/api/models', requireUser, jsonUpload, async (req, res) => {
       return res.status(413).json({ error: 'too_large', message: 'Суммарный размер модели и деталей больше 200 МБ' })
     }
     decodedParts.push({ part, index, buffer: decodedPart.buffer })
+  }
+  if (usedBytes + totalSize > MAX_USER_STORAGE_BYTES) {
+    const limitMb = Math.round(MAX_USER_STORAGE_BYTES / (1024 * 1024))
+    return res.status(413).json({
+      error: 'storage_quota',
+      message: `Недостаточно места в хранилище (лимит ${limitMb} МБ на аккаунт). Удалите старые модели.`,
+    })
   }
 
   const id = crypto.randomUUID()
@@ -987,15 +1102,24 @@ app.patch('/api/models/:id', requireUser, (req, res) => {
 app.get('/api/models/:id/stream', requireUser, (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
-  attachStream(modelStreams, model.id, req, res)
+  if (!attachStream(ownerModelStreams, model.id, req, res, { maxTotal: 20 })) {
+    return res.status(429).json({ error: 'too_many_streams', message: 'Слишком много открытых подключений. Закройте лишние вкладки.' })
+  }
 })
 
-app.delete('/api/models/:id', requireUser, (req, res) => {
+app.delete('/api/models/:id', requireUser, async (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
   model.deletedAt = new Date().toISOString()
   model.shareRevokedAt = model.shareRevokedAt || model.deletedAt
+  const storedFiles = [model.storedName, ...(model.parts || []).map((part) => part.storedName)].filter(Boolean)
   save()
+  closeModelStreams(model.id)
+  closeStreamSet(ownerModelStreams, model.id)
+  const results = await Promise.allSettled(storedFiles.map((storedName) => deleteUploadFile(storedName)))
+  for (const result of results) {
+    if (result.status === 'rejected') console.error('Не удалось удалить файл модели:', result.reason?.message || result.reason)
+  }
   res.json({ ok: true })
 })
 
@@ -1007,7 +1131,7 @@ app.get('/api/models/:id/model', requireUser, async (req, res) => {
   const localFile = await ensureLocalFile(resolved.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing' })
   res.setHeader('Content-Type', 'model/stl')
-  res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(resolved.fileName || 'model.stl')}"`)
+  res.setHeader('Content-Disposition', contentDisposition(resolved.fileName, true))
   res.sendFile(localFile)
 })
 
@@ -1024,7 +1148,7 @@ app.post('/api/models/:id/share', requireUser, (req, res) => {
   res.json({ token: model.shareToken, shareExpiresAt: model.shareExpiresAt || null, shareHasPassword: Boolean(model.sharePasswordHash) })
 })
 
-app.patch('/api/models/:id/share', requireUser, (req, res) => {
+app.patch('/api/models/:id/share', requireUser, async (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
   if (!model.shareToken) return res.status(400).json({ error: 'no_link', message: 'Сначала создайте ссылку' })
@@ -1047,13 +1171,20 @@ app.patch('/api/models/:id/share', requireUser, (req, res) => {
       const password = String(raw)
       if (password.length < 4) return res.status(400).json({ error: 'bad_password', message: 'Пароль на ссылку минимум 4 символа' })
       if (password.length > 100) return res.status(400).json({ error: 'bad_password', message: 'Пароль на ссылку слишком длинный' })
-      const { salt, hash } = hashPassword(password)
+      const { salt, hash } = await hashPassword(password)
       model.sharePasswordSalt = salt
       model.sharePasswordHash = hash
     }
   }
   model.updatedAt = new Date().toISOString()
   save()
+  // Меняем условия доступа — старые публичные SSE-подключения должны переподключиться и провериться заново
+  if (
+    Object.prototype.hasOwnProperty.call(req.body || {}, 'password')
+    || Object.prototype.hasOwnProperty.call(req.body || {}, 'expiresAt')
+  ) {
+    closeModelStreams(model.id)
+  }
   res.json({
     ok: true,
     shareExpiresAt: model.shareExpiresAt || null,
@@ -1066,12 +1197,16 @@ app.post('/api/models/:id/share/revoke', requireUser, (req, res) => {
   if (!model) return res.status(404).json({ error: 'not_found' })
   model.shareRevokedAt = new Date().toISOString()
   save()
+  closeModelStreams(model.id)
   res.json({ ok: true })
 })
 
 app.post('/api/models/:id/comments', requireUser, (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
+  if ((model.comments || []).length >= MAX_COMMENTS_PER_MODEL) {
+    return res.status(409).json({ error: 'too_many_comments', message: 'У модели слишком много правок — удалите старые' })
+  }
   const point = sanitizePoint(req.body?.point)
   const text = String(req.body?.text || '').trim().slice(0, 4000)
   const sketch = sanitizeImageDataUrl(req.body?.sketch, 2_000_000)
@@ -1130,15 +1265,23 @@ app.delete('/api/models/:id/comments/:commentId', requireUser, (req, res) => {
 
 /* ------------------------------- public -------------------------------- */
 
-app.get('/api/public/:token/stream', (req, res) => {
+app.get('/api/public/:token/stream', async (req, res) => {
   const model = findModelByToken(req.params.token)
-  if (!checkPublicAccess(req, res, model)) return
-  attachStream(modelStreams, model.id, req, res)
+  if (!(await checkPublicAccess(req, res, model))) return
+  if (!checkRateLimit(`public-stream:${req.ip}`, 120, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много подключений. Попробуйте позже.' })
+  }
+  if (!attachStream(modelStreams, model.id, req, res, { maxTotal: 500, maxPerIp: 6 })) {
+    return res.status(429).json({ error: 'too_many_streams', message: 'Слишком много открытых подключений. Попробуйте позже.' })
+  }
 })
 
-app.get('/api/public/:token', (req, res) => {
+app.get('/api/public/:token', async (req, res) => {
   const model = findModelByToken(req.params.token)
-  if (!checkPublicAccess(req, res, model)) return
+  if (!(await checkPublicAccess(req, res, model))) return
+  if (!checkRateLimit(`public-meta:${req.ip}`, 600, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
   if (rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
@@ -1182,7 +1325,10 @@ app.get('/api/public/:token', (req, res) => {
 
 app.get('/api/public/:token/model', async (req, res) => {
   const model = findModelByToken(req.params.token)
-  if (!checkPublicAccess(req, res, model)) return
+  if (!(await checkPublicAccess(req, res, model))) return
+  if (!checkRateLimit(`public-file:${req.ip}`, 600, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много скачиваний. Попробуйте позже.' })
+  }
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
   if (rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
@@ -1196,14 +1342,14 @@ app.get('/api/public/:token/model', async (req, res) => {
   const asDownload = req.query.download === '1'
   res.setHeader('Content-Type', 'model/stl')
   if (asDownload) {
-    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(resolved.fileName || 'model.stl')}"`)
+    res.setHeader('Content-Disposition', contentDisposition(resolved.fileName, false))
   }
   res.sendFile(localFile)
 })
 
-app.post('/api/public/:token/events', (req, res) => {
+app.post('/api/public/:token/events', async (req, res) => {
   const model = findModelByToken(req.params.token)
-  if (!checkPublicAccess(req, res, model)) return
+  if (!(await checkPublicAccess(req, res, model))) return
   if (!checkRateLimit(`public-events:${model.id}:${req.ip}`, 400, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много событий. Попробуйте позже.' })
   }
@@ -1224,19 +1370,22 @@ app.post('/api/public/:token/events', (req, res) => {
     shrinkPct,
     kind: req.body?.kind ? String(req.body.kind).slice(0, 40) : null,
   })
-  save()
+  saveSoon()
   res.json({ ok: true })
 })
 
-app.post('/api/public/:token/comments', (req, res) => {
+app.post('/api/public/:token/comments', async (req, res) => {
   const model = findModelByToken(req.params.token)
-  if (!checkPublicAccess(req, res, model)) return
+  if (!(await checkPublicAccess(req, res, model))) return
   if (!checkRateLimit(`public-comment:${req.ip}:${model.id}`, 60, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много правок подряд. Попробуйте позже.' })
   }
   const visitorId = sanitizeVisitorId(req.body?.visitorId)
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
   if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) return res.status(410).json({ error: 'deleted_for_visitor' })
+  if ((model.comments || []).length >= MAX_COMMENTS_PER_MODEL) {
+    return res.status(409).json({ error: 'too_many_comments', message: 'У модели слишком много правок — дизайнер должен разобрать старые' })
+  }
   const point = sanitizePoint(req.body?.point)
   const text = String(req.body?.text || '').trim().slice(0, 4000)
   const sketch = sanitizeImageDataUrl(req.body?.sketch, 2_000_000)
@@ -1269,9 +1418,12 @@ app.post('/api/public/:token/comments', (req, res) => {
   res.json({ comment: publicComment(comment), visitor: visitor ? { label: visitor.label } : null })
 })
 
-app.delete('/api/public/:token/comments/:commentId', (req, res) => {
+app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
   const model = findModelByToken(req.params.token)
-  if (!checkPublicAccess(req, res, model)) return
+  if (!(await checkPublicAccess(req, res, model))) return
+  if (!checkRateLimit(`public-comment-delete:${req.ip}`, 120, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
   const visitorId = sanitizeVisitorId(req.body?.visitorId || req.headers['x-visitor-id'])
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
   if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) return res.status(410).json({ error: 'deleted_for_visitor' })
@@ -1287,9 +1439,12 @@ app.delete('/api/public/:token/comments/:commentId', (req, res) => {
   res.json({ ok: true })
 })
 
-app.post('/api/public/:token/delete', (req, res) => {
+app.post('/api/public/:token/delete', async (req, res) => {
   const model = findModelByToken(req.params.token)
-  if (!checkPublicAccess(req, res, model)) return
+  if (!(await checkPublicAccess(req, res, model))) return
+  if (!checkRateLimit(`public-delete:${req.ip}`, 60, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
   const visitorId = sanitizeVisitorId(req.body?.visitorId || req.headers['x-visitor-id'])
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
   if (!setDeletedFor(model, visitorId)) {
@@ -1334,14 +1489,25 @@ app.get('/api/portfolio/:userId', (req, res) => {
 
 /* ------------------------------ static --------------------------------- */
 
+app.get('/api/health', (req, res) => {
+  res.json({
+    ok: true,
+    storage: pgConfigured ? (isPgReady() ? 'postgres' : 'degraded') : 'local',
+  })
+})
+
 app.use('/api', (req, res) => {
   res.status(404).json({ error: 'not_found' })
 })
 
 if (fs.existsSync(DIST)) {
-  app.use(express.static(DIST))
+  app.use(express.static(DIST, { index: false }))
   app.use((req, res, next) => {
-    if (req.method !== 'GET' || req.path.startsWith('/api')) return next()
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next()
+    if (req.path.startsWith('/api')) return next()
+    // Отсутствующие файлы с расширением (js/css/png/stl/...) должны давать 404, а не HTML приложения
+    if (/\.[A-Za-z0-9]{1,8}$/.test(req.path)) return res.status(404).type('text/plain').send('Not found')
+    res.setHeader('Cache-Control', 'no-cache')
     res.sendFile(path.join(DIST, 'index.html'))
   })
 } else {
@@ -1362,14 +1528,56 @@ app.use((error, req, res, next) => {
   res.status(500).json({ error: 'server_error', message: 'Внутренняя ошибка сервера' })
 })
 
-await initPostgres()
+async function initStorage() {
+  let ok = await initPostgres()
+  if (ok || !pgConfigured) return
+  for (let attempt = 1; attempt <= 4 && !ok; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 1500 * attempt))
+    ok = await initPostgres()
+    if (!ok) console.error(`Postgres: повторная попытка ${attempt}/4 не удалась`)
+  }
+  if (!ok) {
+    console.error('Postgres недоступна при запуске — останавливаю сервер, чтобы не работать с пустой базой')
+    process.exit(1)
+  }
+}
+
+await initStorage()
 await hydrateFromPostgres()
+if (pruneSessions()) save()
 await seedDemo()
 await flushRemoteSave()
 
-app.listen(PORT, HOST, () => {
-  console.log(`JewelCast API: http://${HOST}:${PORT}`)
+const server = app.listen(PORT, HOST, () => {
+  console.log(`JewelCast API: http://${HOST}:${PORT} (storage: ${pgConfigured ? 'postgres' : 'local'})`)
   if (isTelegramConfigured()) {
     void initTelegram().catch((error) => console.error('Telegram init failed:', error.message))
   }
 })
+
+let shuttingDown = false
+async function shutdown(signal) {
+  if (shuttingDown) return
+  shuttingDown = true
+  console.log(`JewelCast: получен ${signal}, завершаю работу`)
+  const forceExit = setTimeout(() => process.exit(0), 8000)
+  forceExit.unref()
+  for (const map of [modelStreams, ownerModelStreams, userStreams]) {
+    for (const key of Array.from(map.keys())) closeStreamSet(map, key)
+  }
+  if (server) server.close()
+  try {
+    save()
+    await flushRemoteSave()
+  } catch (error) {
+    console.error('Финальное сохранение не удалось:', error.message)
+  }
+  try {
+    await closePool()
+  } catch (error) {
+    console.error('Не удалось закрыть пул Postgres:', error.message)
+  }
+  process.exit(0)
+}
+process.on('SIGTERM', () => { void shutdown('SIGTERM') })
+process.on('SIGINT', () => { void shutdown('SIGINT') })

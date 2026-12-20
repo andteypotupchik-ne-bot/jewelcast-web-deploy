@@ -6,7 +6,7 @@ services:
     region: frankfurt
     buildCommand: npm ci && npm run build
     startCommand: npm start
-    healthCheckPath: /api/me
+    healthCheckPath: /api/health
     envVars:
       - key: HOST
         value: 0.0.0.0

@@ -13,6 +13,9 @@ export const pool = pgConfigured
       max: 5,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
+      statement_timeout: 20_000,
+      query_timeout: 20_000,
+      application_name: 'jewelcast',
     })
   : null
 
@@ -89,4 +92,9 @@ export async function deleteRemoteFile(name) {
   if (!pgReady) return false
   await pool.query('delete from jewelcast_files where name = $1', [name])
   return true
+}
+
+export async function closePool() {
+  if (!pool) return
+  await pool.end()
 }

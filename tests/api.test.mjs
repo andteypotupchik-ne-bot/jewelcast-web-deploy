@@ -1,0 +1,510 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import net from 'node:net'
+import { fileURLToPath } from 'node:url'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address()
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+async function waitForHealth(base, child, source) {
+  const deadline = Date.now() + 15_000
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) throw new Error(`Сервер завершился при запуске:\n${source()}`)
+    try {
+      const response = await fetch(`${base}/api/health`)
+      if (response.ok) return
+    } catch {
+      // сервер ещё стартует
+    }
+    await new Promise((resolve) => setTimeout(resolve, 80))
+  }
+  throw new Error(`Сервер не ответил на /api/health:\n${source()}`)
+}
+
+async function startServer(extraEnv = {}) {
+  const port = await freePort()
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jewelcast-test-'))
+  const env = {
+    ...process.env,
+    PORT: String(port),
+    HOST: '127.0.0.1',
+    NODE_ENV: 'test',
+    JEWELCAST_DATA_DIR: dataDir,
+    DATABASE_URL: '',
+    TELEGRAM_BOT_TOKEN: '',
+    TELEGRAM_AUTO_WEBHOOK: 'false',
+    ...extraEnv,
+  }
+  const child = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  let logs = ''
+  child.stdout.on('data', (chunk) => { logs += chunk })
+  child.stderr.on('data', (chunk) => { logs += chunk })
+  const base = `http://127.0.0.1:${port}`
+  await waitForHealth(base, child, () => logs)
+  return {
+    base,
+    dataDir,
+    logs: () => logs,
+    async stop() {
+      if (child.exitCode === null) {
+        const exited = new Promise((resolve) => child.once('exit', resolve))
+        child.kill()
+        await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))])
+      }
+      try {
+        fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+      } catch {
+        // временная папка останется в ОС — не влияет на результат теста
+      }
+    },
+  }
+}
+
+function createClient(base) {
+  let cookie = ''
+  return {
+    get cookie() {
+      return cookie
+    },
+    async request(pathname, options = {}) {
+      const headers = { ...options.headers }
+      if (options.json !== undefined) headers['Content-Type'] = 'application/json'
+      if (cookie) headers.Cookie = cookie
+      if (options.origin) headers.Origin = options.origin
+      const response = await fetch(`${base}${pathname}`, {
+        method: options.method || 'GET',
+        headers,
+        body: options.json !== undefined ? JSON.stringify(options.json) : options.body,
+      })
+      const setCookie = response.headers.getSetCookie ? response.headers.getSetCookie() : []
+      for (const raw of setCookie) {
+        if (!raw.startsWith('jc_sid=')) continue
+        const value = raw.split(';')[0]
+        cookie = value === 'jc_sid=' ? '' : value
+      }
+      const text = await response.text()
+      let data = null
+      try {
+        data = text ? JSON.parse(text) : null
+      } catch {
+        data = null
+      }
+      return { status: response.status, headers: response.headers, setCookie, text, data }
+    },
+  }
+}
+
+async function openSSE(url, headers) {
+  const controller = new AbortController()
+  const response = await fetch(url, { headers, signal: controller.signal })
+  const frames = []
+  const waiters = new Set()
+  const notify = () => {
+    for (const resolve of waiters) resolve()
+    waiters.clear()
+  }
+  const decoder = new TextDecoder()
+  if (response.ok && response.body) {
+    const reader = response.body.getReader()
+    let buffer = ''
+    const pump = (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          let index
+          while ((index = buffer.indexOf('\n\n')) >= 0) {
+            const raw = buffer.slice(0, index)
+            buffer = buffer.slice(index + 2)
+            const line = raw.split('\n').find((item) => item.startsWith('data: '))
+            if (!line) continue
+            try {
+              frames.push(JSON.parse(line.slice(6)))
+            } catch {
+              // некорректный кадр игнорируем
+            }
+            notify()
+          }
+        }
+      } catch {
+        // соединение прервано (abort или закрытие сервером)
+      } finally {
+        frames.push({ __closed: true })
+        notify()
+      }
+    })()
+    void pump
+  } else {
+    frames.push({ __closed: true })
+  }
+  const waitFor = async (predicate, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      const found = frames.find(predicate)
+      if (found) return found
+      await new Promise((resolve) => {
+        waiters.add(resolve)
+        setTimeout(resolve, 50)
+      })
+    }
+    return null
+  }
+  return {
+    response,
+    frames,
+    waitFor,
+    async waitClosed(timeoutMs = 3000) {
+      return Boolean(await waitFor((frame) => frame.__closed, timeoutMs))
+    },
+    close() {
+      controller.abort()
+    },
+  }
+}
+
+const VISITOR_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+const VISITOR_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+const VISITOR_C = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+
+function tinyBinaryStl() {
+  const buffer = Buffer.alloc(84 + 50)
+  buffer.writeUInt32LE(1, 80)
+  return buffer
+}
+
+test('backend API: auth, security, SSE and public link flow', async (t) => {
+  const server = await startServer({ MAX_MODELS_PER_USER: '3' })
+  t.after(() => server.stop())
+  const { base } = server
+
+  await t.test('health, API 404 and security headers work', async () => {
+    const health = await fetch(`${base}/api/health`)
+    assert.equal(health.status, 200)
+    assert.deepEqual(await health.json(), { ok: true, storage: 'local' })
+    assert.match(health.headers.get('content-security-policy'), /default-src 'self'/)
+    assert.equal(health.headers.get('x-frame-options'), 'DENY')
+    assert.equal(health.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(health.headers.get('cache-control'), 'no-store')
+
+    const missing = await fetch(`${base}/api/does-not-exist`)
+    assert.equal(missing.status, 404)
+    assert.equal((await missing.json()).error, 'not_found')
+
+    const unauth = await fetch(`${base}/api/models`)
+    assert.equal(unauth.status, 401)
+    if (fs.existsSync(path.join(ROOT, 'dist', 'index.html'))) {
+      const asset = await fetch(`${base}/missing-asset.js`)
+      assert.equal(asset.status, 404)
+      if (fs.existsSync(path.join(ROOT, 'dist', 'robots.txt'))) {
+        const robots = await fetch(`${base}/robots.txt`)
+        assert.equal(robots.status, 200)
+        assert.match(await robots.text(), /Disallow: \/api\//)
+      }
+    }
+  })
+
+  await t.test('CSRF origin check blocks foreign mutating requests', async () => {
+    const client = createClient(base)
+    const response = await client.request('/api/auth/login', {
+      method: 'POST',
+      origin: 'https://evil.example',
+      json: { email: 'demo@jewelcast.local', password: 'jewelcast' },
+    })
+    assert.equal(response.status, 403)
+    assert.equal(response.data.error, 'bad_origin')
+  })
+
+  await t.test('register, duplicate email, cookies, logout and password rotation', async () => {
+    const first = createClient(base)
+    const register = await first.request('/api/auth/register', {
+      method: 'POST',
+      json: { email: 'Auth.Test@Example.com', name: 'Тест Тестов', password: 'old-password-1' },
+    })
+    assert.equal(register.status, 200)
+    assert.equal(register.data.user.email, 'auth.test@example.com')
+    assert.equal(register.data.user.passwordHash, undefined)
+    const rawCookie = register.setCookie.find((item) => item.startsWith('jc_sid='))
+    assert.ok(rawCookie)
+    assert.match(rawCookie, /HttpOnly/)
+    assert.match(rawCookie, /SameSite=Lax/)
+    assert.match(rawCookie, /Path=\//)
+
+    const duplicate = await createClient(base).request('/api/auth/register', {
+      method: 'POST',
+      json: { email: 'auth.test@example.com', name: 'Дубль', password: 'old-password-1' },
+    })
+    assert.equal(duplicate.status, 409)
+    assert.equal(duplicate.data.error, 'email_taken')
+
+    const me = await first.request('/api/me')
+    assert.equal(me.data.user.name, 'Тест Тестов')
+
+    // Вторая сессия того же пользователя
+    const second = createClient(base)
+    const login = await second.request('/api/auth/login', {
+      method: 'POST',
+      json: { email: 'auth.test@example.com', password: 'old-password-1' },
+    })
+    assert.equal(login.status, 200)
+
+    const wrongCurrent = await second.request('/api/me/password', {
+      method: 'POST',
+      json: { currentPassword: 'wrong-password', newPassword: 'new-password-2' },
+    })
+    assert.equal(wrongCurrent.status, 400)
+
+    const changed = await second.request('/api/me/password', {
+      method: 'POST',
+      json: { currentPassword: 'old-password-1', newPassword: 'new-password-2' },
+    })
+    assert.equal(changed.status, 200)
+    assert.equal((await first.request('/api/me')).data.user, null)
+    assert.equal((await second.request('/api/me')).data.user.email, 'auth.test@example.com')
+
+    const oldLogin = await createClient(base).request('/api/auth/login', {
+      method: 'POST',
+      json: { email: 'auth.test@example.com', password: 'old-password-1' },
+    })
+    assert.equal(oldLogin.status, 401)
+    const newLogin = await createClient(base).request('/api/auth/login', {
+      method: 'POST',
+      json: { email: 'auth.test@example.com', password: 'new-password-2' },
+    })
+    assert.equal(newLogin.status, 200)
+
+    const logout = await second.request('/api/auth/logout', { method: 'POST' })
+    assert.equal(logout.status, 200)
+    assert.equal((await second.request('/api/me')).data.user, null)
+  })
+
+  await t.test('login attempts are rate limited per email and IP', async () => {
+    const client = createClient(base)
+    let lastStatus = 0
+    for (let attempt = 0; attempt < 21; attempt++) {
+      const response = await client.request('/api/auth/login', {
+        method: 'POST',
+        json: { email: 'ratelimit@example.test', password: 'wrong-password' },
+      })
+      lastStatus = response.status
+    }
+    assert.equal(lastStatus, 429)
+  })
+
+  const owner = createClient(base)
+  let modelId = ''
+  let shareToken = ''
+  const ownerLogin = await owner.request('/api/auth/login', {
+    method: 'POST',
+    json: { email: 'demo@jewelcast.local', password: 'jewelcast' },
+  })
+  assert.equal(ownerLogin.status, 200)
+
+  await t.test('upload validation, quotas, share link and SSE do not leak visitorId', async () => {
+    const badUpload = await owner.request('/api/models', {
+      method: 'POST',
+      json: {
+        name: 'Плохой файл',
+        fileName: 'bad.stl',
+        dataBase64: Buffer.from('this is definitely not an stl file').toString('base64'),
+      },
+    })
+    assert.equal(badUpload.status, 400)
+    assert.equal(badUpload.data.error, 'bad_file')
+
+    const upload = await owner.request('/api/models', {
+      method: 'POST',
+      json: {
+        name: 'QA Кольцо',
+        fileName: 'qa ring.stl',
+        dataBase64: tinyBinaryStl().toString('base64'),
+        stats: { volume: 1, polygons: 1, bbox: { x: 1, y: 1, z: 1 } },
+      },
+    })
+    assert.equal(upload.status, 200)
+    modelId = upload.data.model.id
+    assert.equal(fs.existsSync(path.join(server.dataDir, 'uploads', `${modelId}.stl`)), true)
+
+    // Лимит MAX_MODELS_PER_USER=3: у демо-аккаунта уже есть демо-модель
+    const upload2 = await owner.request('/api/models', {
+      method: 'POST',
+      json: { name: 'QA 2', fileName: 'qa2.stl', dataBase64: tinyBinaryStl().toString('base64') },
+    })
+    assert.equal(upload2.status, 200)
+    const upload3 = await owner.request('/api/models', {
+      method: 'POST',
+      json: { name: 'QA 3', fileName: 'qa3.stl', dataBase64: tinyBinaryStl().toString('base64') },
+    })
+    assert.equal(upload3.status, 409)
+    assert.equal(upload3.data.error, 'too_many_models')
+
+    const share = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
+    assert.equal(share.status, 200)
+    shareToken = share.data.token
+    assert.match(shareToken, /^[0-9a-f]{40}$/)
+
+    const meta = await fetch(`${base}/api/public/${shareToken}`, { headers: { 'x-visitor-id': VISITOR_A } })
+    assert.equal(meta.status, 200)
+    const metaBody = await meta.json()
+    assert.equal(metaBody.model.name, 'QA Кольцо')
+    assert.equal(metaBody.model.shareToken, undefined)
+
+    // Публичный SSE и SSE владельца модели
+    const publicStream = await openSSE(`${base}/api/public/${shareToken}/stream`, { 'x-visitor-id': VISITOR_A })
+    assert.equal(publicStream.response.status, 200)
+    assert.ok(await publicStream.waitFor((frame) => frame.kind === 'connected'))
+
+    const ownerStream = await openSSE(`${base}/api/models/${modelId}/stream`, { Cookie: owner.cookie })
+    assert.equal(ownerStream.response.status, 200)
+    assert.ok(await ownerStream.waitFor((frame) => frame.kind === 'connected'))
+
+    const event = await fetch(`${base}/api/public/${shareToken}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-visitor-id': VISITOR_B },
+      body: JSON.stringify({ visitorId: VISITOR_B, type: 'measure', kind: 'probe' }),
+    })
+    assert.equal(event.status, 200)
+
+    const publicEvent = await publicStream.waitFor((frame) => frame.kind === 'event' && frame.event?.type === 'measure')
+    assert.ok(publicEvent)
+    assert.equal(publicEvent.event.visitorId, undefined)
+    assert.equal(Object.hasOwn(publicEvent.event, 'visitorId'), false)
+    assert.equal(JSON.stringify(publicStream.frames).includes(VISITOR_B), false)
+    assert.equal(publicEvent.event.meta.kind, 'probe')
+
+    const ownerEvent = await ownerStream.waitFor((frame) => frame.kind === 'event' && frame.event?.type === 'measure')
+    assert.ok(ownerEvent)
+    assert.equal(ownerEvent.event.visitorId, VISITOR_B)
+    assert.equal(typeof ownerEvent.event.visitorLabel, 'string')
+
+    // Защита паролем закрывает старые публичные SSE и требует заголовок
+    const protect = await owner.request(`/api/models/${modelId}/share`, {
+      method: 'PATCH',
+      json: { password: 'secret-pass' },
+    })
+    assert.equal(protect.status, 200)
+    assert.equal(protect.data.shareHasPassword, true)
+    assert.equal(await publicStream.waitClosed(), true)
+
+    const noPassword = await fetch(`${base}/api/public/${shareToken}`, { headers: { 'x-visitor-id': VISITOR_A } })
+    assert.equal(noPassword.status, 401)
+    assert.equal((await noPassword.json()).error, 'password_required')
+    const wrongPassword = await fetch(`${base}/api/public/${shareToken}`, {
+      headers: { 'x-visitor-id': VISITOR_A, 'x-link-password': 'wrong' },
+    })
+    assert.equal(wrongPassword.status, 401)
+    const withPassword = await fetch(`${base}/api/public/${shareToken}`, {
+      headers: { 'x-visitor-id': VISITOR_A, 'x-link-password': 'secret-pass' },
+    })
+    assert.equal(withPassword.status, 200)
+
+    // Комментарии: чужой гость не может удалить правку
+    const linkHeaders = (visitorId) => ({
+      'Content-Type': 'application/json',
+      'x-visitor-id': visitorId,
+      'x-link-password': 'secret-pass',
+    })
+    const protectedStream = await openSSE(`${base}/api/public/${shareToken}/stream`, {
+      'x-visitor-id': VISITOR_B,
+      'x-link-password': 'secret-pass',
+    })
+    assert.equal(protectedStream.response.status, 200)
+
+    const comment = await fetch(`${base}/api/public/${shareToken}/comments`, {
+      method: 'POST',
+      headers: linkHeaders(VISITOR_B),
+      body: JSON.stringify({ visitorId: VISITOR_B, point: { x: 1, y: 2, z: 3 }, text: 'Правка QA', partId: 'assembly' }),
+    })
+    assert.equal(comment.status, 200)
+    const commentId = (await comment.json()).comment.id
+    const commentEvent = await protectedStream.waitFor((frame) => frame.kind === 'event' && frame.event?.type === 'comment')
+    assert.ok(commentEvent)
+    assert.equal(JSON.stringify(commentEvent).includes(VISITOR_B), false)
+
+    const foreignDelete = await fetch(`${base}/api/public/${shareToken}/comments/${commentId}`, {
+      method: 'DELETE',
+      headers: linkHeaders(VISITOR_C),
+      body: JSON.stringify({ visitorId: VISITOR_C }),
+    })
+    assert.equal(foreignDelete.status, 403)
+
+    const ownDelete = await fetch(`${base}/api/public/${shareToken}/comments/${commentId}`, {
+      method: 'DELETE',
+      headers: linkHeaders(VISITOR_B),
+      body: JSON.stringify({ visitorId: VISITOR_B }),
+    })
+    assert.equal(ownDelete.status, 200)
+
+    // Гость может скрыть ссылку для себя (право на забвение на уровне гостя)
+    const hideForVisitor = await fetch(`${base}/api/public/${shareToken}/delete`, {
+      method: 'POST',
+      headers: linkHeaders(VISITOR_B),
+      body: JSON.stringify({ visitorId: VISITOR_B }),
+    })
+    assert.equal(hideForVisitor.status, 200)
+    const hiddenMeta = await fetch(`${base}/api/public/${shareToken}`, {
+      headers: { 'x-visitor-id': VISITOR_B, 'x-link-password': 'secret-pass' },
+    })
+    assert.equal(hiddenMeta.status, 200)
+    assert.equal((await hiddenMeta.json()).deleted, true)
+    const hiddenModel = await fetch(`${base}/api/public/${shareToken}/model`, {
+      headers: { 'x-visitor-id': VISITOR_B, 'x-link-password': 'secret-pass' },
+    })
+    assert.equal(hiddenModel.status, 410)
+
+    // Защита от перебора пароля ссылки: после 25 неудач (включая одну выше) приходит 429
+    let bruteStatus = 0
+    let rejectedBeforeLimit = 0
+    for (let attempt = 0; attempt < 35; attempt++) {
+      const brute = await fetch(`${base}/api/public/${shareToken}`, {
+        headers: { 'x-visitor-id': VISITOR_A, 'x-link-password': `wrong-${attempt}` },
+      })
+      bruteStatus = brute.status
+      if (bruteStatus === 429) break
+      assert.equal(brute.status, 401)
+      rejectedBeforeLimit += 1
+    }
+    assert.equal(bruteStatus, 429)
+    assert.ok(rejectedBeforeLimit >= 20 && rejectedBeforeLimit <= 25)
+    protectedStream.close()
+
+    // Отзыв ссылки закрывает SSE и блокирует доступ
+    const beforeRevoke = await openSSE(`${base}/api/public/${shareToken}/stream`, {
+      'x-visitor-id': VISITOR_A,
+      'x-link-password': 'secret-pass',
+    })
+    const revoke = await owner.request(`/api/models/${modelId}/share/revoke`, { method: 'POST' })
+    assert.equal(revoke.status, 200)
+    assert.equal(await beforeRevoke.waitClosed(), true)
+    const revokedMeta = await fetch(`${base}/api/public/${shareToken}`, {
+      headers: { 'x-visitor-id': VISITOR_A, 'x-link-password': 'secret-pass' },
+    })
+    assert.equal(revokedMeta.status, 404)
+    publicStream.close()
+    ownerStream.close()
+  })
+
+  await t.test('deleting a model removes its uploaded files', async () => {
+    const storedFile = path.join(server.dataDir, 'uploads', `${modelId}.stl`)
+    assert.equal(fs.existsSync(storedFile), true)
+    const deleted = await owner.request(`/api/models/${modelId}`, { method: 'DELETE' })
+    assert.equal(deleted.status, 200)
+    assert.equal(fs.existsSync(storedFile), false)
+    const missing = await owner.request(`/api/models/${modelId}`)
+    assert.equal(missing.status, 404)
+  })
+})

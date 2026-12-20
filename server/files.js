@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { UPLOAD_DIR } from './db.js'
-import { isPgReady, writeRemoteFile, readRemoteFile } from './pg.js'
+import { isPgReady, writeRemoteFile, readRemoteFile, deleteRemoteFile } from './pg.js'
 
 export function localFilePath(name) {
   const safeName = path.basename(String(name || ''))
@@ -37,5 +37,17 @@ export async function ensureLocalFile(name) {
   } catch (error) {
     console.error('Не удалось скачать файл из Postgres:', error.message)
     return null
+  }
+}
+
+export async function deleteUploadFile(name) {
+  const local = localFilePath(name)
+  try {
+    fs.rmSync(local, { force: true })
+  } catch (error) {
+    console.error('Не удалось удалить локальный файл:', error.message)
+  }
+  if (isPgReady()) {
+    await deleteRemoteFile(name)
   }
 }
