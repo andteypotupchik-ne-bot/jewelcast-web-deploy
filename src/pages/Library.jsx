@@ -11,7 +11,7 @@ import Tutorial from '../components/Tutorial'
 import { Badge, Spinner } from '../components/ui/Bits'
 import {
   UploadIcon, PlusIcon, LinkIcon, TrashIcon, EyeIcon, DownloadIcon, MessageIcon,
-  CubeIcon, LogoutIcon, UserIcon, SearchIcon, ChevronDownIcon, CloseIcon, ClockIcon, TelegramIcon,
+  CubeIcon, LogoutIcon, UserIcon, SearchIcon, ChevronDownIcon, CloseIcon, ClockIcon, TelegramIcon, ShieldIcon,
 } from '../components/ui/icons'
 
 const TOUR_KEY = 'jewelcast_tour_v1'
@@ -415,6 +415,18 @@ export default function Library() {
                 <span className="block text-[10px] text-muted max-w-[140px] truncate">{user?.email}</span>
               </span>
             </button>
+            {user?.isAdmin && (
+              <button
+                type="button"
+                onClick={() => navigate('/admin')}
+                title="Админ-панель"
+                aria-label="Админ-панель"
+                className="h-11 px-3 desktop:h-9 desktop:px-3.5 rounded-xl desktop:rounded-lg border border-silver/40 bg-silver/10 text-silver hover:bg-silver/20 hover:border-silver/70 transition inline-flex items-center justify-center gap-1.5 text-xs font-semibold shrink-0"
+              >
+                <ShieldIcon className="w-4 h-4" />
+                <span className="hidden xs:inline">Админ</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleLogout}

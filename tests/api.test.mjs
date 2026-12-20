@@ -204,7 +204,7 @@ async function waitForEmailToken(srv, email, kind, timeoutMs = 3000) {
 }
 
 test('backend API: auth, security, SSE and public link flow', async (t) => {
-  const server = await startServer({ MAX_MODELS_PER_USER: '3', METRICS_TOKEN: 'test-metrics-token' })
+  const server = await startServer({ MAX_MODELS_PER_USER: '3', METRICS_TOKEN: 'test-metrics-token', ADMIN_EMAILS: 'admin@example.test' })
   t.after(() => server.stop())
   const { base } = server
 
@@ -730,5 +730,158 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(fs.existsSync(storedFile), false)
     const missing = await owner.request(`/api/models/${modelId}`)
     assert.equal(missing.status, 404)
+  })
+
+  await t.test('admin panel: access control, analytics, moderation and audit', async () => {
+    const admin = createClient(base)
+    const adminRegister = await admin.request('/api/auth/register', {
+      method: 'POST',
+      json: { email: 'admin@example.test', name: 'Администратор', password: 'admin-pass-123' },
+    })
+    assert.equal(adminRegister.status, 200)
+    assert.equal(adminRegister.data.user.isAdmin, true)
+
+    const victim = createClient(base)
+    const victimRegister = await victim.request('/api/auth/register', {
+      method: 'POST',
+      json: { email: 'victim@example.test', name: 'Тестовый клиент', password: 'victim-pass-123' },
+    })
+    assert.equal(victimRegister.status, 200)
+    assert.equal(victimRegister.data.user.isAdmin, false)
+
+    // Доступ только для администратора
+    assert.equal((await fetch(`${base}/api/admin/overview`)).status, 401)
+    assert.equal((await victim.request('/api/admin/overview')).status, 403)
+    assert.equal((await victim.request('/api/admin/users')).status, 403)
+    assert.equal((await victim.request('/api/admin/analytics?days=7')).status, 403)
+
+    const overview = await admin.request('/api/admin/overview')
+    assert.equal(overview.status, 200)
+    assert.equal(overview.data.system.storage, 'local')
+    assert.equal(overview.data.system.files, 'local')
+    assert.ok(overview.data.users.total >= 2)
+    assert.ok(overview.data.models.active >= 1)
+    assert.ok(Array.isArray(overview.data.recentUsers))
+    assert.ok(Array.isArray(overview.data.recentModels))
+    for (const secretField of ['passwordHash', 'resetTokenHash', 'verifyTokenHash', 'telegramLinkCode', 'storedName', 'shareToken']) {
+      assert.equal(overview.text.includes(secretField), false, `overview must not expose ${secretField}`)
+    }
+
+    const analytics = await admin.request('/api/admin/analytics?days=7')
+    assert.equal(analytics.status, 200)
+    assert.equal(analytics.data.days, 7)
+    assert.equal(analytics.data.series.length, 7)
+    assert.equal(analytics.data.series[0].weight, undefined)
+    assert.ok(Array.isArray(analytics.data.topModels))
+    assert.ok(Array.isArray(analytics.data.topDesigners))
+    assert.ok(Array.isArray(analytics.data.devices))
+    assert.ok(Array.isArray(analytics.data.referrers))
+    const analyticsFallback = await admin.request('/api/admin/analytics?days=999')
+    assert.equal(analyticsFallback.data.days, 7)
+
+    const users = await admin.request('/api/admin/users?limit=100')
+    assert.equal(users.status, 200)
+    for (const secretField of ['passwordHash', 'resetTokenHash', 'verifyTokenHash', 'telegramChatId']) {
+      assert.equal(users.text.includes(secretField), false, `users must not expose ${secretField}`)
+    }
+    const victimRow = users.data.users.find((user) => user.email === 'victim@example.test')
+    const adminRow = users.data.users.find((user) => user.email === 'admin@example.test')
+    assert.equal(victimRow.isAdmin, false)
+    assert.equal(adminRow.isAdmin, true)
+    assert.ok(victimRow.sessionsCount >= 1)
+    const search = await admin.request('/api/admin/users?q=victim')
+    assert.equal(search.status, 200)
+    assert.ok(search.data.users.every((user) => `${user.email} ${user.name}`.toLowerCase().includes('victim')))
+
+    // Жертва загружает модель и создаёт публичную ссылку
+    const victimUpload = await victim.request('/api/models', {
+      method: 'POST',
+      json: { name: 'Модель для модерации', fileName: 'moderation.stl', dataBase64: tinyBinaryStl().toString('base64') },
+    })
+    assert.equal(victimUpload.status, 200)
+    const moderatedModelId = victimUpload.data.model.id
+    const moderatedFile = path.join(server.dataDir, 'uploads', `${moderatedModelId}.stl`)
+    assert.equal(fs.existsSync(moderatedFile), true)
+    const victimShare = await victim.request(`/api/models/${moderatedModelId}/share`, { method: 'POST' })
+    assert.equal(victimShare.status, 200)
+    const victimToken = victimShare.data.token
+
+    const adminModels = await admin.request(`/api/admin/models?q=${encodeURIComponent('модерации')}`)
+    assert.equal(adminModels.status, 200)
+    assert.equal(adminModels.data.models.length, 1)
+    assert.equal(adminModels.data.models[0].id, moderatedModelId)
+    assert.equal(adminModels.data.models[0].ownerEmail, 'victim@example.test')
+    assert.equal(adminModels.text.includes(victimToken), false)
+    assert.equal(adminModels.text.includes('storedName'), false)
+
+    // Нельзя заблокировать себя
+    const selfBlock = await admin.request(`/api/admin/users/${adminRegister.data.user.id}/block`, {
+      method: 'POST',
+      json: { blocked: true },
+    })
+    assert.equal(selfBlock.status, 400)
+
+    // Блокировка: сессии завершаются, вход запрещён, публичная ссылка не ломается
+    const block = await admin.request(`/api/admin/users/${victimRegister.data.user.id}/block`, {
+      method: 'POST',
+      json: { blocked: true, reason: 'Проверка модерации' },
+    })
+    assert.equal(block.status, 200)
+    assert.equal(block.data.user.blocked, true)
+    assert.ok(block.data.revokedSessions >= 1)
+    assert.equal((await victim.request('/api/me')).data.user, null)
+    const blockedLogin = await createClient(base).request('/api/auth/login', {
+      method: 'POST',
+      json: { email: 'victim@example.test', password: 'victim-pass-123' },
+    })
+    assert.equal(blockedLogin.status, 403)
+    assert.equal(blockedLogin.data.error, 'account_blocked')
+    const publicStillAlive = await fetch(`${base}/api/public/${victimToken}`, { headers: { 'x-visitor-id': VISITOR_A } })
+    assert.equal(publicStillAlive.status, 200)
+
+    const unblock = await admin.request(`/api/admin/users/${victimRegister.data.user.id}/block`, {
+      method: 'POST',
+      json: { blocked: false },
+    })
+    assert.equal(unblock.status, 200)
+    assert.equal(unblock.data.user.blocked, false)
+
+    const victimSecond = createClient(base)
+    const relogin = await victimSecond.request('/api/auth/login', {
+      method: 'POST',
+      json: { email: 'victim@example.test', password: 'victim-pass-123' },
+    })
+    assert.equal(relogin.status, 200)
+    const revoked = await admin.request(`/api/admin/users/${victimRegister.data.user.id}/revoke-sessions`, { method: 'POST' })
+    assert.equal(revoked.status, 200)
+    assert.ok(revoked.data.revokedSessions >= 1)
+    assert.equal((await victimSecond.request('/api/me')).data.user, null)
+
+    // Отзыв публичной ссылки и удаление модели администратором
+    const revokeLink = await admin.request(`/api/admin/models/${moderatedModelId}/revoke-link`, { method: 'POST' })
+    assert.equal(revokeLink.status, 200)
+    const revokedPublic = await fetch(`${base}/api/public/${victimToken}`)
+    assert.equal(revokedPublic.status, 404)
+    const deleteModel = await admin.request(`/api/admin/models/${moderatedModelId}`, { method: 'DELETE' })
+    assert.equal(deleteModel.status, 200)
+    assert.equal(fs.existsSync(moderatedFile), false)
+    const activeModels = await admin.request('/api/admin/models?limit=100')
+    assert.equal(activeModels.data.models.some((model) => model.id === moderatedModelId), false)
+    const allModels = await admin.request('/api/admin/models?limit=100&includeDeleted=1')
+    assert.equal(allModels.data.models.some((model) => model.id === moderatedModelId && model.deletedAt), true)
+
+    // Журнал действий
+
+    const audit = await admin.request('/api/admin/audit')
+    assert.equal(audit.status, 200)
+    const actions = audit.data.entries.map((entry) => entry.action)
+    for (const expected of ['user.block', 'user.unblock', 'user.revoke_sessions', 'model.revoke_link', 'model.delete']) {
+      assert.ok(actions.includes(expected), `audit should contain ${expected}`)
+    }
+    const firstEntry = audit.data.entries[0]
+    assert.equal(firstEntry.adminEmail, 'admin@example.test')
+    assert.equal(typeof firstEntry.at, 'string')
+    assert.equal(audit.text.includes('admin-pass-123'), false)
+    assert.equal(audit.text.includes('victim-pass-123'), false)
   })
 })

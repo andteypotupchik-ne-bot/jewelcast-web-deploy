@@ -3,8 +3,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave } from './db.js'
+import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave, isAdminUser } from './db.js'
 import { initPostgres, isPgReady, pgConfigured, closePool, pingPostgres } from './pg.js'
+import { createAdminRouter } from './admin.js'
 import { saveUploadFile, ensureLocalFile, deleteUploadFile, getFileStorageBackend } from './files.js'
 import { sanitizeVisitorId, sanitizeImageDataUrl, decodeBase64Strict, looksLikeStl, looksLikeStlPrefix } from './validation.js'
 import { isS3Configured, headS3File, getS3FileRange, presignS3Put } from './s3.js'
@@ -409,13 +410,26 @@ function currentSession(req) {
 function currentUser(req) {
   const session = currentSession(req)
   if (!session) return null
-  return db.users.find((u) => u.id === session.userId) || null
+  const user = db.users.find((u) => u.id === session.userId) || null
+  if (user?.blocked) {
+    delete db.sessions[session.token]
+    saveSoon()
+    return null
+  }
+  return user
 }
 
 function requireUser(req, res, next) {
   const user = currentUser(req)
   if (!user) return res.status(401).json({ error: 'unauthorized', message: 'Нужно войти в аккаунт' })
   req.user = user
+  next()
+}
+
+function requireAdmin(req, res, next) {
+  if (!req.user || !isAdminUser(req.user)) {
+    return res.status(403).json({ error: 'admin_required', message: 'Недостаточно прав' })
+  }
   next()
 }
 
@@ -945,6 +959,9 @@ app.post('/api/auth/login', async (req, res) => {
   const user = db.users.find((u) => u.email === email)
   if (!(await verifyLoginPassword(password, user))) {
     return res.status(401).json({ error: 'bad_credentials', message: 'Неверный email или пароль' })
+  }
+  if (user.blocked) {
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором' })
   }
   const token = createSession(user.id)
   setSessionCookie(res, token)
@@ -2067,6 +2084,34 @@ app.get('/api/metrics', (req, res) => {
     memoryRssBytes: process.memoryUsage().rss,
   })
 })
+
+function adminStreamCounts() {
+  return {
+    public: streamClientCount(modelStreams),
+    ownerModels: streamClientCount(ownerModelStreams),
+    users: streamClientCount(userStreams),
+  }
+}
+
+app.use('/api/admin', (req, res, next) => {
+  const user = currentUser(req)
+  if (!user) return res.status(401).json({ error: 'unauthorized', message: 'Нужно войти в аккаунт' })
+  if (!isAdminUser(user)) return res.status(403).json({ error: 'admin_required', message: 'Недостаточно прав' })
+  if (!checkRateLimit(`admin-api:${user.id}`, 120, 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
+  req.user = user
+  next()
+})
+
+app.use('/api/admin', requireAdmin, createAdminRouter({
+  metrics,
+  streamCounts: adminStreamCounts,
+  closeUserStreams: (userId) => closeStreamSet(userStreams, userId),
+  closeOwnerModelStreams: (modelId) => closeStreamSet(ownerModelStreams, modelId),
+  closeModelStreams,
+  checkRateLimit,
+}))
 
 app.use('/api', (req, res) => {
   res.status(404).json({ error: 'not_found' })

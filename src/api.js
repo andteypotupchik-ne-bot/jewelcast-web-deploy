@@ -108,6 +108,34 @@ export const api = {
 
   getPortfolio: (userId) => request(`/api/portfolio/${userId}`),
 
+  adminOverview: () => request('/api/admin/overview'),
+  adminAnalytics: (days) => request(`/api/admin/analytics?days=${encodeURIComponent(days)}`),
+  adminUsers: (params = {}) => {
+    const query = new URLSearchParams()
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== '' && value !== undefined && value !== null) query.set(key, String(value))
+    }
+    return request(`/api/admin/users?${query.toString()}`)
+  },
+  adminModels: (params = {}) => {
+    const query = new URLSearchParams()
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== '' && value !== undefined && value !== null && value !== false) query.set(key, String(value))
+    }
+    return request(`/api/admin/models?${query.toString()}`)
+  },
+  adminAudit: (params = {}) => {
+    const query = new URLSearchParams()
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== '' && value !== undefined && value !== null) query.set(key, String(value))
+    }
+    return request(`/api/admin/audit?${query.toString()}`)
+  },
+  adminBlockUser: (userId, payload) => request(`/api/admin/users/${encodeURIComponent(userId)}/block`, { method: 'POST', body: payload }),
+  adminRevokeSessions: (userId) => request(`/api/admin/users/${encodeURIComponent(userId)}/revoke-sessions`, { method: 'POST' }),
+  adminRevokeModelLink: (modelId) => request(`/api/admin/models/${encodeURIComponent(modelId)}/revoke-link`, { method: 'POST' }),
+  adminDeleteModel: (modelId) => request(`/api/admin/models/${encodeURIComponent(modelId)}`, { method: 'DELETE' }),
+
   publicMeta: (token) => request(`/api/public/${token}`, { headers: visitorHeaders() }),
   publicComment: (token, payload) =>
     request(`/api/public/${token}/comments`, {

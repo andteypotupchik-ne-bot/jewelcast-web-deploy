@@ -9,6 +9,7 @@ import Portfolio from './pages/Portfolio'
 import ResetPassword from './pages/ResetPassword'
 import VerifyEmail from './pages/VerifyEmail'
 import Legal from './pages/Legal'
+import Admin from './pages/Admin'
 import { useStore } from './store'
 import { Spinner } from './components/ui/Bits'
 import ErrorBoundary from './components/ErrorBoundary'
@@ -23,6 +24,19 @@ function RequireAuth({ children }) {
     )
   }
   if (!user) return <Navigate to="/" replace />
+  return children
+}
+
+function RequireAdmin({ children }) {
+  const { user, loading } = useAuth()
+  if (loading) {
+    return (
+      <div className="h-screen flex items-center justify-center bg-bg text-silver">
+        <Spinner className="w-6 h-6" />
+      </div>
+    )
+  }
+  if (!user || !user.isAdmin) return <Navigate to="/" replace />
   return children
 }
 
@@ -59,6 +73,7 @@ export default function App() {
           <Route path="/verify-email" element={<VerifyEmail />} />
           <Route path="/privacy" element={<Legal kind="privacy" />} />
           <Route path="/terms" element={<Legal kind="terms" />} />
+          <Route path="/admin" element={<RequireAdmin><Admin /></RequireAdmin>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
         </ErrorBoundary>

@@ -10,7 +10,7 @@ export const DATA_DIR = process.env.JEWELCAST_DATA_DIR
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads')
 const DB_FILE = path.join(DATA_DIR, 'db.json')
 
-const EMPTY_DB = { users: [], sessions: {}, models: [] }
+const EMPTY_DB = { users: [], sessions: {}, models: [], auditLog: [] }
 
 function ensureDirs() {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true })
@@ -25,6 +25,7 @@ function load() {
       users: parsed.users || [],
       sessions: parsed.sessions || {},
       models: parsed.models || [],
+      auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : [],
     }
   } catch (error) {
     console.error('Не удалось прочитать базу, создаю новую:', error.message)
@@ -44,6 +45,7 @@ function applyState(state) {
   db.users = Array.isArray(state.users) ? state.users : []
   db.sessions = state.sessions && typeof state.sessions === 'object' ? state.sessions : {}
   db.models = Array.isArray(state.models) ? state.models : []
+  db.auditLog = Array.isArray(state.auditLog) ? state.auditLog : []
   return true
 }
 
@@ -155,6 +157,21 @@ function safeAvatar(value) {
   return /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/]+={0,2}$/i.test(value) ? value : null
 }
 
+function adminEmails() {
+  return new Set(
+    String(process.env.ADMIN_EMAILS || '')
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean),
+  )
+}
+
+export function isAdminUser(user) {
+  if (!user) return false
+  if (adminEmails().has(String(user.email || '').toLowerCase())) return true
+  return user.isAdmin === true
+}
+
 export function publicUser(user) {
   if (!user) return null
   return {
@@ -167,5 +184,6 @@ export function publicUser(user) {
     notifyEmail: user.notifyEmail !== false,
     createdAt: user.createdAt,
     emailVerified: Boolean(user.emailVerified),
+    isAdmin: isAdminUser(user),
   }
 }

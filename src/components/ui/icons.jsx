@@ -10,6 +10,12 @@ const base = {
   'aria-hidden': true,
 }
 
+export const ShieldIcon = (props) => (
+  <svg {...base} {...props}>
+    <path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3Z" />
+    <path d="m9 12 2 2 4-4" />
+  </svg>
+)
 export const UploadIcon = (props) => (
   <svg {...base} {...props}>
     <path d="M12 16V4" /><path d="m7 9 5-5 5 5" /><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
