@@ -71,6 +71,8 @@ npm run backup
 npm run backup -- --out backups/run --s3
 # восстановление (перезаписывает текущие данные)
 npm run restore -- backups/jewelcast-ГГГГММДД-ЧЧММСС --yes
+# восстановление из S3/R2 (S3_* должны быть заданы; удобно запускать внутри сети хостинга)
+npm run restore -- --from-s3 backups/jewelcast-ГГГГММДД-ЧЧММСС --yes
 ```
 
 Есть GitHub Actions `backup.yml` (ежедневно в 03:00 UTC): если в секретах репозитория заданы

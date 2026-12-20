@@ -1,22 +1,98 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import pg from 'pg'
+import { S3Client, ListObjectsV2Command, GetObjectCommand } from '@aws-sdk/client-s3'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
-const backupDir = path.resolve(args.find((arg) => !arg.startsWith('--')) || '')
 const confirmed = args.includes('--yes')
+const s3Index = args.indexOf('--from-s3')
+const s3Prefix = s3Index >= 0 ? String(args[s3Index + 1] || '').replace(/^\/+/, '').replace(/\/?$/, '/') : ''
+const flagValues = new Set(s3Index >= 0 ? [args[s3Index + 1]] : [])
+let backupDir = path.resolve(args.find((arg) => !arg.startsWith('--') && !flagValues.has(arg)) || '')
+let tempRestoreDir = null
 
-if (!args.length || backupDir === ROOT || !fs.existsSync(backupDir)) {
+async function downloadBackupFromS3(prefix) {
+  const bucket = String(process.env.S3_BUCKET || '').trim()
+  const accessKeyId = String(process.env.S3_ACCESS_KEY_ID || '').trim()
+  const secretAccessKey = String(process.env.S3_SECRET_ACCESS_KEY || '').trim()
+  if (!bucket || !accessKeyId || !secretAccessKey) {
+    throw new Error('Для --from-s3 задайте S3_BUCKET, S3_ACCESS_KEY_ID и S3_SECRET_ACCESS_KEY')
+  }
+  const endpoint = String(process.env.S3_ENDPOINT || '').trim()
+  const region = String(process.env.S3_REGION || (endpoint ? 'auto' : 'us-east-1')).trim()
+  const forcePathStyle = process.env.S3_FORCE_PATH_STYLE
+    ? process.env.S3_FORCE_PATH_STYLE !== 'false'
+    : Boolean(endpoint)
+  const client = new S3Client({
+    region,
+    credentials: { accessKeyId, secretAccessKey },
+    requestChecksumCalculation: 'WHEN_REQUIRED',
+    responseChecksumValidation: 'WHEN_REQUIRED',
+    ...(endpoint ? { endpoint, forcePathStyle } : {}),
+  })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jewelcast-restore-'))
+  try {
+    let continuationToken
+    let count = 0
+    do {
+      const listed = await client.send(new ListObjectsV2Command({
+        Bucket: bucket,
+        Prefix: prefix,
+        ContinuationToken: continuationToken,
+      }))
+      for (const item of listed.Contents || []) {
+        const key = String(item.Key || '')
+        if (!key || key.endsWith('/')) continue
+        const relative = key.slice(prefix.length)
+        if (!relative || relative.split('/').some((part) => part === '..' || part === '.' || part === '')) continue
+        const target = path.join(dir, relative)
+        fs.mkdirSync(path.dirname(target), { recursive: true })
+        const object = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
+        if (!object.Body) continue
+        const buffer = Buffer.from(await object.Body.transformToByteArray())
+        fs.writeFileSync(target, buffer)
+        count += 1
+      }
+      continuationToken = listed.IsTruncated ? listed.NextContinuationToken : undefined
+    } while (continuationToken)
+    if (count === 0) throw new Error(`В s3://${bucket}/${prefix} не найдено файлов бэкапа`)
+    console.log(`Скачано из S3: ${count} файлов бэкапа`)
+    return dir
+  } catch (error) {
+    fs.rmSync(dir, { recursive: true, force: true })
+    throw error
+  } finally {
+    client.destroy()
+  }
+}
+
+try {
+  if (s3Prefix) {
+    if (s3Prefix === 'undefined/') throw new Error('Укажите префикс бэкапа в S3: --from-s3 backups/<имя>')
+    tempRestoreDir = await downloadBackupFromS3(s3Prefix)
+    backupDir = tempRestoreDir
+    process.on('exit', () => {
+      try {
+        fs.rmSync(tempRestoreDir, { recursive: true, force: true })
+      } catch {
+        // временная папка останется в ОС
+      }
+    })
+  }
+} catch (error) {
+  console.error(error.message)
+  process.exit(1)
+}
+
+if (!args.length || !backupDir || !fs.existsSync(backupDir) || !fs.existsSync(path.join(backupDir, 'manifest.json'))) {
   console.error('Использование: node scripts/restore-db.mjs <папка-бэкапа> --yes')
+  console.error('        или: node scripts/restore-db.mjs --from-s3 backups/<имя> --yes')
   process.exit(1)
 }
 const manifestPath = path.join(backupDir, 'manifest.json')
-if (!fs.existsSync(manifestPath)) {
-  console.error(`В папке нет manifest.json: ${backupDir}`)
-  process.exit(1)
-}
 const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 if (!confirmed) {
   console.error('Восстановление перезапишет текущие данные. Добавьте флаг --yes, чтобы подтвердить.')

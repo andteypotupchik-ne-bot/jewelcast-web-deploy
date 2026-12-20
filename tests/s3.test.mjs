@@ -29,6 +29,14 @@ function startFakeS3() {
     req.on('data', (chunk) => chunks.push(chunk))
     req.on('end', () => {
       const url = new URL(req.url, 'http://127.0.0.1')
+      if (req.method === 'GET' && url.searchParams.has('list-type')) {
+        const prefix = url.searchParams.get('prefix') || ''
+        const keys = [...objects.keys()].filter((name) => name.startsWith(prefix)).sort()
+        const xml = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>test-bucket</Name><Prefix>${prefix}</Prefix><KeyCount>${keys.length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>${keys.map((name) => `<Contents><Key>${name}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"test-etag"</ETag><Size>${objects.get(name).length}</Size></Contents>`).join('')}</ListBucketResult>`
+        res.writeHead(200, { 'Content-Type': 'application/xml', 'Content-Length': String(Buffer.byteLength(xml)) })
+        res.end(xml)
+        return
+      }
       const parts = url.pathname.split('/').filter(Boolean)
       const key = decodeURIComponent(parts.slice(1).join('/'))
       requests.push({ method: req.method, key })
@@ -295,4 +303,27 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
   assert.equal(fake.objects.has(`${backupKeyPrefix}db.json`), true)
   assert.equal(fake.objects.has(`${backupKeyPrefix}manifest.json`), true)
   assert.equal([...fake.objects.keys()].some((key) => key.startsWith(`${backupKeyPrefix}uploads/`)), true)
+
+  // Восстановление локального бэкапа из S3 (--from-s3)
+  const restoreTarget = path.join(dataDir, 'restored-data')
+  const restoreResult = await new Promise((resolve) => {
+    const proc = spawn(
+      process.execPath,
+      ['scripts/restore-db.mjs', '--from-s3', `backups/${path.basename(backupOut)}`, '--yes'],
+      {
+        cwd: ROOT,
+        env: { ...env, JEWELCAST_DATA_DIR: restoreTarget, DATABASE_URL: '' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    )
+    let out = ''
+    let err = ''
+    proc.stdout.on('data', (chunk) => { out += chunk })
+    proc.stderr.on('data', (chunk) => { err += chunk })
+    proc.on('error', (error) => resolve({ status: -1, stdout: out, stderr: String(error) }))
+    proc.on('exit', (code) => resolve({ status: code, stdout: out, stderr: err }))
+  })
+  assert.equal(restoreResult.status, 0, restoreResult.stderr || restoreResult.stdout)
+  assert.equal(fs.existsSync(path.join(restoreTarget, 'db.json')), true)
+  assert.equal(fs.existsSync(path.join(restoreTarget, 'uploads', 'demo-model.stl')), true)
 })
