@@ -391,28 +391,38 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
           </div>
         </div>
 
-        <div className="relative overflow-hidden rounded-2xl border border-[#2AABEE]/25 bg-gradient-to-br from-[#2AABEE]/15 via-panelLight/50 to-transparent p-4 space-y-3">
-          <div className="pointer-events-none absolute -right-10 -top-12 w-32 h-32 rounded-full bg-[#2AABEE]/15 blur-2xl" />
+        <div
+          className={`relative overflow-hidden rounded-2xl border ${
+            tgStatus?.linked
+              ? 'border-border bg-panelLight/35 p-3 space-y-2.5'
+              : 'border-[#2AABEE]/25 bg-gradient-to-br from-[#2AABEE]/15 via-panelLight/50 to-transparent p-4 space-y-3'
+          }`}
+        >
+          {!tgStatus?.linked && (
+            <div className="pointer-events-none absolute -right-10 -top-12 w-32 h-32 rounded-full bg-[#2AABEE]/15 blur-2xl" />
+          )}
           <div className="relative flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
-              <span className="w-8 h-8 rounded-xl bg-[#2AABEE] text-white flex items-center justify-center shadow-[0_4px_14px_rgba(42,171,238,0.35)] shrink-0">
+              <span
+                className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                  tgStatus?.linked
+                    ? 'bg-panelLight border border-border text-muted'
+                    : 'bg-[#2AABEE] text-white shadow-[0_4px_14px_rgba(42,171,238,0.35)]'
+                }`}
+              >
                 <TelegramIcon className="w-4 h-4" />
               </span>
               <div>
                 <div className="text-xs font-semibold text-white">Telegram-уведомления</div>
-                {tgStatus?.configured && (
-                  <div className={`text-[10px] mt-0.5 ${tgStatus.linked ? 'text-emerald-300' : 'text-muted'}`}>
-                    {tgStatus.linked ? 'подключён' : 'пришлём сообщение о новой правке'}
+                {tgStatus?.configured && !tgStatus.linked && (
+                  <div className="text-[10px] mt-0.5 text-muted">
+                    пришлём сообщение о новой правке
                   </div>
                 )}
               </div>
             </div>
             {tgStatus?.configured && (
-              <span className={`inline-flex items-center gap-1.5 text-[10px] px-2 py-1 rounded-full border ${
-                tgStatus.linked
-                  ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
-                  : 'border-border bg-bg/50 text-muted'
-              }`}>
+              <span className="inline-flex items-center gap-1.5 text-[10px] px-2 py-1 rounded-full border border-border bg-bg/50 text-muted">
                 <span className={`w-1.5 h-1.5 rounded-full ${tgStatus.linked ? 'bg-emerald-400' : 'bg-border'}`} />
                 {tgStatus.linked ? 'подключён' : 'не подключён'}
               </span>
@@ -424,11 +434,13 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               Бот не настроен на сервере. Добавьте <code className="text-silver">TELEGRAM_BOT_TOKEN</code> в переменные окружения Northflank.
             </div>
           ) : (
-            <div className="relative space-y-3">
-              <div className="text-[11px] text-muted leading-relaxed">
-                Бот пришлёт уведомление о новой правке клиента. Один аккаунт — один чат с ботом:
-                при подключении нового чата старый отключается.
-              </div>
+            <div className="relative space-y-2.5">
+              {!tgStatus.linked && (
+                <div className="text-[11px] text-muted leading-relaxed">
+                  Бот пришлёт уведомление о новой правке клиента. Один аккаунт — один чат с ботом:
+                  при подключении нового чата старый отключается.
+                </div>
+              )}
 
               {!tgStatus.linked && !tgData && (
                 <button
