@@ -12,9 +12,19 @@ const DEMO_PASSWORD = 'jewelcast'
 
 export async function seedDemo() {
   if (db.users.length > 0) {
+    let changed = false
+    for (const model of db.models) {
+      if (
+        model.name === 'Кольцо «Волна»'
+        && (model.shareToken === 'demo-link' || model.fileName === 'test-model.stl')
+      ) {
+        model.name = 'JewelCast'
+        model.updatedAt = new Date().toISOString()
+        changed = true
+      }
+    }
     const demo = db.models.find((m) => m.shareToken === 'demo-link')
     if (demo) {
-      let changed = false
       if (!demo.thumbnail) {
         demo.thumbnail = '/demo-thumb.png'
         changed = true
@@ -27,8 +37,8 @@ export async function seedDemo() {
         demo.parts = []
         changed = true
       }
-      if (changed) save()
     }
+    if (changed) save()
     return
   }
   const source = path.join(ROOT, 'public', 'test-model.stl')
@@ -55,7 +65,7 @@ export async function seedDemo() {
     id,
     ownerId: user.id,
     ownerName: user.name,
-    name: 'Кольцо «Волна»',
+    name: 'JewelCast',
     fileName: 'test-model.stl',
     storedName,
     size: fs.statSync(source).size,

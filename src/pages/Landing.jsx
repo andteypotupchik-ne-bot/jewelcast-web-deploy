@@ -4,7 +4,7 @@ import { useAuth } from '../AuthContext'
 import { api } from '../api'
 import Logo from '../components/ui/Logo'
 import { Spinner } from '../components/ui/Bits'
-import { EyeIcon, EyeOffIcon, TelegramIcon } from '../components/ui/icons'
+import { EyeIcon, EyeOffIcon } from '../components/ui/icons'
 
 const bullets = [
   'Хранение всех ваших проектов в одном месте',
@@ -22,15 +22,12 @@ export default function Landing() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [emailConfigured, setEmailConfigured] = useState(false)
-  const [telegram, setTelegram] = useState({ configured: false, botUsername: '' })
-  const [telegramPrompt, setTelegramPrompt] = useState(false)
 
   useEffect(() => {
     let alive = true
     api.getConfig()
       .then((data) => {
         if (!alive || !data) return
-        if (data.telegram) setTelegram(data.telegram)
         setEmailConfigured(Boolean(data.email?.configured))
       })
       .catch(() => {})
@@ -47,18 +44,6 @@ export default function Landing() {
     )
   }
   if (user) return <Navigate to="/library" replace />
-
-  const startTelegramConnect = () => {
-    try {
-      sessionStorage.setItem('jc_pending_telegram_connect', String(Date.now()))
-    } catch {
-      // ignore
-    }
-    setTelegramPrompt(true)
-    setError('')
-    setMode('login')
-    requestAnimationFrame(() => document.querySelector('input[autocomplete="email"]')?.focus())
-  }
 
   const submit = async (event) => {
     event.preventDefault()
@@ -266,35 +251,6 @@ export default function Landing() {
               <span className="w-1 h-1 rounded-full bg-muted" />
               STL · вес по металлу · техкарта · усадка
             </div>
-
-            {telegram.configured && telegram.botUsername && (
-              <div className="relative mt-4 overflow-hidden rounded-2xl border border-[#2AABEE]/25 bg-gradient-to-br from-[#2AABEE]/15 via-panel/80 to-transparent p-4 shadow-xl backdrop-blur">
-                <div className="pointer-events-none absolute -right-10 -top-12 w-32 h-32 rounded-full bg-[#2AABEE]/20 blur-2xl" />
-                <div className="relative flex items-center gap-3">
-                  <span className="w-9 h-9 rounded-xl bg-[#2AABEE] text-white flex items-center justify-center shadow-[0_4px_14px_rgba(42,171,238,0.35)] shrink-0">
-                    <TelegramIcon className="w-5 h-5" />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-white">Уведомления в Telegram</div>
-                    <div className="text-[10px] text-muted mt-0.5">Новые правки клиентов — сразу в @{telegram.botUsername}</div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={startTelegramConnect}
-                  className="brand-telegram group relative mt-3 w-full h-11 rounded-xl bg-gradient-to-r from-[#2AABEE] to-[#229ED9] text-white text-sm font-semibold shadow-[0_8px_24px_rgba(42,171,238,0.30)] hover:brightness-110 active:scale-[0.99] transition-all inline-flex items-center justify-center gap-2"
-                >
-                  <TelegramIcon className="w-5 h-5" />
-                  Подключить Telegram
-                  <span className="ml-0.5 text-white/80 group-hover:translate-x-0.5 transition-transform">→</span>
-                </button>
-                <div className={`relative mt-2 text-[10px] text-center leading-relaxed ${telegramPrompt ? 'text-[#7ED0F7]' : 'text-muted'}`}>
-                  {telegramPrompt
-                    ? 'Войдите или создайте кабинет — сразу откроем подключение Telegram'
-                    : `Бот @${telegram.botUsername}: уведомления о новых правках клиентов`}
-                </div>
-              </div>
-            )}
           </section>
         </main>
 

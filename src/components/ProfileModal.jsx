@@ -482,7 +482,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                     type="button"
                     onClick={testTelegram}
                     disabled={tgBusy}
-                    className="flex-1 min-w-[150px] h-11 desktop:h-9 px-3 rounded-xl bg-[#2AABEE]/15 border border-[#2AABEE]/35 text-xs desktop:text-[11px] font-semibold text-[#7ED0F7] hover:bg-[#2AABEE]/25 transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                    className="flex-1 min-w-[150px] h-11 desktop:h-9 px-3 rounded-xl bg-panelLight/60 border border-border text-xs desktop:text-[11px] font-semibold text-silver hover:border-silver/50 hover:text-white transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
                   >
                     {tgBusy ? <Spinner className="w-3.5 h-3.5" /> : <TelegramIcon className="w-4 h-4" />}
                     Проверить уведомление

@@ -109,6 +109,26 @@ export default function Library() {
   const [unread, setUnread] = useState(0)
   const [notifOpen, setNotifOpen] = useState(false)
   const [liveToast, setLiveToast] = useState('')
+  const [tgLinked, setTgLinked] = useState(false)
+
+  const refreshTelegramStatus = useCallback(() => {
+    api.getTelegram()
+      .then((status) => setTgLinked(Boolean(status?.linked)))
+      .catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    refreshTelegramStatus()
+    const onFocus = () => refreshTelegramStatus()
+    window.addEventListener('focus', onFocus)
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') refreshTelegramStatus()
+    }, 30000)
+    return () => {
+      window.removeEventListener('focus', onFocus)
+      clearInterval(timer)
+    }
+  }, [refreshTelegramStatus])
 
   const load = useCallback(async () => {
     try {
@@ -368,9 +388,13 @@ export default function Library() {
               type="button"
               data-tour="telegram"
               onClick={() => openProfile(true)}
-              title="Telegram-уведомления"
-              aria-label="Telegram-уведомления"
-              className="w-11 h-11 desktop:w-9 desktop:h-9 rounded-xl desktop:rounded-lg border border-[#2AABEE]/35 bg-[#2AABEE]/15 text-[#7ED0F7] hover:bg-[#2AABEE]/25 hover:border-[#2AABEE]/60 transition flex items-center justify-center shadow-[0_4px_14px_rgba(42,171,238,0.15)] max-[359px]:hidden"
+              title={tgLinked ? 'Telegram подключён' : 'Telegram-уведомления'}
+              aria-label={tgLinked ? 'Telegram подключён' : 'Telegram-уведомления'}
+              className={`w-11 h-11 desktop:w-9 desktop:h-9 rounded-xl desktop:rounded-lg border transition flex items-center justify-center max-[359px]:hidden ${
+                tgLinked
+                  ? 'border-border bg-panelLight/60 text-muted hover:text-silver hover:border-silver/40'
+                  : 'border-[#2AABEE]/35 bg-[#2AABEE]/15 text-[#7ED0F7] hover:bg-[#2AABEE]/25 hover:border-[#2AABEE]/60 shadow-[0_4px_14px_rgba(42,171,238,0.15)]'
+              }`}
             >
               <TelegramIcon className="w-4 h-4" />
             </button>
@@ -687,7 +711,11 @@ export default function Library() {
       <ProfileModal
         open={profileOpen}
         autoConnectTelegram={profileAutoConnect}
-        onClose={() => { setProfileOpen(false); setProfileAutoConnect(false) }}
+        onClose={() => {
+          setProfileOpen(false)
+          setProfileAutoConnect(false)
+          refreshTelegramStatus()
+        }}
       />
       <Tutorial open={tourOpen} steps={TOUR_STEPS} onClose={closeTour} onAction={handleTourAction} />
       <ShareModal
