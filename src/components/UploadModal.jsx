@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import Modal from './ui/Modal'
 import { Spinner } from './ui/Bits'
 import { api } from '../api'
-import { prepareModelUpload } from '../upload'
+import { prepareModelUpload, fileToBase64 } from '../upload'
 import { UploadIcon, PlusIcon, TrashIcon } from './ui/icons'
 
 export default function UploadModal({ open, onClose, onUploaded }) {
@@ -13,6 +13,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
   const [phase, setPhase] = useState('')
   const [error, setError] = useState('')
   const [dragging, setDragging] = useState(false)
+  const [directUpload, setDirectUpload] = useState(false)
   const mainInputRef = useRef(null)
   const partsInputRef = useRef(null)
 
@@ -25,6 +26,19 @@ export default function UploadModal({ open, onClose, onUploaded }) {
       setPhase('')
       setError('')
       setDragging(false)
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return undefined
+    let alive = true
+    api.getConfig()
+      .then((data) => {
+        if (alive) setDirectUpload(Boolean(data?.uploads?.direct))
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
     }
   }, [open])
 
@@ -57,7 +71,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
         added.push({
           name: data.name,
           fileName: data.fileName,
-          dataBase64: data.dataBase64,
+          file: data.file,
           stats: data.stats,
           meshCheck: data.meshCheck,
         })
@@ -76,14 +90,61 @@ export default function UploadModal({ open, onClose, onUploaded }) {
     setPhase(parts.length ? 'Загружаем сборку и детали…' : 'Загружаем модель в библиотеку…')
     setError('')
     try {
-      const payload = {
-        name: prepared.name,
-        fileName: prepared.fileName,
-        dataBase64: prepared.dataBase64,
-        thumbnail: prepared.thumbnail,
-        stats: prepared.stats,
-        meshCheck: prepared.meshCheck,
-        parts,
+      let payload
+      if (directUpload) {
+        const uploadDirectFile = async (file, fileName) => {
+          setPhase(`Загружаем ${fileName} в хранилище…`)
+          const presigned = await api.presignUpload({ fileName, size: file.size })
+          const response = await fetch(presigned.uploadUrl, {
+            method: presigned.method || 'PUT',
+            headers: presigned.headers || { 'Content-Type': 'model/stl' },
+            body: file,
+          })
+          if (!response.ok) throw new Error(`Не удалось загрузить ${fileName} в хранилище (${response.status})`)
+          return presigned.key
+        }
+        const directKey = await uploadDirectFile(prepared.file, prepared.fileName)
+        const directParts = []
+        for (const part of parts) {
+          const storedKey = await uploadDirectFile(part.file, part.fileName)
+          directParts.push({
+            name: part.name,
+            fileName: part.fileName,
+            storedKey,
+            stats: part.stats,
+            meshCheck: part.meshCheck,
+          })
+        }
+        payload = {
+          name: prepared.name,
+          fileName: prepared.fileName,
+          directKey,
+          thumbnail: prepared.thumbnail,
+          stats: prepared.stats,
+          meshCheck: prepared.meshCheck,
+          parts: directParts,
+        }
+      } else {
+        setPhase('Кодируем файлы…')
+        const partsPayload = []
+        for (const part of parts) {
+          partsPayload.push({
+            name: part.name,
+            fileName: part.fileName,
+            dataBase64: await fileToBase64(part.file),
+            stats: part.stats,
+            meshCheck: part.meshCheck,
+          })
+        }
+        payload = {
+          name: prepared.name,
+          fileName: prepared.fileName,
+          dataBase64: await fileToBase64(prepared.file),
+          thumbnail: prepared.thumbnail,
+          stats: prepared.stats,
+          meshCheck: prepared.meshCheck,
+          parts: partsPayload,
+        }
       }
       const data = await api.uploadModel(payload)
       onUploaded?.(data.model)

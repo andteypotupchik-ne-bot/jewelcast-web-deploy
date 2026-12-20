@@ -98,3 +98,21 @@ export async function closePool() {
   if (!pool) return
   await pool.end()
 }
+
+export async function pingPostgres(timeoutMs = 2000) {
+  if (!pool || !pgReady) return false
+  let timer = null
+  try {
+    await Promise.race([
+      pool.query('select 1'),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('pg_ping_timeout')), timeoutMs)
+      }),
+    ])
+    return true
+  } catch {
+    return false
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}

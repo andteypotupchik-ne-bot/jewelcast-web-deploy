@@ -5,6 +5,7 @@ import {
   sanitizeImageDataUrl,
   decodeBase64Strict,
   looksLikeStl,
+  looksLikeStlPrefix,
 } from '../server/validation.js'
 
 test('visitor id rejects prototype-pollution keys and invalid formats', () => {
@@ -42,4 +43,10 @@ test('STL detection accepts binary and ASCII, rejects arbitrary payload', () => 
   assert.equal(looksLikeStl(ascii), true)
   assert.equal(looksLikeStl(Buffer.from('<html><script>alert(1)</script></html>')), false)
   assert.equal(looksLikeStl(Buffer.alloc(0)), false)
+  assert.equal(looksLikeStlPrefix(ascii.subarray(0, 30), ascii.length), true)
+  assert.equal(looksLikeStlPrefix(binary.subarray(0, 100), binary.length), true)
+  assert.equal(looksLikeStlPrefix(binary.subarray(0, 100), 100), false)
+  assert.equal(looksLikeStlPrefix(Buffer.from('hello'), 100), false)
+  assert.equal(looksLikeStlPrefix(binary.subarray(0, 100), Number.NaN), false)
+  assert.equal(looksLikeStlPrefix(Buffer.alloc(0), 100), false)
 })

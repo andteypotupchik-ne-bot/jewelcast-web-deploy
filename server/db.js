@@ -164,6 +164,7 @@ export function publicUser(user) {
     avatar: safeAvatar(user.avatar),
     portfolio: user.portfolio || '',
     portfolioLink: user.portfolioLink || '',
+    notifyEmail: user.notifyEmail !== false,
     createdAt: user.createdAt,
     emailVerified: Boolean(user.emailVerified),
   }

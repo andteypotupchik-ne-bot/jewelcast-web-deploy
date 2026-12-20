@@ -44,6 +44,14 @@
 - **Бэкапы**: скрипты `scripts/backup-db.mjs` и `scripts/restore-db.mjs` (Postgres и локальный режим).
 - **CI**: GitHub Actions с lint, тестами, сборкой и `npm audit`; Dependabot для npm и actions.
 
+## Обновление 20.12.2026 (третий заход)
+
+- **S3/R2-бэкенд файлов** с fallback на Postgres и сквозным тестом на фейковом S3.
+- **Письма о новых правках** с настройкой `notifyEmail` в профиле.
+- **Наблюдаемость**: опциональный Sentry, `X-Request-Id`, `/api/metrics` по `METRICS_TOKEN`, проверка БД в `/api/health`.
+- **Дедупликация событий аналитики** на сервере и пометка об оценочном характере статистики.
+- **Бэкапы в S3** (`npm run backup -- --s3`) и workflow `backup.yml`; Dockerfile/compose для переезда.
+
 ## Остаточные риски
 
 - Демо-аккаунт `demo@jewelcast.local / jewelcast` намеренно публичный для демо; не используйте его для реальных данных.

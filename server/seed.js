@@ -43,6 +43,7 @@ export async function seedDemo() {
     salt,
     passwordHash,
     emailVerified: true,
+    notifyEmail: false,
     createdAt: new Date().toISOString(),
   }
   db.users.push(user)

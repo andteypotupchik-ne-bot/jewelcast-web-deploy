@@ -265,6 +265,9 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
           </div>
         </div>
       )}
+      <div className="px-3 py-2.5 mt-2 border-t border-border/60 text-[10px] text-muted/80 leading-relaxed">
+        Просмотры, скачивания и гости — оценочная статистика: события приходят из браузера клиента и могут быть неточными.
+      </div>
     </div>
   )
 }

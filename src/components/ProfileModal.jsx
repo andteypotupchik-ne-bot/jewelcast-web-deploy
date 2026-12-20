@@ -57,6 +57,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [emailConfigured, setEmailConfigured] = useState(false)
+  const [notifyEmail, setNotifyEmail] = useState(true)
   const [verifyBusy, setVerifyBusy] = useState(false)
   const [verifyMessage, setVerifyMessage] = useState('')
   const [verifyError, setVerifyError] = useState('')
@@ -89,6 +90,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     setTgError('')
     setError('')
     setBusy(false)
+    setNotifyEmail(user?.notifyEmail !== false)
     setVerifyBusy(false)
     setVerifyMessage('')
     setVerifyError('')
@@ -153,7 +155,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     try {
       let link = portfolioLink.trim()
       if (link && !/^https?:\/\//i.test(link)) link = `https://${link}`
-      await updateProfile({ name: cleanName, avatar, portfolio, portfolioLink: link })
+      await updateProfile({ name: cleanName, avatar, portfolio, portfolioLink: link, notifyEmail })
       onClose?.()
     } catch (err) {
       setError(err.message || 'Не удалось сохранить профиль')
@@ -507,6 +509,24 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
           )}
           {verifyError && <div className="text-xs text-danger mt-1.5">{verifyError}</div>}
           {verifyMessage && <div className="text-xs text-emerald-300 mt-1.5">{verifyMessage}</div>}
+          {emailConfigured && (
+            <>
+              <label className="mt-2 flex items-center gap-3 min-h-11 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={notifyEmail}
+                  onChange={(event) => setNotifyEmail(event.target.checked)}
+                  className="w-5 h-5 accent-silver shrink-0"
+                />
+                <span className="text-xs text-text/85 leading-snug">Присылать письма о новых правках клиентов</span>
+              </label>
+              {notifyEmail && !user?.emailVerified && (
+                <div className="text-[10px] text-amber-300/80 leading-relaxed">
+                  Письма начнут приходить после подтверждения email.
+                </div>
+              )}
+            </>
+          )}
         </div>
 
         <div className="border-t border-border pt-4 space-y-3">

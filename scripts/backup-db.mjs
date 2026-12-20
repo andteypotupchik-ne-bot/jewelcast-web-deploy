@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import pg from 'pg'
+import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
@@ -83,4 +84,55 @@ if (connectionString) {
   )
   console.log(`Локальный бэкап сохранён: ${outDir}`)
   console.log(`Файлов: ${fileCount}`)
+}
+
+async function uploadBackupToS3(dir) {
+  const bucket = String(process.env.S3_BUCKET || '').trim()
+  const accessKeyId = String(process.env.S3_ACCESS_KEY_ID || '').trim()
+  const secretAccessKey = String(process.env.S3_SECRET_ACCESS_KEY || '').trim()
+  if (!bucket || !accessKeyId || !secretAccessKey) {
+    throw new Error('Для --s3 задайте S3_BUCKET, S3_ACCESS_KEY_ID и S3_SECRET_ACCESS_KEY')
+  }
+  const endpoint = String(process.env.S3_ENDPOINT || '').trim()
+  const region = String(process.env.S3_REGION || (endpoint ? 'auto' : 'us-east-1')).trim()
+  const forcePathStyle = process.env.S3_FORCE_PATH_STYLE
+    ? process.env.S3_FORCE_PATH_STYLE !== 'false'
+    : Boolean(endpoint)
+  const prefix = String(process.env.BACKUP_S3_PREFIX || 'backups/').replace(/^\/+/, '').replace(/\/?$/, '/')
+  const runPrefix = `${prefix}${path.basename(dir)}/`
+  const client = new S3Client({
+    region,
+    credentials: { accessKeyId, secretAccessKey },
+    requestChecksumCalculation: 'WHEN_REQUIRED',
+    responseChecksumValidation: 'WHEN_REQUIRED',
+    ...(endpoint ? { endpoint, forcePathStyle } : {}),
+  })
+  let uploaded = 0
+  async function walk(currentDir, relative = '') {
+    for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+      const fullPath = path.join(currentDir, entry.name)
+      const relPath = relative ? `${relative}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        await walk(fullPath, relPath)
+        continue
+      }
+      await client.send(new PutObjectCommand({
+        Bucket: bucket,
+        Key: `${runPrefix}${relPath}`,
+        Body: fs.readFileSync(fullPath),
+        ContentType: entry.name.endsWith('.json') ? 'application/json' : 'application/octet-stream',
+      }))
+      uploaded += 1
+    }
+  }
+  try {
+    await walk(dir)
+    console.log(`Бэкап загружен в S3: s3://${bucket}/${runPrefix} (${uploaded} файлов)`)
+  } finally {
+    client.destroy()
+  }
+}
+
+if (args.includes('--s3')) {
+  await uploadBackupToS3(outDir)
 }

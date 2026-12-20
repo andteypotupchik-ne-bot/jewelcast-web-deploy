@@ -50,6 +50,10 @@ function processOnMainThread(buffer) {
   }
 }
 
+export function fileToBase64(file) {
+  return readAsDataUrl(file).then((dataUrl) => dataUrl.slice(dataUrl.indexOf(',') + 1))
+}
+
 export async function prepareModelUpload(file, options = {}) {
   const { withThumbnail = true } = options
   if (!file) throw new Error('Файл не выбран')
@@ -70,15 +74,13 @@ export async function prepareModelUpload(file, options = {}) {
 
   const thumbnail = withThumbnail ? makeThumbnail(geometry, '#C0C5CE') : null
   geometry.dispose()
-  const dataUrl = await readAsDataUrl(file)
-  const dataBase64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
 
   const name = file.name.replace(/\.stl$/i, '').replace(/[_-]+/g, ' ').trim() || 'Без названия'
 
   return {
     name,
     fileName: file.name,
-    dataBase64,
+    file,
     thumbnail,
     stats: result.stats,
     meshCheck: result.meshCheck,

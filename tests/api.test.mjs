@@ -204,18 +204,31 @@ async function waitForEmailToken(srv, email, kind, timeoutMs = 3000) {
 }
 
 test('backend API: auth, security, SSE and public link flow', async (t) => {
-  const server = await startServer({ MAX_MODELS_PER_USER: '3' })
+  const server = await startServer({ MAX_MODELS_PER_USER: '3', METRICS_TOKEN: 'test-metrics-token' })
   t.after(() => server.stop())
   const { base } = server
 
-  await t.test('health, API 404 and security headers work', async () => {
+  await t.test('health, metrics, API 404 and security headers work', async () => {
     const health = await fetch(`${base}/api/health`)
     assert.equal(health.status, 200)
-    assert.deepEqual(await health.json(), { ok: true, storage: 'local' })
+    assert.deepEqual(await health.json(), { ok: true, storage: 'local', db: 'local', files: 'local' })
+    assert.match(health.headers.get('x-request-id'), /^[0-9a-f-]{36}$/)
     assert.match(health.headers.get('content-security-policy'), /default-src 'self'/)
     assert.equal(health.headers.get('x-frame-options'), 'DENY')
     assert.equal(health.headers.get('x-content-type-options'), 'nosniff')
     assert.equal(health.headers.get('cache-control'), 'no-store')
+
+    const metricsNoAuth = await fetch(`${base}/api/metrics`)
+    assert.equal(metricsNoAuth.status, 401)
+    const metricsWrong = await fetch(`${base}/api/metrics`, { headers: { Authorization: 'Bearer wrong' } })
+    assert.equal(metricsWrong.status, 401)
+    const metricsOk = await fetch(`${base}/api/metrics`, { headers: { Authorization: 'Bearer test-metrics-token' } })
+    assert.equal(metricsOk.status, 200)
+    const metricsBody = await metricsOk.json()
+    assert.equal(metricsBody.ok, true)
+    assert.equal(metricsBody.storage.files, 'local')
+    assert.equal(typeof metricsBody.streams.public, 'number')
+    assert.equal(metricsBody.data.users >= 1, true)
 
     const missing = await fetch(`${base}/api/does-not-exist`)
     assert.equal(missing.status, 404)
@@ -468,6 +481,52 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
       json: { email: 'delete@example.test', password: 'delete-pass-1' },
     })
     assert.equal(afterLogin.status, 401)
+  })
+
+  await t.test('new client comment sends email notification and respects notifyEmail', async () => {
+    const client = createClient(base)
+    const email = 'owner-notify@example.test'
+    const register = await client.request('/api/auth/register', {
+      method: 'POST',
+      json: { email, name: 'Владелец', password: 'notify-pass-1' },
+    })
+    assert.equal(register.status, 200)
+    assert.equal(register.data.user.notifyEmail, true)
+    const verifyToken = await waitForEmailToken(server, email, 'verify-email')
+    assert.ok(verifyToken)
+    const verify = await fetch(`${base}/api/auth/verify-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: verifyToken }),
+    })
+    assert.equal(verify.status, 200)
+
+    const upload = await client.request('/api/models', {
+      method: 'POST',
+      json: { name: 'Модель для письма', fileName: 'mail.stl', dataBase64: tinyBinaryStl().toString('base64') },
+    })
+    assert.equal(upload.status, 200)
+    const modelId = upload.data.model.id
+    const share = await client.request(`/api/models/${modelId}/share`, { method: 'POST' })
+    assert.equal(share.status, 200)
+    const shareToken = share.data.token
+    const postComment = (text) => fetch(`${base}/api/public/${shareToken}/comments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-visitor-id': VISITOR_A },
+      body: JSON.stringify({ visitorId: VISITOR_A, point: { x: 1, y: 2, z: 3 }, text, partId: 'assembly' }),
+    })
+    const first = await postComment('Первая правка')
+    assert.equal(first.status, 200)
+    const subject = `to=${email} subject=JewelCast — новая правка`
+    assert.equal(server.logs().includes(subject), true)
+    assert.equal(server.logs().split(subject).length - 1, 1)
+
+    const patch = await client.request('/api/me', { method: 'PATCH', json: { notifyEmail: false } })
+    assert.equal(patch.status, 200)
+    assert.equal(patch.data.user.notifyEmail, false)
+    const second = await postComment('Вторая правка')
+    assert.equal(second.status, 200)
+    assert.equal(server.logs().split(subject).length - 1, 1)
   })
 
   const owner = createClient(base)

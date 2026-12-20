@@ -91,6 +91,7 @@ export const api = {
   listModels: () => request('/api/models'),
   getModel: (id) => request(`/api/models/${id}`),
   uploadModel: (payload) => request('/api/models', { method: 'POST', body: payload }),
+  presignUpload: (payload) => request('/api/uploads/presign', { method: 'POST', body: payload }),
   renameModel: (id, name) => request(`/api/models/${id}`, { method: 'PATCH', body: { name } }),
   updateModel: (id, patch) => request(`/api/models/${id}`, { method: 'PATCH', body: patch }),
   deleteModel: (id) => request(`/api/models/${id}`, { method: 'DELETE' }),

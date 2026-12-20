@@ -4,9 +4,10 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave } from './db.js'
-import { initPostgres, isPgReady, pgConfigured, closePool } from './pg.js'
-import { saveUploadFile, ensureLocalFile, deleteUploadFile } from './files.js'
-import { sanitizeVisitorId, sanitizeImageDataUrl, decodeBase64Strict, looksLikeStl } from './validation.js'
+import { initPostgres, isPgReady, pgConfigured, closePool, pingPostgres } from './pg.js'
+import { saveUploadFile, ensureLocalFile, deleteUploadFile, getFileStorageBackend } from './files.js'
+import { sanitizeVisitorId, sanitizeImageDataUrl, decodeBase64Strict, looksLikeStl, looksLikeStlPrefix } from './validation.js'
+import { isS3Configured, headS3File, getS3FileRange, presignS3Put } from './s3.js'
 import {
   initTelegram,
   ensureTelegramBotInfo,
@@ -49,13 +50,65 @@ app.set(
   process.env.TRUST_PROXY === '1' || (process.env.TRUST_PROXY !== '0' && isProductionLike) ? 1 : false,
 )
 
+let sentry = null
+const metrics = {
+  startedAt: Date.now(),
+  requests: 0,
+  apiRequests: 0,
+  errors: 0,
+  apiErrors: 0,
+  byStatus: {},
+}
+const requestIdPattern = /^[A-Za-z0-9._-]{8,64}$/
+
+app.use((req, res, next) => {
+  const startedAt = Date.now()
+  const incomingId = String(req.headers['x-request-id'] || '')
+  const requestId = requestIdPattern.test(incomingId) ? incomingId : crypto.randomUUID()
+  req.requestId = requestId
+  res.setHeader('X-Request-Id', requestId)
+  const isApi = req.path.startsWith('/api')
+  metrics.requests += 1
+  if (isApi) metrics.apiRequests += 1
+  res.on('finish', () => {
+    const ms = Date.now() - startedAt
+    const status = res.statusCode
+    metrics.byStatus[status] = (metrics.byStatus[status] || 0) + 1
+    if (status >= 500) {
+      metrics.errors += 1
+      if (isApi) metrics.apiErrors += 1
+    }
+    const important = status >= 400 || ms >= 1500 || (isApi && req.method !== 'GET') || process.env.LOG_REQUESTS === '1'
+    if (important) {
+      console.log(`[req] ${requestId} ${req.method} ${req.path} ${status} ${ms}ms`)
+    }
+  })
+  next()
+})
+
+function getUploadConnectOrigin() {
+  if (!isS3Configured()) return ''
+  const endpoint = String(process.env.S3_ENDPOINT || '').trim()
+  if (endpoint) {
+    try {
+      return new URL(endpoint).origin
+    } catch {
+      return ''
+    }
+  }
+  const bucket = String(process.env.S3_BUCKET || '').trim()
+  const region = String(process.env.S3_REGION || 'us-east-1').trim()
+  return `https://${bucket}.s3.${region}.amazonaws.com`
+}
+
+const uploadConnectOrigin = getUploadConnectOrigin()
 const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
   "script-src 'self' 'unsafe-inline' blob:",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
-  "connect-src 'self' blob:",
+  `connect-src 'self' blob:${uploadConnectOrigin ? ` ${uploadConnectOrigin}` : ''}`,
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",
@@ -572,6 +625,32 @@ function resolvePartId(model, value) {
   return (model.parts || []).some((p) => p.id === partId) ? partId : null
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function directKeyPrefix(userId) {
+  return String(userId || '').replace(/[^A-Za-z0-9_-]/g, '_')
+}
+
+function isValidDirectKey(userId, key) {
+  if (typeof key !== 'string' || key.length > 200) return false
+  const pattern = new RegExp(
+    `^${escapeRegExp(directKeyPrefix(userId))}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.stl$`,
+  )
+  return pattern.test(key)
+}
+
+async function inspectDirectStl(key) {
+  const head = await headS3File(key)
+  if (!head) return { error: 'missing' }
+  if (head.size > 150 * 1024 * 1024) return { error: 'too_large' }
+  if (head.size < 15) return { error: 'bad_file' }
+  const prefix = await getS3FileRange(key, 0, Math.min(4095, head.size - 1))
+  if (!looksLikeStlPrefix(prefix, head.size)) return { error: 'bad_file' }
+  return { size: head.size }
+}
+
 async function purgeExpiredDeletedModels() {
   const cutoff = Date.now() - DELETED_MODEL_RETENTION_DAYS * 24 * 60 * 60 * 1000
   const expired = db.models.filter((model) => {
@@ -782,6 +861,28 @@ async function sendPasswordResetEmail(user, rawToken) {
   }
 }
 
+async function sendNewCommentEmail(user, model, comment, visitorLabel) {
+  const link = `${getAppUrl()}/#/model/${encodeURIComponent(model.id)}`
+  const modelName = String(model?.name || 'Модель').slice(0, 120)
+  const who = String(visitorLabel || comment?.authorName || 'Клиент').slice(0, 120)
+  const preview = (String(comment?.text || '').trim() || 'Без текста — оставлена метка или рисунок на модели').slice(0, 600)
+  try {
+    await sendEmail({
+      to: user.email,
+      subject: `JewelCast — новая правка в «${modelName}»`,
+      text: `Здравствуйте, ${user.name}!\n\nКлиент ${who} оставил новую правку в модели «${modelName}»:\n\n${preview}\n\nОткрыть модель: ${link}\n\nОтключить письма можно в профиле.`,
+      html: buildEmailHtml({
+        title: 'Новая правка клиента',
+        paragraphs: [`Здравствуйте, ${user.name}!`, `Клиент ${who} оставил новую правку в модели «${modelName}»:`, preview],
+        link,
+        linkLabel: 'Открыть правку',
+      }),
+    })
+  } catch (error) {
+    console.error('Не удалось отправить письмо о новой правке:', error.message)
+  }
+}
+
 /* -------------------------------- auth --------------------------------- */
 
 app.post('/api/auth/register', async (req, res) => {
@@ -816,6 +917,7 @@ app.post('/api/auth/register', async (req, res) => {
     salt,
     passwordHash: hash,
     emailVerified: false,
+    notifyEmail: true,
     verifyTokenHash: verify.hash,
     verifyTokenExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
     createdAt: new Date().toISOString(),
@@ -993,6 +1095,7 @@ app.patch('/api/me', requireUser, (req, res) => {
     }
     nextPortfolioLink = raw.slice(0, 300)
   }
+  if (typeof body.notifyEmail === 'boolean') req.user.notifyEmail = body.notifyEmail
   req.user.name = nextName
   req.user.avatar = nextAvatar
   req.user.portfolio = nextPortfolio
@@ -1166,6 +1269,7 @@ app.get('/api/config', (req, res) => {
   res.json({
     telegram: { configured: status.configured, botUsername: status.botUsername },
     email: { configured: canDeliverEmail() },
+    uploads: { direct: isS3Configured() },
     supportEmail: process.env.SUPPORT_EMAIL || '',
   })
 })
@@ -1257,8 +1361,38 @@ app.get('/api/models', requireUser, (req, res) => {
   res.json({ models: models.map((m) => publicModel(m, req.user)), totals })
 })
 
+app.post('/api/uploads/presign', requireUser, async (req, res) => {
+  if (!isS3Configured()) {
+    return res.status(409).json({ error: 'direct_upload_unavailable', message: 'Прямая загрузка недоступна: S3/R2 не настроен' })
+  }
+  if (!checkRateLimit(`presign:${req.user.id}`, 300, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок. Попробуйте позже.' })
+  }
+  const size = Number(req.body?.size)
+  if (!Number.isFinite(size) || size <= 0) {
+    return res.status(400).json({ error: 'bad_file', message: 'Некорректный размер файла' })
+  }
+  if (size > 150 * 1024 * 1024) {
+    return res.status(413).json({ error: 'too_large', message: 'Файл слишком большой (макс. 150 МБ)' })
+  }
+  const key = `${directKeyPrefix(req.user.id)}-${crypto.randomUUID()}.stl`
+  try {
+    const uploadUrl = await presignS3Put(key, 300)
+    res.json({
+      key,
+      uploadUrl,
+      method: 'PUT',
+      headers: { 'Content-Type': 'model/stl' },
+      expiresIn: 300,
+    })
+  } catch (error) {
+    console.error('Не удалось подготовить presigned URL:', error.message)
+    res.status(502).json({ error: 'storage_unavailable', message: 'Не удалось подготовить загрузку в хранилище' })
+  }
+})
+
 app.post('/api/models', requireUser, jsonUpload, async (req, res) => {
-  const { name, fileName, dataBase64, thumbnail, stats, meshCheck, smoothing, parts } = req.body || {}
+  const { name, fileName, dataBase64, directKey, thumbnail, stats, meshCheck, smoothing, parts } = req.body || {}
   const activeModels = db.models.filter((m) => m.ownerId === req.user.id && !m.deletedAt)
   if (activeModels.length >= MAX_MODELS_PER_USER) {
     return res.status(409).json({ error: 'too_many_models', message: `Достигнут лимит моделей (макс. ${MAX_MODELS_PER_USER})` })
@@ -1269,26 +1403,95 @@ app.post('/api/models', requireUser, jsonUpload, async (req, res) => {
   )
   const cleanName = String(name || fileName || 'Без названия').trim().slice(0, 160) || 'Без названия'
   const cleanFileName = String(fileName || 'model.stl').replace(/[\\/:*?"<>|]/g, '_').slice(0, 200)
-  const decoded = decodeBase64Strict(dataBase64, 150 * 1024 * 1024)
-  if (decoded.error === 'too_large') {
-    return res.status(413).json({ error: 'bad_file', message: 'Файл слишком большой (макс. 150 МБ)' })
-  }
-  if (!decoded.buffer) {
-    return res.status(400).json({ error: 'no_file', message: 'Не передан корректный файл модели' })
-  }
-  const buffer = decoded.buffer
-  if (!looksLikeStl(buffer)) {
-    return res.status(400).json({ error: 'bad_file', message: 'Файл не похож на STL' })
-  }
   const partInputs = Array.isArray(parts) ? parts : []
   if (partInputs.length > 40) {
     return res.status(400).json({ error: 'too_many_parts', message: 'Слишком много деталей (макс. 40)' })
   }
 
-  const decodedParts = []
-  let totalSize = buffer.length
+  const directMode = typeof directKey === 'string' && directKey.length > 0
+  const ownedDirectKeys = []
+  const cleanupDirectUploads = async () => {
+    if (ownedDirectKeys.length === 0) return
+    await Promise.allSettled(ownedDirectKeys.map((key) => deleteUploadFile(key)))
+  }
+
+  let buffer = null
+  let storedName = null
+  let mainSize = 0
+  let decodedParts = []
+
+  if (directMode) {
+    if (!isS3Configured()) {
+      return res.status(400).json({ error: 'direct_upload_unavailable', message: 'Прямая загрузка недоступна: S3/R2 не настроен' })
+    }
+    storedName = String(directKey)
+    if (!isValidDirectKey(req.user.id, storedName)) {
+      return res.status(400).json({ error: 'bad_key', message: 'Некорректный ключ загруженного файла' })
+    }
+    ownedDirectKeys.push(storedName)
+    const info = await inspectDirectStl(storedName)
+    if (info.error === 'missing') {
+      return res.status(400).json({ error: 'upload_not_found', message: 'Загруженный файл не найден в хранилище' })
+    }
+    if (info.error === 'too_large') {
+      await cleanupDirectUploads()
+      return res.status(413).json({ error: 'bad_file', message: 'Файл слишком большой (макс. 150 МБ)' })
+    }
+    if (info.error === 'bad_file') {
+      await cleanupDirectUploads()
+      return res.status(400).json({ error: 'bad_file', message: 'Файл не похож на STL' })
+    }
+    mainSize = info.size
+  } else {
+    const decoded = decodeBase64Strict(dataBase64, 150 * 1024 * 1024)
+    if (decoded.error === 'too_large') {
+      return res.status(413).json({ error: 'bad_file', message: 'Файл слишком большой (макс. 150 МБ)' })
+    }
+    if (!decoded.buffer) {
+      return res.status(400).json({ error: 'no_file', message: 'Не передан корректный файл модели' })
+    }
+    buffer = decoded.buffer
+    if (!looksLikeStl(buffer)) {
+      return res.status(400).json({ error: 'bad_file', message: 'Файл не похож на STL' })
+    }
+    mainSize = buffer.length
+  }
+
+  let totalSize = mainSize
   for (let index = 0; index < partInputs.length; index++) {
     const part = partInputs[index] || {}
+    if (directMode) {
+      const partKey = typeof part.storedKey === 'string' ? part.storedKey : ''
+      if (!partKey) {
+        await cleanupDirectUploads()
+        return res.status(400).json({ error: 'bad_file', message: `Деталь ${index + 1}: не передан ключ загрузки` })
+      }
+      if (!isValidDirectKey(req.user.id, partKey)) {
+        await cleanupDirectUploads()
+        return res.status(400).json({ error: 'bad_key', message: `Деталь ${index + 1}: некорректный ключ` })
+      }
+      if (!ownedDirectKeys.includes(partKey)) ownedDirectKeys.push(partKey)
+      const info = await inspectDirectStl(partKey)
+      if (info.error === 'missing') {
+        await cleanupDirectUploads()
+        return res.status(400).json({ error: 'upload_not_found', message: `Деталь ${index + 1} не найдена в хранилище` })
+      }
+      if (info.error === 'too_large') {
+        await cleanupDirectUploads()
+        return res.status(413).json({ error: 'too_large', message: `Деталь ${index + 1} слишком большая` })
+      }
+      if (info.error === 'bad_file') {
+        await cleanupDirectUploads()
+        return res.status(400).json({ error: 'bad_file', message: `Деталь ${index + 1} не похожа на STL` })
+      }
+      totalSize += info.size
+      if (totalSize > 200 * 1024 * 1024) {
+        await cleanupDirectUploads()
+        return res.status(413).json({ error: 'too_large', message: 'Суммарный размер модели и деталей больше 200 МБ' })
+      }
+      decodedParts.push({ part, index, storedKey: partKey, size: info.size })
+      continue
+    }
     if (typeof part.dataBase64 !== 'string' || part.dataBase64.length < 100) continue
     const decodedPart = decodeBase64Strict(part.dataBase64, 150 * 1024 * 1024)
     if (decodedPart.error === 'too_large') {
@@ -1301,9 +1504,10 @@ app.post('/api/models', requireUser, jsonUpload, async (req, res) => {
     if (totalSize > 200 * 1024 * 1024) {
       return res.status(413).json({ error: 'too_large', message: 'Суммарный размер модели и деталей больше 200 МБ' })
     }
-    decodedParts.push({ part, index, buffer: decodedPart.buffer })
+    decodedParts.push({ part, index, buffer: decodedPart.buffer, size: decodedPart.buffer.length })
   }
   if (usedBytes + totalSize > MAX_USER_STORAGE_BYTES) {
+    await cleanupDirectUploads()
     const limitMb = Math.round(MAX_USER_STORAGE_BYTES / (1024 * 1024))
     return res.status(413).json({
       error: 'storage_quota',
@@ -1312,14 +1516,22 @@ app.post('/api/models', requireUser, jsonUpload, async (req, res) => {
   }
 
   const id = crypto.randomUUID()
-  const storedName = `${id}.stl`
-  await saveUploadFile(storedName, buffer)
+  if (!directMode) {
+    storedName = `${id}.stl`
+    await saveUploadFile(storedName, buffer)
+  }
 
   const savedParts = []
-  for (const { part, index, buffer: partBuffer } of decodedParts) {
+  for (const item of decodedParts) {
+    const { part, index } = item
     const partId = crypto.randomUUID()
-    const partStoredName = `${id}-part-${partId}.stl`
-    await saveUploadFile(partStoredName, partBuffer)
+    let partStoredName
+    if (directMode) {
+      partStoredName = item.storedKey
+    } else {
+      partStoredName = `${id}-part-${partId}.stl`
+      await saveUploadFile(partStoredName, item.buffer)
+    }
     const partFileName = String(part.fileName || `part-${index + 1}.stl`).replace(/[\\/:*?"<>|]/g, '_').slice(0, 200)
     const partName = String(part.name || partFileName.replace(/\.stl$/i, '') || `Деталь ${index + 1}`).trim().slice(0, 160)
     savedParts.push({
@@ -1327,7 +1539,7 @@ app.post('/api/models', requireUser, jsonUpload, async (req, res) => {
       name: partName,
       fileName: partFileName,
       storedName: partStoredName,
-      size: partBuffer.length,
+      size: item.size,
       stats: sanitizeStats(part.stats),
       meshCheck: {
         isWatertight: Boolean(part.meshCheck?.isWatertight),
@@ -1344,7 +1556,7 @@ app.post('/api/models', requireUser, jsonUpload, async (req, res) => {
     name: cleanName,
     fileName: cleanFileName,
     storedName,
-    size: buffer.length,
+    size: mainSize,
     stats: sanitizeStats(stats),
     meshCheck: {
       isWatertight: Boolean(meshCheck?.isWatertight),
@@ -1675,9 +1887,11 @@ app.post('/api/public/:token/events', async (req, res) => {
     return res.status(400).json({ error: 'bad_type' })
   }
   ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
-  if (type === 'view') {
-    const lastView = (model.events || []).filter((e) => e.type === 'view' && e.visitorId === visitorId).at(-1)
-    if (lastView && Date.now() - new Date(lastView.at).getTime() < 60_000) return res.json({ ok: true })
+  // Дедупликация: защищает аналитику от двойных кликов и случайных повторов
+  const dedupeWindowMs = type === 'view' ? 60_000 : type === 'measure' ? 2_000 : 5_000
+  const lastSame = (model.events || []).filter((e) => e.type === type && e.visitorId === visitorId).at(-1)
+  if (lastSame && Date.now() - new Date(lastSame.at).getTime() < dedupeWindowMs) {
+    return res.json({ ok: true, deduped: true })
   }
   const rawShrink = Number(req.body?.shrinkPct)
   const shrinkPct = Number.isFinite(rawShrink) && rawShrink >= 0 && rawShrink <= 25 ? rawShrink : null
@@ -1730,6 +1944,9 @@ app.post('/api/public/:token/comments', async (req, res) => {
   void notifyNewComment({ model, comment, owner, visitorLabel: visitor?.label }).catch((error) => {
     console.error('Comment notification failed:', error.message)
   })
+  if (owner && owner.notifyEmail !== false && owner.emailVerified && canDeliverEmail()) {
+    void sendNewCommentEmail(owner, model, comment, visitor?.label)
+  }
   res.json({ comment: publicComment(comment), visitor: visitor ? { label: visitor.label } : null })
 })
 
@@ -1804,10 +2021,50 @@ app.get('/api/portfolio/:userId', (req, res) => {
 
 /* ------------------------------ static --------------------------------- */
 
-app.get('/api/health', (req, res) => {
+app.get('/api/health', async (req, res) => {
+  const dbOk = pgConfigured ? await pingPostgres() : true
   res.json({
     ok: true,
     storage: pgConfigured ? (isPgReady() ? 'postgres' : 'degraded') : 'local',
+    db: pgConfigured ? (dbOk ? 'ok' : 'error') : 'local',
+    files: getFileStorageBackend(),
+  })
+})
+
+function streamClientCount(map) {
+  let total = 0
+  for (const set of map.values()) total += set.size
+  return total
+}
+
+app.get('/api/metrics', (req, res) => {
+  const expected = String(process.env.METRICS_TOKEN || '')
+  if (!expected) return res.status(404).json({ error: 'not_found' })
+  const auth = String(req.headers.authorization || '')
+  const provided = auth.startsWith('Bearer ') ? auth.slice(7) : String(req.headers['x-metrics-token'] || '')
+  if (!safeSecretEqual(provided, expected)) return res.status(401).json({ error: 'unauthorized' })
+  res.json({
+    ok: true,
+    uptimeSec: Math.round((Date.now() - metrics.startedAt) / 1000),
+    requests: metrics.requests,
+    apiRequests: metrics.apiRequests,
+    errors: metrics.errors,
+    apiErrors: metrics.apiErrors,
+    byStatus: metrics.byStatus,
+    streams: {
+      public: streamClientCount(modelStreams),
+      ownerModels: streamClientCount(ownerModelStreams),
+      users: streamClientCount(userStreams),
+    },
+    storage: {
+      db: pgConfigured ? (isPgReady() ? 'postgres' : 'degraded') : 'local',
+      files: getFileStorageBackend(),
+    },
+    data: {
+      users: db.users.length,
+      models: db.models.filter((m) => !m.deletedAt).length,
+    },
+    memoryRssBytes: process.memoryUsage().rss,
   })
 })
 
@@ -1839,9 +2096,30 @@ app.use((error, req, res, next) => {
   if (error?.type === 'entity.parse.failed' || error instanceof SyntaxError) {
     return res.status(400).json({ error: 'bad_json', message: 'Некорректный JSON' })
   }
-  console.error(error)
-  res.status(500).json({ error: 'server_error', message: 'Внутренняя ошибка сервера' })
+  console.error(`[error] ${req.requestId || '-'}`, error)
+  try {
+    sentry?.captureException?.(error, { tags: { requestId: req.requestId || '' } })
+  } catch {
+    // ошибка Sentry не должна ломать обработчик ошибок
+  }
+  res.status(500).json({ error: 'server_error', message: 'Внутренняя ошибка сервера', requestId: req.requestId || null })
 })
+
+async function initMonitoring() {
+  if (!process.env.SENTRY_DSN) return
+  try {
+    sentry = await import('@sentry/node')
+    sentry.init({
+      dsn: process.env.SENTRY_DSN,
+      environment: process.env.SENTRY_ENVIRONMENT || process.env.NODE_ENV || 'production',
+      tracesSampleRate: envNumber('SENTRY_TRACES_SAMPLE_RATE', 0),
+    })
+    console.log('Sentry: подключён')
+  } catch (error) {
+    sentry = null
+    console.error('Не удалось подключить Sentry:', error.message)
+  }
+}
 
 async function initStorage() {
   let ok = await initPostgres()
@@ -1857,6 +2135,7 @@ async function initStorage() {
   }
 }
 
+await initMonitoring()
 await initStorage()
 await hydrateFromPostgres()
 if (pruneSessions()) save()
@@ -1869,7 +2148,9 @@ const purgeTimer = setInterval(() => {
 purgeTimer.unref?.()
 
 const server = app.listen(PORT, HOST, () => {
-  console.log(`JewelCast API: http://${HOST}:${PORT} (storage: ${pgConfigured ? 'postgres' : 'local'})`)
+  console.log(
+    `JewelCast API: http://${HOST}:${PORT} (db: ${pgConfigured ? 'postgres' : 'local'}, files: ${getFileStorageBackend()})`,
+  )
   if (isTelegramConfigured()) {
     void initTelegram().catch((error) => console.error('Telegram init failed:', error.message))
   }

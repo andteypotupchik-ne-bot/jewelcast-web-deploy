@@ -56,21 +56,41 @@
 - `EMAIL_DEV_MODE=1` — печатать письма в лог сервера (локальная разработка; в production не используйте)
 - `SUPPORT_EMAIL` — контактный email, который показывается на страницах политики и условий
 - `DELETED_MODEL_RETENTION_DAYS` — сколько дней хранить мягко удалённые модели (по умолчанию `30`)
-
-Health-check сервиса: `GET /api/health` (используется в `render.yaml` и keepalive).
+- `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_FORCE_PATH_STYLE`, `S3_KEY_PREFIX` — S3-совместимое хранилище для STL (Cloudflare R2, Timeweb S3, AWS S3, MinIO). Если заданы, новые файлы пишутся в S3, а браузер загружает их напрямую по presigned PUT (`POST /api/uploads/presign`, до 150 МБ на файл); старые файлы из Postgres/локального кэша читаются как fallback. На бакете нужен CORS: `AllowedOrigins: ["<ваш APP_URL>"]`, `AllowedMethods: ["PUT"]`, `AllowedHeaders: ["Content-Type"]`; CSP автоматически разрешает `connect-src` к origin из `S3_ENDPOINT`
+- `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_TRACES_SAMPLE_RATE` — опциональная отправка ошибок сервера в Sentry (без DSN ничего не подключается)
+- `METRICS_TOKEN` — включает `GET /api/metrics` (заголовок `Authorization: Bearer <токен>`); без токена эндпоинт отдаёт 404
+- `LOG_REQUESTS=1` — логировать все API-запросы (по умолчанию только ошибки, медленные > 1.5 с и изменяющие запросы)
+- `TRUST_PROXY=0` — отключить доверие `X-Forwarded-For` (в production/Render включено по умолчанию)
 
 ### Бэкапы
 
 ```powershell
 # с DATABASE_URL (Postgres) или без него (локальный server/data)
 npm run backup
+# то же, но с выгрузкой в S3/R2 (S3_BUCKET, S3_ENDPOINT, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY)
+npm run backup -- --out backups/run --s3
 # восстановление (перезаписывает текущие данные)
 npm run restore -- backups/jewelcast-ГГГГММДД-ЧЧММСС --yes
 ```
 
-Для прода настройте регулярный запуск `npm run backup` (Render Cron Job / GitHub Actions с
-секретом `DATABASE_URL`) и храните копии вне сервера. Бесплатный Render Postgres живёт
-30 дней и не имеет встроенных бэкапов — для прода нужен платный план с PITR.
+Есть GitHub Actions `backup.yml` (ежедневно в 03:00 UTC): если в секретах репозитория заданы
+`DATABASE_URL`, `S3_BUCKET` и S3-ключи, бэкап уходит в `s3://<bucket>/backups/<timestamp>/`
+(артефакты в репозиторий не кладутся). Для прода настройте регулярный запуск и храните
+копии вне сервера. Бесплатный Render Postgres живёт 30 дней и не имеет встроенных бэкапов —
+для прода нужен платный план с PITR или другой провайдер.
+
+### Docker и переезд с Render
+
+В репозитории есть `Dockerfile`, `docker-compose.yml` (app + Postgres), `.env.example`.
+Локально/на VPS:
+
+```bash
+cp .env.example .env   # заполнить POSTGRES_PASSWORD и нужные ключи
+docker compose up -d --build
+```
+
+Сравнение альтернатив Render (Northflank, Railway, Fly.io, Amvera, Timeweb, VPS) и план
+переезда — в [`RENDER_ALTERNATIVES.md`](RENDER_ALTERNATIVES.md).
 
 ### Telegram-бот
 

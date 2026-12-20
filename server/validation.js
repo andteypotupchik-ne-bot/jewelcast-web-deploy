@@ -23,10 +23,17 @@ export function decodeBase64Strict(value, maxBytes) {
 
 export function looksLikeStl(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 15) return false
-  if (buffer.length >= 84) {
-    const triangles = buffer.readUInt32LE(80)
-    if (triangles > 0 && triangles <= 20_000_000 && 84 + triangles * 50 <= buffer.length) return true
+  return looksLikeStlPrefix(buffer, buffer.length)
+}
+
+// Проверка STL по первым байтам и полному размеру объекта (для прямой загрузки в S3)
+export function looksLikeStlPrefix(head, totalSize) {
+  if (!Buffer.isBuffer(head) || head.length < 15) return false
+  if (!Number.isFinite(totalSize) || totalSize < 15) return false
+  if (head.length >= 84 && totalSize >= 84) {
+    const triangles = head.readUInt32LE(80)
+    if (triangles > 0 && triangles <= 20_000_000 && 84 + triangles * 50 <= totalSize) return true
   }
-  const head = buffer.subarray(0, Math.min(buffer.length, 4096)).toString('utf8')
-  return /^\s*solid\b/i.test(head) && /\bfacet\s+normal\b/i.test(head)
+  const text = head.subarray(0, Math.min(head.length, 4096)).toString('utf8')
+  return /^\s*solid\b/i.test(text) && /\bfacet\s+normal\b/i.test(text)
 }
