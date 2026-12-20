@@ -11,9 +11,11 @@ const HEADER_H = 228
 const FOOTER_H = 96
 const CONTENT_TOP = FRAME + HEADER_H
 const CONTENT_BOTTOM = SHEET_H - FRAME - FOOTER_H
-const SPLIT_X = 1950
-const SPLIT_Y = CONTENT_TOP + Math.round((CONTENT_BOTTOM - CONTENT_TOP) / 2)
 const RIGHT = SHEET_W - FRAME
+const SIDEBAR_W = 1200
+const SIDEBAR_X = RIGHT - SIDEBAR_W
+const VIEW_SPLIT_X = FRAME + Math.round((SIDEBAR_X - FRAME) / 2)
+const SPLIT_Y = CONTENT_TOP + Math.round((CONTENT_BOTTOM - CONTENT_TOP) / 2)
 
 const FONT = 'Inter, "Segoe UI", Arial, sans-serif'
 const INK = '#17181C'
@@ -274,14 +276,17 @@ function drawViewCell(ctx, img, rect, number, label, dimW, dimH, modelSize) {
   ctx.restore()
 }
 
-function drawMetricTile(ctx, x, y, w, h, { label, value, unit, sub, maxValueSize = 58 }) {
+function drawMetricTile(ctx, x, y, w, h, opts) {
+  const {
+    label, value, unit, sub, maxValueSize = 58, valueOffset = 132, labelOffset = 46, subOffset = null,
+  } = opts
   fillRoundRect(ctx, x, y, w, h, 20, '#FFFFFF', '#E1E4EA', 2)
   ctx.save()
   ctx.textAlign = 'left'
   ctx.textBaseline = 'alphabetic'
   setFont(ctx, 'bold', 22)
   ctx.fillStyle = MUTED
-  drawSpacedText(ctx, label, x + 24, y + 46, 1.4)
+  drawSpacedText(ctx, label, x + 24, y + labelOffset, 1.4)
 
   const innerW = w - 48
   let unitW = 0
@@ -290,20 +295,21 @@ function drawMetricTile(ctx, x, y, w, h, { label, value, unit, sub, maxValueSize
     unitW = ctx.measureText(unit).width + 10
   }
   const fitted = fitText(ctx, value, innerW - unitW, 'bold', maxValueSize, 24)
+  const valueY = y + valueOffset
   setFont(ctx, 'bold', fitted.size)
   ctx.fillStyle = INK
-  ctx.fillText(fitted.text, x + 24, y + 132)
+  ctx.fillText(fitted.text, x + 24, valueY)
   if (unit) {
     const valueWidth = ctx.measureText(fitted.text).width
     setFont(ctx, 'bold', Math.round(maxValueSize * 0.48))
     ctx.fillStyle = MUTED
-    ctx.fillText(unit, x + 24 + valueWidth + 8, y + 132)
+    ctx.fillText(unit, x + 24 + valueWidth + 8, valueY)
   }
   if (sub) {
-    const subFit = fitText(ctx, sub, innerW, 'normal', 23, 16)
+    const subFit = fitText(ctx, sub, innerW, 'normal', 24, 16)
     setFont(ctx, 'normal', subFit.size)
     ctx.fillStyle = MUTED
-    ctx.fillText(subFit.text, x + 24, y + h - 26)
+    ctx.fillText(subFit.text, x + 24, subOffset != null ? y + subOffset : y + h - 26)
   }
   ctx.restore()
 }
@@ -318,35 +324,47 @@ function drawPassportCell(ctx, cell, data) {
   ctx.save()
   ctx.textAlign = 'left'
   ctx.textBaseline = 'alphabetic'
-  setFont(ctx, 'bold', 29)
+  setFont(ctx, 'bold', 32)
   ctx.fillStyle = INK
-  drawSpacedText(ctx, 'ПАСПОРТ ИЗДЕЛИЯ', x0, y0 + 78, 1.6)
+  drawSpacedText(ctx, 'ПАСПОРТ ИЗДЕЛИЯ', x0, y0 + 92, 1.8)
 
-  const tileTop = y0 + 104
-  const tileH = 204
-  const gap = 16
-  const tileW = (innerW - gap * 2) / 3
+  const gap = 18
+  const tileTop = y0 + 136
+  const weightH = 272
   const bbox = stats.bbox || { x: 0, y: 0, z: 0 }
-  drawMetricTile(ctx, x0, tileTop, tileW, tileH, {
-    label: 'ВЕС',
+  drawMetricTile(ctx, x0, tileTop, innerW, weightH, {
+    label: 'ВЕС ИЗДЕЛИЯ',
     value: weight.toFixed(2),
     unit: 'г',
     sub: material?.name || '—',
-    maxValueSize: 64,
+    maxValueSize: 96,
+    labelOffset: 58,
+    valueOffset: 186,
+    subOffset: weightH - 34,
   })
-  drawMetricTile(ctx, x0 + tileW + gap, tileTop, tileW, tileH, {
+
+  const row2Top = tileTop + weightH + gap
+  const row2H = 236
+  const tileW = (innerW - gap) / 2
+  drawMetricTile(ctx, x0, row2Top, tileW, row2H, {
     label: 'ГАБАРИТЫ, ММ',
     value: `${bbox.x.toFixed(1)} × ${bbox.y.toFixed(1)} × ${bbox.z.toFixed(1)}`,
     unit: '',
     sub: 'Д × Ш × В',
-    maxValueSize: 36,
+    maxValueSize: 42,
+    labelOffset: 52,
+    valueOffset: 148,
+    subOffset: row2H - 34,
   })
-  drawMetricTile(ctx, x0 + (tileW + gap) * 2, tileTop, tileW, tileH, {
+  drawMetricTile(ctx, x0 + tileW + gap, row2Top, tileW, row2H, {
     label: 'ОБЪЁМ',
     value: stats.volume.toFixed(1),
     unit: 'мм³',
     sub: 'по геометрии STL',
-    maxValueSize: 56,
+    maxValueSize: 60,
+    labelOffset: 52,
+    valueOffset: 148,
+    subOffset: row2H - 34,
   })
 
   const meshKnown = Boolean(meshCheck && typeof meshCheck.isWatertight === 'boolean')
@@ -364,8 +382,10 @@ function drawPassportCell(ctx, cell, data) {
     { label: 'ДАТА', value: dateStr },
   ]
 
-  const tableTop = tileTop + tileH + 24
-  const tableBottom = cell.y + cell.h - 36
+  const notesH = 252
+  const notesTop = y0 + cell.h - 56 - notesH
+  const tableTop = row2Top + row2H + 34
+  const tableBottom = notesTop - 28
   const rowH = (tableBottom - tableTop) / rows.length
   ctx.strokeStyle = LINE
   ctx.lineWidth = 2
@@ -387,12 +407,12 @@ function drawPassportCell(ctx, cell, data) {
     }
     ctx.textBaseline = 'middle'
     ctx.textAlign = 'left'
-    setFont(ctx, 'bold', 22)
+    setFont(ctx, 'bold', 24)
     ctx.fillStyle = MUTED
-    drawSpacedText(ctx, row.label, x0, cy, 1.1)
+    drawSpacedText(ctx, row.label, x0, cy, 1.2)
 
-    const dotPad = row.dot ? 28 : 0
-    const fitted = fitText(ctx, row.value, innerW * 0.64 - dotPad, '600', 27, 18)
+    const dotPad = row.dot ? 32 : 0
+    const fitted = fitText(ctx, row.value, innerW * 0.62 - dotPad, '600', 31, 18)
     setFont(ctx, '600', fitted.size)
     ctx.fillStyle = row.color || INK
     ctx.textAlign = 'right'
@@ -401,40 +421,72 @@ function drawPassportCell(ctx, cell, data) {
       const valueWidth = ctx.measureText(fitted.text).width
       ctx.fillStyle = row.dot
       ctx.beginPath()
-      ctx.arc(x1 - valueWidth - 18, cy, 8.5, 0, Math.PI * 2)
+      ctx.arc(x1 - valueWidth - 20, cy, 9, 0, Math.PI * 2)
       ctx.fill()
       ctx.strokeStyle = 'rgba(0,0,0,0.18)'
       ctx.lineWidth = 2
       ctx.stroke()
     }
   })
+  ctx.strokeStyle = LINE
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.moveTo(x0, tableBottom)
+  ctx.lineTo(x1, tableBottom)
+  ctx.stroke()
+
+  // Примечание внизу боковой колонки
+  fillRoundRect(ctx, x0, notesTop, innerW, notesH, 20, '#FFFFFF', '#E1E4EA', 2)
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'alphabetic'
+  setFont(ctx, 'bold', 23)
+  ctx.fillStyle = MUTED
+  drawSpacedText(ctx, 'ПРИМЕЧАНИЕ', x0 + 28, notesTop + 58, 1.4)
+  const notes = [
+    'Вес рассчитан по объёму модели и плотности выбранного металла.',
+    'Усадка указана справочно: коэффициент 1 / (1 − s / 100).',
+    'Перед производством проверьте геометрию, допуски и технологию.',
+  ]
+  notes.forEach((line, index) => {
+    const baseline = notesTop + 112 + index * 48
+    ctx.fillStyle = ACCENT
+    ctx.beginPath()
+    ctx.arc(x0 + 34, baseline - 8, 4, 0, Math.PI * 2)
+    ctx.fill()
+    const fitted = fitText(ctx, line, innerW - 84, 'normal', 24, 16)
+    setFont(ctx, 'normal', fitted.size)
+    ctx.fillStyle = '#4F545E'
+    ctx.fillText(fitted.text, x0 + 52, baseline)
+  })
   ctx.restore()
 }
 
 function drawSheet(ctx, data) {
-  const { topImg, frontImg, isoImg, logoImg, stats } = data
+  const { topImg, frontImg, sideImg, isoImg, logoImg, stats } = data
   const bbox = stats.bbox || { x: 0, y: 0, z: 0 }
   const modelSize = Math.max(bbox.x, bbox.y, bbox.z) || 20
 
   ctx.fillStyle = '#FFFFFF'
   ctx.fillRect(0, 0, SHEET_W, SHEET_H)
 
-  // Фон паспорта изделия
+  // Фон паспорта изделия — правая колонка на всю высоту
   ctx.fillStyle = '#F7F8FA'
-  ctx.fillRect(SPLIT_X, SPLIT_Y, RIGHT - SPLIT_X, CONTENT_BOTTOM - SPLIT_Y)
+  ctx.fillRect(SIDEBAR_X, CONTENT_TOP, RIGHT - SIDEBAR_X, CONTENT_BOTTOM - CONTENT_TOP)
 
   // Тёмная шапка
   ctx.fillStyle = INK
   ctx.fillRect(FRAME, FRAME, RIGHT - FRAME, HEADER_H)
 
-  // Сетка листа
+  // Сетка листа: 4 окна видов слева + паспорт справа
   ctx.strokeStyle = LINE
   ctx.lineWidth = 2
   ctx.beginPath()
-  ctx.moveTo(SPLIT_X, CONTENT_TOP)
-  ctx.lineTo(SPLIT_X, CONTENT_BOTTOM)
+  ctx.moveTo(VIEW_SPLIT_X, CONTENT_TOP)
+  ctx.lineTo(VIEW_SPLIT_X, CONTENT_BOTTOM)
   ctx.moveTo(FRAME, SPLIT_Y)
-  ctx.lineTo(RIGHT, SPLIT_Y)
+  ctx.lineTo(SIDEBAR_X, SPLIT_Y)
+  ctx.moveTo(SIDEBAR_X, CONTENT_TOP)
+  ctx.lineTo(SIDEBAR_X, CONTENT_BOTTOM)
   ctx.moveTo(FRAME, CONTENT_BOTTOM)
   ctx.lineTo(RIGHT, CONTENT_BOTTOM)
   ctx.stroke()
@@ -475,31 +527,39 @@ function drawSheet(ctx, data) {
   drawLogo(ctx, logoImg, { x: RIGHT - 56 - 300, y: FRAME + 40, w: 300, h: 150 })
   ctx.restore()
 
-  // Три вида
+  // Четыре вида: три ортографических + изометрия
+  const cellW = VIEW_SPLIT_X - FRAME
+  const cellH = SPLIT_Y - CONTENT_TOP
   drawViewCell(
     ctx,
     topImg,
-    { x: FRAME, y: CONTENT_TOP, w: SPLIT_X - FRAME, h: SPLIT_Y - CONTENT_TOP },
+    { x: FRAME, y: CONTENT_TOP, w: cellW, h: cellH },
     '01', 'ВИД СВЕРХУ', bbox.x, bbox.z, modelSize,
   )
   drawViewCell(
     ctx,
     frontImg,
-    { x: FRAME, y: SPLIT_Y, w: SPLIT_X - FRAME, h: CONTENT_BOTTOM - SPLIT_Y },
+    { x: FRAME, y: SPLIT_Y, w: cellW, h: CONTENT_BOTTOM - SPLIT_Y },
     '02', 'ВИД СПЕРЕДИ', bbox.x, bbox.y, modelSize,
   )
   drawViewCell(
     ctx,
+    sideImg,
+    { x: VIEW_SPLIT_X, y: CONTENT_TOP, w: SIDEBAR_X - VIEW_SPLIT_X, h: cellH },
+    '03', 'ВИД СБОКУ', bbox.z, bbox.y, modelSize,
+  )
+  drawViewCell(
+    ctx,
     isoImg,
-    { x: SPLIT_X, y: CONTENT_TOP, w: RIGHT - SPLIT_X, h: SPLIT_Y - CONTENT_TOP },
-    '03', 'ИЗОМЕТРИЯ', 0, 0, modelSize,
+    { x: VIEW_SPLIT_X, y: SPLIT_Y, w: SIDEBAR_X - VIEW_SPLIT_X, h: CONTENT_BOTTOM - SPLIT_Y },
+    '04', 'ИЗОМЕТРИЯ', 0, 0, modelSize,
   )
 
   drawPassportCell(ctx, {
-    x: SPLIT_X,
-    y: SPLIT_Y,
-    w: RIGHT - SPLIT_X,
-    h: CONTENT_BOTTOM - SPLIT_Y,
+    x: SIDEBAR_X,
+    y: CONTENT_TOP,
+    w: RIGHT - SIDEBAR_X,
+    h: CONTENT_BOTTOM - CONTENT_TOP,
   }, data)
 
   // Рамка листа
@@ -514,7 +574,7 @@ function drawSheet(ctx, data) {
   setFont(ctx, 'normal', 23)
   ctx.fillStyle = MUTED
   ctx.fillText(
-    'Расчёты справочные: вес = объём × плотность; усадка по формуле 1/(1 − s/100). Перед производством проверьте допуски.',
+    'Расчёты справочные: вес = объём × плотность; усадка по формуле 1/(1 − s/100).',
     FRAME + 56,
     CONTENT_BOTTOM + FOOTER_H / 2,
   )
@@ -549,7 +609,7 @@ export default function ExportDrawing({ geometry }) {
     const activeMaterial = material || { name: 'Серебро 925', density: 10.4, shrinkage: 4, color: '#C0C5CE' }
     const weight = calculateWeight(stats.volume, activeMaterial.density || 10.4)
 
-    // 1. Рендерим три ортографических вида в offscreen-размер WebGL-канваса
+    // 1. Рендерим три ортографических вида и изометрию в offscreen-канвас
     const drawScene = new THREE.Scene()
     drawScene.background = new THREE.Color('#ffffff')
 
@@ -614,6 +674,13 @@ export default function ExportDrawing({ geometry }) {
     gl.render(drawScene, drawCamera)
     const urlFront = gl.domElement.toDataURL('image/png')
 
+    // Вид сбоку (справа): камера на +X, вертикаль — Y
+    drawCamera.position.set(cameraDist, 0, 0)
+    drawCamera.up.set(0, 1, 0)
+    drawCamera.lookAt(0, 0, 0)
+    gl.render(drawScene, drawCamera)
+    const urlSide = gl.domElement.toDataURL('image/png')
+
     drawCamera.position.set(cameraDist, cameraDist, cameraDist)
     drawCamera.up.set(0, 1, 0)
     drawCamera.lookAt(0, 0, 0)
@@ -624,9 +691,10 @@ export default function ExportDrawing({ geometry }) {
     invalidate()
 
     const run = async () => {
-      const [topImg, frontImg, isoImg, logoImg] = await Promise.all([
+      const [topImg, frontImg, sideImg, isoImg, logoImg] = await Promise.all([
         loadImage(urlTop),
         loadImage(urlFront),
+        loadImage(urlSide),
         loadImage(urlIso),
         loadImage('/jewelcast-logo-dark.png'),
       ])
@@ -638,6 +706,7 @@ export default function ExportDrawing({ geometry }) {
       drawSheet(ctx, {
         topImg,
         frontImg,
+        sideImg,
         isoImg,
         logoImg,
         stats,
