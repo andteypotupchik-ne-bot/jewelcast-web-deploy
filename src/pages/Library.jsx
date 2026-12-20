@@ -213,6 +213,7 @@ export default function Library() {
         else if (ev.type === 'download-model') text = `${who} скачал STL «${modelName}»`
         else if (ev.type === 'download-card') text = `${who} скачал техкарту «${modelName}»`
         else if (ev.type === 'comment') text = `${who} оставил правку в «${modelName}»`
+        else if (ev.type === 'no-edits') text = `${who}: правки не нужны в «${modelName}»`
         if (!text) return
         const item = {
           id: ev.id || `${Date.now()}-${Math.random()}`,

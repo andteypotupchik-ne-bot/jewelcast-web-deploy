@@ -623,6 +623,26 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(ownerEvent.event.visitorId, VISITOR_B)
     assert.equal(typeof ownerEvent.event.visitorLabel, 'string')
 
+    // Клиент сообщает, что правки не нужны: событие приходит владельцу и публичному SSE без visitorId
+    const noEdits = await fetch(`${base}/api/public/${shareToken}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-visitor-id': VISITOR_C },
+      body: JSON.stringify({ visitorId: VISITOR_C, type: 'no-edits' }),
+    })
+    assert.equal(noEdits.status, 200)
+    const publicNoEdits = await publicStream.waitFor((frame) => frame.kind === 'event' && frame.event?.type === 'no-edits')
+    assert.ok(publicNoEdits)
+    assert.equal(JSON.stringify(publicNoEdits).includes(VISITOR_C), false)
+    const ownerNoEdits = await ownerStream.waitFor((frame) => frame.kind === 'event' && frame.event?.type === 'no-edits')
+    assert.ok(ownerNoEdits)
+    assert.equal(ownerNoEdits.event.visitorId, VISITOR_C)
+    const duplicateNoEdits = await fetch(`${base}/api/public/${shareToken}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-visitor-id': VISITOR_C },
+      body: JSON.stringify({ visitorId: VISITOR_C, type: 'no-edits' }),
+    })
+    assert.equal((await duplicateNoEdits.json()).deduped, true)
+
     // Защита паролем закрывает старые публичные SSE и требует заголовок
     const protect = await owner.request(`/api/models/${modelId}/share`, {
       method: 'PATCH',

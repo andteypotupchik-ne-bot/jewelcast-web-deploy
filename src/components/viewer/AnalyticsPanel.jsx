@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { Badge } from '../ui/Bits'
-import { EyeIcon, DownloadIcon, MessageIcon, UserIcon, ChartIcon, ClockIcon } from '../ui/icons'
+import { EyeIcon, DownloadIcon, MessageIcon, UserIcon, ChartIcon, ClockIcon, CheckIcon } from '../ui/icons'
 import { formatDate } from '../../api'
 import { downloadBlob } from '../../utils'
 
@@ -9,6 +9,7 @@ const eventMeta = {
   'download-model': { icon: DownloadIcon, label: 'Скачал STL', tone: 'success' },
   'download-card': { icon: DownloadIcon, label: 'Скачал техкарту', tone: 'success' },
   comment: { icon: MessageIcon, label: 'Оставил правку', tone: 'danger' },
+  'no-edits': { icon: CheckIcon, label: 'Правки не нужны', tone: 'success' },
   delete: { icon: UserIcon, label: 'Удалил у себя', tone: 'default' },
   measure: { icon: ChartIcon, label: 'Замерял', tone: 'default' },
 }

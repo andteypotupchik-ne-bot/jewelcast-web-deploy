@@ -19,6 +19,7 @@ import {
   getAppUrl,
   isTelegramConfigured,
   notifyNewComment,
+  notifyNoEdits,
   sendTelegramMessage,
   sendTestTelegram,
   escapeHtml,
@@ -142,7 +143,7 @@ app.use((req, res, next) => {
   if (process.env.NODE_ENV === 'production') {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
   }
-  if (req.path.startsWith('/api')) res.setHeader('Cache-Control', 'no-store')
+  if (String(req.path || '').toLowerCase().startsWith('/api')) res.setHeader('Cache-Control', 'no-store')
   next()
 })
 
@@ -171,10 +172,19 @@ app.use((req, res, next) => {
   if (!DEMO_READONLY || ['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next()
   const pathname = String(req.path || '').toLowerCase()
   if (!pathname.startsWith('/api/')) return next()
+  const trickyPath = pathname.includes('..')
+    || pathname.includes('\\')
+    || pathname.includes('//')
+    || pathname.includes('%2e')
+    || pathname.includes('%2f')
+    || pathname.includes('%5c')
   if (
-    pathname.startsWith('/api/auth/')
-    || pathname.startsWith('/api/public/')
-    || pathname.startsWith('/api/telegram/')
+    !trickyPath
+    && (
+      pathname.startsWith('/api/auth/')
+      || pathname.startsWith('/api/public/')
+      || pathname.startsWith('/api/telegram/')
+    )
   ) {
     return next()
   }
@@ -981,7 +991,7 @@ function publicComment(comment) {
     partId: comment.partId || 'assembly',
     text: comment.text,
     point: comment.point,
-    sketch: comment.sketch || null,
+    sketch: sanitizeImageDataUrl(comment.sketch, 2_500_000),
     createdAt: comment.createdAt,
     resolved: Boolean(comment.resolved),
     hidden: Boolean(comment.hidden),
@@ -1150,8 +1160,9 @@ app.post('/api/auth/login', async (req, res) => {
   const email = normalizeEmail(req.body?.email).slice(0, 254)
   const password = String(req.body?.password || '')
   if (
-    !checkRateLimit(`login-ip:${req.ip}`, 100, 10 * 60 * 1000) ||
-    !checkRateLimit(`login:${req.ip}:${email}`, 20, 10 * 60 * 1000)
+    !checkRateLimit(`login-ip:${req.ip}`, 100, 10 * 60 * 1000)
+    || !checkRateLimit(`login:${req.ip}:${email}`, 20, 10 * 60 * 1000)
+    || !checkRateLimit(`login-email:${email}`, 50, 10 * 60 * 1000)
   ) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток входа. Попробуйте позже.' })
   }
@@ -1203,7 +1214,10 @@ app.post('/api/auth/forgot-password', async (req, res) => {
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ error: 'bad_email', message: 'Укажите корректный email' })
   }
-  if (!checkRateLimit(`forgot-email:${req.ip}:${email}`, 5, 10 * 60 * 1000)) {
+  if (
+    !checkRateLimit(`forgot-email:${req.ip}:${email}`, 5, 10 * 60 * 1000)
+    || !checkRateLimit(`forgot-email-global:${email}`, 10, 60 * 60 * 1000)
+  ) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
   const generic = {
@@ -1421,7 +1435,7 @@ app.get('/api/me/export', requireUser, (req, res) => {
         partId: comment.partId || 'assembly',
         text: comment.text,
         point: comment.point,
-        sketch: comment.sketch || null,
+        sketch: sanitizeImageDataUrl(comment.sketch, 2_500_000),
         createdAt: comment.createdAt,
         resolved: Boolean(comment.resolved),
         hidden: Boolean(comment.hidden),
@@ -2225,15 +2239,18 @@ app.post('/api/public/:token/events', async (req, res) => {
   const visitorId = sanitizeVisitorId(req.body?.visitorId || req.headers['x-visitor-id'])
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
   const type = String(req.body?.type || '')
-  if (!['download-model', 'download-card', 'measure', 'view'].includes(type)) {
+  if (!['download-model', 'download-card', 'measure', 'view', 'no-edits'].includes(type)) {
     return res.status(400).json({ error: 'bad_type' })
   }
-  ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
+  const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
   // Дедупликация: защищает аналитику от двойных кликов и случайных повторов
-  const dedupeWindowMs = type === 'view' ? 60_000 : type === 'measure' ? 2_000 : 5_000
+  const dedupeWindowMs = type === 'view' ? 60_000 : type === 'measure' ? 2_000 : type === 'no-edits' ? 60_000 : 5_000
   const lastSame = (model.events || []).filter((e) => e.type === type && e.visitorId === visitorId).at(-1)
   if (lastSame && Date.now() - new Date(lastSame.at).getTime() < dedupeWindowMs) {
     return res.json({ ok: true, deduped: true })
+  }
+  if (type === 'no-edits' && !checkRateLimit(`public-no-edits:${model.id}`, 12, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много уведомлений. Попробуйте позже.' })
   }
   const rawShrink = Number(req.body?.shrinkPct)
   const shrinkPct = Number.isFinite(rawShrink) && rawShrink >= 0 && rawShrink <= 25 ? rawShrink : null
@@ -2241,6 +2258,14 @@ app.post('/api/public/:token/events', async (req, res) => {
     shrinkPct,
     kind: req.body?.kind ? String(req.body.kind).slice(0, 40) : null,
   })
+  if (type === 'no-edits') {
+    const owner = db.users.find((item) => item.id === model.ownerId)
+    if (owner) {
+      void notifyNoEdits({ model, owner, visitorLabel: visitor?.label }).catch((error) => {
+        console.error('No-edits notification failed:', error.message)
+      })
+    }
+  }
   saveSoon()
   res.json({ ok: true })
 })
@@ -2383,8 +2408,17 @@ app.get('/api/portfolio/:userId', (req, res) => {
 
 /* ------------------------------ static --------------------------------- */
 
+let healthPingCache = { at: 0, ok: true }
+
 app.get('/api/health', async (req, res) => {
-  const dbOk = pgConfigured ? await pingPostgres() : true
+  let dbOk = true
+  if (pgConfigured) {
+    const now = Date.now()
+    if (now - healthPingCache.at > 5000) {
+      healthPingCache = { at: now, ok: await pingPostgres() }
+    }
+    dbOk = healthPingCache.ok
+  }
   res.json({
     ok: true,
     storage: pgConfigured ? (isPgReady() ? 'postgres' : 'degraded') : 'local',

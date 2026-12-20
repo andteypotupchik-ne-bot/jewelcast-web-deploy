@@ -26,6 +26,9 @@ export default function CommentsPanel({
   onReply,
   onModerate,
   onStartComment,
+  onNoEdits,
+  noEditsSent = false,
+  noEditsBusy = false,
   busyId,
 }) {
   const [filter, setFilter] = useState('all')
@@ -87,6 +90,22 @@ export default function CommentsPanel({
           )}
         </div>
 
+        {onNoEdits && (
+          <button
+            type="button"
+            onClick={onNoEdits}
+            disabled={noEditsSent || noEditsBusy}
+            className={`mt-3 w-full h-11 desktop:h-9 rounded-lg border text-xs desktop:text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+              noEditsSent || noEditsBusy
+                ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200 cursor-default'
+                : 'border-emerald-400/40 text-emerald-200 hover:bg-emerald-400/10'
+            }`}
+          >
+            {noEditsBusy ? <Spinner className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" /> : <CheckIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />}
+            {noEditsSent ? 'Правки не нужны — отправлено' : 'Правки не нужны'}
+          </button>
+        )}
+
         {comments.length > 0 && (
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
             {filters.map((option) => {
@@ -136,7 +155,9 @@ export default function CommentsPanel({
                 <div className="mt-1 text-[11px]">
                   {isDesigner
                     ? 'Оставьте первую правку — она появится меткой на модели.'
-                    : 'Нажмите кнопку ниже и кликните по изделию в нужном месте.'}
+                    : onNoEdits
+                      ? 'Оставьте правку по кнопке ниже или нажмите «Правки не нужны».'
+                      : 'Нажмите кнопку ниже и кликните по изделию в нужном месте.'}
                 </div>
                 {onStartComment && (
                   <button

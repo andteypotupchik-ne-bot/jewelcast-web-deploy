@@ -27,15 +27,7 @@ function telegramApiBase() {
   return String(process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '')
 }
 
-async function telegramApi(method, payload = {}, timeoutMs = 10_000) {
-  const token = process.env.TELEGRAM_BOT_TOKEN
-  if (!token) throw new Error('telegram_not_configured')
-  const response = await fetch(`${telegramApiBase()}/bot${token}/${method}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(timeoutMs),
-  })
+async function parseTelegramResponse(response) {
   let data = null
   try {
     data = await response.json()
@@ -46,6 +38,29 @@ async function telegramApi(method, payload = {}, timeoutMs = 10_000) {
     throw new Error(data?.description || `telegram_http_${response.status}`)
   }
   return data?.result
+}
+
+async function telegramApi(method, payload = {}, timeoutMs = 10_000) {
+  const token = process.env.TELEGRAM_BOT_TOKEN
+  if (!token) throw new Error('telegram_not_configured')
+  const response = await fetch(`${telegramApiBase()}/bot${token}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  return parseTelegramResponse(response)
+}
+
+async function telegramApiForm(method, form, timeoutMs = 10_000) {
+  const token = process.env.TELEGRAM_BOT_TOKEN
+  if (!token) throw new Error('telegram_not_configured')
+  const response = await fetch(`${telegramApiBase()}/bot${token}/${method}`, {
+    method: 'POST',
+    body: form,
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  return parseTelegramResponse(response)
 }
 
 export async function ensureTelegramBotInfo(force = false) {
@@ -109,11 +124,46 @@ export async function sendTelegramMessage(chatId, html, options = {}) {
   })
 }
 
+export function decodeSketchImage(sketch) {
+  if (typeof sketch !== 'string') return null
+  const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(sketch)
+  if (!match) return null
+  const buffer = Buffer.from(match[2], 'base64')
+  if (!buffer.length || buffer.length > 2_000_000) return null
+  const kind = match[1].toLowerCase()
+  const ext = kind === 'jpeg' || kind === 'jpg' ? 'jpg' : kind
+  const mime = kind === 'jpg' ? 'image/jpeg' : `image/${kind}`
+  return { buffer, ext, mime }
+}
+
+export async function sendTelegramPhoto(chatId, caption, photo, options = {}) {
+  if (!chatId) throw new Error('no_chat')
+  if (!photo?.buffer?.length) throw new Error('bad_photo')
+  const form = new FormData()
+  form.append('chat_id', String(chatId))
+  form.append('caption', String(caption).slice(0, 1024))
+  form.append('parse_mode', 'HTML')
+  if (options.replyMarkup) form.append('reply_markup', JSON.stringify(options.replyMarkup))
+  form.append('photo', new Blob([photo.buffer], { type: photo.mime }), `sketch.${photo.ext}`)
+  return telegramApiForm('sendPhoto', form, 15_000)
+}
+
 export function escapeHtml(value) {
   return String(value ?? '')
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
+}
+
+function clipEscaped(value, maxLength) {
+  const raw = String(value ?? '')
+  let out = ''
+  for (const ch of raw) {
+    const piece = ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch
+    if (out.length + piece.length > maxLength - 1) return `${out}…`
+    out += piece
+  }
+  return out
 }
 
 export function buildCommentNotification({ model, comment, visitorLabel, appUrl = getAppUrl() }) {
@@ -138,13 +188,42 @@ export function buildCommentNotification({ model, comment, visitorLabel, appUrl 
   const buttons = [[{ text: 'Открыть правку', url: modelUrl }]]
   if (publicUrl) buttons.push([{ text: 'Публичная ссылка', url: publicUrl }])
 
+  const photoCaption = [
+    '💬 <b>Новая правка с рисунком</b>',
+    `<b>Модель:</b> «${clipEscaped(modelName, 120)}»`,
+    `<b>Клиент:</b> ${clipEscaped(who, 80)}`,
+    '',
+    clipEscaped(textPreview || 'Клиент приложил рисунок к правке', 520),
+  ].join('\n')
+
   return {
     html,
     text: `${html.replace(/<[^>]+>/g, '')}\n\n${modelUrl}`,
+    photoCaption,
     modelUrl,
     publicUrl,
     replyMarkup: { inline_keyboard: buttons },
   }
+}
+
+export function buildNoEditsNotification({ model, visitorLabel, appUrl = getAppUrl() }) {
+  const base = String(appUrl || DEFAULT_APP_URL).replace(/\/+$/, '')
+  const modelName = String(model?.name || 'Модель').slice(0, 160)
+  const who = String(visitorLabel || 'Клиент').slice(0, 120)
+  const modelUrl = `${base}/#/model/${encodeURIComponent(model.id)}`
+  const publicUrl = model.shareToken && !model.shareRevokedAt
+    ? `${base}/#/v/${encodeURIComponent(model.shareToken)}`
+    : null
+  const html = [
+    '✅ <b>Правки не нужны</b>',
+    `<b>Модель:</b> «${escapeHtml(modelName)}»`,
+    `<b>Клиент:</b> ${escapeHtml(who)}`,
+    '',
+    'Клиент сообщил, что правки к модели не требуются.',
+  ].join('\n')
+  const buttons = [[{ text: 'Открыть модель', url: modelUrl }]]
+  if (publicUrl) buttons.push([{ text: 'Публичная ссылка', url: publicUrl }])
+  return { html, modelUrl, publicUrl, replyMarkup: { inline_keyboard: buttons } }
 }
 
 export async function sendTestTelegram(user) {
@@ -159,12 +238,29 @@ export async function notifyNewComment({ model, comment, owner, visitorLabel, ap
   const delivered = []
   const built = buildCommentNotification({ model, comment, visitorLabel, appUrl })
 
+  const photo = decodeSketchImage(comment?.sketch)
+
   if (isTelegramConfigured() && owner?.telegramChatId) {
-    try {
-      await sendTelegramMessage(owner.telegramChatId, built.html, { replyMarkup: built.replyMarkup })
-      delivered.push('telegram')
-    } catch (error) {
-      console.error('Telegram notification failed:', error.message)
+    if (photo) {
+      try {
+        await sendTelegramPhoto(owner.telegramChatId, built.photoCaption, photo, { replyMarkup: built.replyMarkup })
+        delivered.push('telegram')
+      } catch (error) {
+        console.error('Telegram photo notification failed:', error.message)
+        try {
+          await sendTelegramMessage(owner.telegramChatId, built.html, { replyMarkup: built.replyMarkup })
+          delivered.push('telegram')
+        } catch (fallbackError) {
+          console.error('Telegram notification failed:', fallbackError.message)
+        }
+      }
+    } else {
+      try {
+        await sendTelegramMessage(owner.telegramChatId, built.html, { replyMarkup: built.replyMarkup })
+        delivered.push('telegram')
+      } catch (error) {
+        console.error('Telegram notification failed:', error.message)
+      }
     }
   }
 
@@ -200,5 +296,18 @@ export async function notifyNewComment({ model, comment, owner, visitorLabel, ap
     }
   }
 
+  return delivered
+}
+
+export async function notifyNoEdits({ model, owner, visitorLabel, appUrl }) {
+  const delivered = []
+  if (!isTelegramConfigured() || !owner?.telegramChatId) return delivered
+  const built = buildNoEditsNotification({ model, visitorLabel, appUrl })
+  try {
+    await sendTelegramMessage(owner.telegramChatId, built.html, { replyMarkup: built.replyMarkup })
+    delivered.push('telegram')
+  } catch (error) {
+    console.error('Telegram no-edits notification failed:', error.message)
+  }
   return delivered
 }

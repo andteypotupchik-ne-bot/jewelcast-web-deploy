@@ -28,6 +28,7 @@ const TABS = [
 
 const PUBLIC_TOUR_KEY = 'jewelcast_public_tour_v1'
 const TOUCH_HINT_KEY = 'jewelcast_public_touch_hint_v1'
+const NO_EDITS_KEY = 'jewelcast_no_edits_v1_'
 const PUBLIC_TOUR_STEPS = [
   {
     target: 'client-view',
@@ -147,6 +148,8 @@ export default function PublicViewer() {
   const [passwordInput, setPasswordInput] = useState('')
   const [passwordError, setPasswordError] = useState('')
   const [tourOpen, setTourOpen] = useState(false)
+  const [noEditsSent, setNoEditsSent] = useState(false)
+  const [sendingNoEdits, setSendingNoEdits] = useState(false)
 
   const visitorLabel = meta?.visitor?.label || ''
   const adminPreview = Boolean(meta?.adminPreview)
@@ -211,8 +214,13 @@ export default function PublicViewer() {
     setSelectedComment(null)
     setError('')
     setPasswordError('')
+    try {
+      setNoEditsSent(Boolean(localStorage.getItem(`${NO_EDITS_KEY}${token}`)))
+    } catch {
+      setNoEditsSent(false)
+    }
     load()
-  }, [load])
+  }, [load, token])
 
   const unlockLink = (event) => {
     event.preventDefault()
@@ -568,6 +576,27 @@ export default function PublicViewer() {
     setToast('Готовим техкарту — файл скачается автоматически')
   }
 
+  const markNoEdits = async () => {
+    if (readOnlyView || noEditsSent || sendingNoEdits) return
+    setSendingNoEdits(true)
+    setError('')
+    try {
+      const result = await api.publicEvent(token, { type: 'no-edits' })
+      setNoEditsSent(true)
+      try {
+        localStorage.setItem(`${NO_EDITS_KEY}${token}`, '1')
+      } catch {
+        // ignore
+      }
+      setMoreOpen(false)
+      setToast(result?.deduped ? 'Дизайнер уже получил: правки не нужны' : 'Дизайнеру отправлено: правки не нужны')
+    } catch (err) {
+      setError(err.message || 'Не удалось отправить')
+    } finally {
+      setSendingNoEdits(false)
+    }
+  }
+
   const deleteForMe = async () => {
     setDeleting(true)
     try {
@@ -689,6 +718,24 @@ export default function PublicViewer() {
           </div>
 
           <div className="flex items-center gap-1.5 desktop:gap-2 shrink-0">
+            {!readOnlyView && (
+              <button
+                type="button"
+                onClick={markNoEdits}
+                disabled={noEditsSent || sendingNoEdits}
+                title="Сообщить дизайнеру, что правки не нужны"
+                aria-label="Правки не нужны"
+                className={`hidden desktop:inline-flex h-10 px-3 rounded-xl border text-xs font-semibold items-center gap-1.5 transition-colors shrink-0 ${
+                  noEditsSent || sendingNoEdits
+                    ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200 cursor-default'
+                    : 'border-emerald-400/40 text-emerald-200 hover:bg-emerald-400/10'
+                }`}
+              >
+                {sendingNoEdits ? <Spinner className="w-4 h-4" /> : <CheckIcon className="w-4 h-4" />}
+                {noEditsSent ? 'Правки не нужны ✓' : 'Правки не нужны'}
+              </button>
+            )}
+
             {!portfolioView && (
               <>
                 <button
@@ -803,6 +850,22 @@ export default function PublicViewer() {
                     )}
                     {!readOnlyView && (
                       <>
+                        <div className="my-1.5 h-px bg-border" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={markNoEdits}
+                          disabled={noEditsSent || sendingNoEdits}
+                          className={`${menuItem} text-emerald-200 disabled:opacity-70`}
+                        >
+                          {sendingNoEdits ? <Spinner className="w-4 h-4 shrink-0" /> : <CheckIcon className="w-4 h-4 shrink-0" />}
+                          <span className="flex-1">
+                            {noEditsSent ? 'Правки не нужны ✓' : 'Правки не нужны'}
+                            <span className="block text-[10px] text-muted mt-0.5">
+                              {noEditsSent ? 'Дизайнеру уже отправлено' : 'Сообщить дизайнеру'}
+                            </span>
+                          </span>
+                        </button>
                         <div className="my-1.5 h-px bg-border" />
                         <button
                           type="button"
@@ -952,6 +1015,9 @@ export default function PublicViewer() {
                 onSelect={setSelectedComment}
                 onDelete={readOnlyView ? undefined : setCommentToDelete}
                 onStartComment={readOnlyView ? undefined : startComment}
+                onNoEdits={readOnlyView ? undefined : markNoEdits}
+                noEditsSent={noEditsSent}
+                noEditsBusy={sendingNoEdits}
               />
             )}
           </div>
@@ -1019,6 +1085,9 @@ export default function PublicViewer() {
                   onSelect={setSelectedComment}
                   onDelete={readOnlyView ? undefined : setCommentToDelete}
                   onStartComment={readOnlyView ? undefined : startComment}
+                  onNoEdits={readOnlyView ? undefined : markNoEdits}
+                  noEditsSent={noEditsSent}
+                  noEditsBusy={sendingNoEdits}
                 />
               )}
             </div>
