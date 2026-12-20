@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave, isAdminUser, sanitizePortfolioLinks } from './db.js'
+import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave, isAdminUser, isDemoUser, sanitizePortfolioLinks } from './db.js'
 import { initPostgres, isPgReady, pgConfigured, closePool, pingPostgres } from './pg.js'
 import { createAdminRouter } from './admin.js'
 import { getPreviewToken } from './preview.js'
@@ -31,6 +31,7 @@ const ROOT = path.join(__dirname, '..')
 const DIST = path.join(ROOT, 'dist')
 const PORT = Number(process.env.PORT || 3001)
 const isProductionLike = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER) || Boolean(process.env.RENDER_EXTERNAL_URL)
+const DEMO_READONLY = process.env.DEMO_READONLY === '1' || (process.env.DEMO_READONLY !== '0' && isProductionLike)
 const HOST = process.env.HOST || (isProductionLike ? '0.0.0.0' : '127.0.0.1')
 const SESSION_COOKIE = 'jc_sid'
 const SESSION_TTL = 1000 * 60 * 60 * 24 * 30
@@ -161,6 +162,28 @@ app.use('/api', (req, res, next) => {
     } catch {
       return res.status(403).json({ error: 'bad_origin', message: 'Некорректный Origin' })
     }
+  }
+  next()
+})
+
+// Демо-аккаунт с публично известным паролем в production доступен только для чтения
+app.use((req, res, next) => {
+  if (!DEMO_READONLY || ['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next()
+  const pathname = String(req.path || '').toLowerCase()
+  if (!pathname.startsWith('/api/')) return next()
+  if (
+    pathname.startsWith('/api/auth/')
+    || pathname.startsWith('/api/public/')
+    || pathname.startsWith('/api/telegram/')
+  ) {
+    return next()
+  }
+  const user = currentUser(req)
+  if (isDemoUser(user)) {
+    return res.status(403).json({
+      error: 'demo_readonly',
+      message: 'Демо-аккаунт доступен только для просмотра. Зарегистрируйте свой кабинет, чтобы вносить изменения.',
+    })
   }
   next()
 })

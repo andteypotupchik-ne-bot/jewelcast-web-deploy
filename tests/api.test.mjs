@@ -992,6 +992,9 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     const addOwnerAgain = await admin.request('/api/admin/admins', { method: 'POST', json: { email: 'admin@example.test' } })
     assert.equal(addOwnerAgain.status, 409)
     assert.equal(addOwnerAgain.data.error, 'already_admin')
+    const addDemoAdmin = await admin.request('/api/admin/admins', { method: 'POST', json: { email: 'demo@jewelcast.local' } })
+    assert.equal(addDemoAdmin.status, 400)
+    assert.equal(addDemoAdmin.data.error, 'demo_protected')
 
     const addVictimAdmin = await admin.request('/api/admin/admins', { method: 'POST', json: { email: 'victim@example.test' } })
     assert.equal(addVictimAdmin.status, 200)
@@ -1161,4 +1164,39 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(audit.text.includes('admin-pass-123'), false)
     assert.equal(audit.text.includes('victim-pass-123'), false)
   })
+})
+
+test('public demo account is read-only in protected mode', async (t) => {
+  const server = await startServer({ DEMO_READONLY: '1' })
+  t.after(() => server.stop())
+  const { base } = server
+  const client = createClient(base)
+  const login = await client.request('/api/auth/login', {
+    method: 'POST',
+    json: { email: 'demo@jewelcast.local', password: 'jewelcast' },
+  })
+  assert.equal(login.status, 200)
+  assert.equal(login.data.user.isAdmin, false)
+  assert.equal(login.data.user.name, 'Анна Ювелир')
+
+  const patchProfile = await client.request('/api/me', { method: 'PATCH', json: { name: 'Взлом' } })
+  assert.equal(patchProfile.status, 403)
+  assert.equal(patchProfile.data.error, 'demo_readonly')
+  const upload = await client.request('/api/models', {
+    method: 'POST',
+    json: { name: 'Лишнее', fileName: 'extra.stl', dataBase64: tinyBinaryStl().toString('base64') },
+  })
+  assert.equal(upload.status, 403)
+  assert.equal(upload.data.error, 'demo_readonly')
+  const changePassword = await client.request('/api/me/password', {
+    method: 'POST',
+    json: { currentPassword: 'jewelcast', newPassword: 'hacked-pass-1' },
+  })
+  assert.equal(changePassword.status, 403)
+  const deleteAccount = await client.request('/api/me', { method: 'DELETE', json: { password: 'jewelcast' } })
+  assert.equal(deleteAccount.status, 403)
+  const demoMeta = await fetch(`${base}/api/public/demo-link`).then((response) => response.json())
+  assert.equal(demoMeta.model?.name, 'JewelCast')
+  const logout = await client.request('/api/auth/logout', { method: 'POST' })
+  assert.equal(logout.status, 200)
 })

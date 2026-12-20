@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import express from 'express'
-import { db, save, flushRemoteSave, isAdminUser, isOwnerUser, envAdminEmails } from './db.js'
+import { db, save, flushRemoteSave, isAdminUser, isOwnerUser, isDemoUser, envAdminEmails } from './db.js'
 import { deleteUploadFile, getFileStorageBackend } from './files.js'
 import { pgConfigured, isPgReady } from './pg.js'
 import { createPreviewToken } from './preview.js'
@@ -490,6 +490,9 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
         error: 'user_not_found',
         message: 'Пользователь с таким email ещё не зарегистрирован. Попросите его создать аккаунт и повторите.',
       })
+    }
+    if (isDemoUser(target)) {
+      return res.status(400).json({ error: 'demo_protected', message: 'Демо-аккаунт нельзя назначить администратором' })
     }
     if (isAdminUser(target)) {
       return res.status(409).json({ error: 'already_admin', message: 'Этот пользователь уже администратор' })

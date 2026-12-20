@@ -2,92 +2,147 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { db, save } from './db.js'
+import { db, save, isDemoUser, DEMO_USER_ID, DEMO_USER_EMAIL } from './db.js'
 import { saveUploadFile } from './files.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(__dirname, '..')
-const DEMO_EMAIL = 'demo@jewelcast.local'
 const DEMO_PASSWORD = 'jewelcast'
+const DEMO_NAME = 'Анна Ювелир'
+const DEMO_MODEL_ID = 'demo-model'
+const DEMO_STORED_NAME = 'demo-model.stl'
+const DEMO_SHARE_TOKEN = 'demo-link'
+const DEMO_STATS = {
+  volume: 16009.524386637995,
+  bbox: { x: 59.65543746948242, y: 9, z: 88.28696823120117 },
+  polygons: 1490,
+}
+const DEMO_MESH = { isWatertight: true, openEdges: 0, totalEdges: 2234 }
 
-export async function seedDemo() {
-  if (db.users.length > 0) {
-    let changed = false
-    for (const model of db.models) {
-      if (
-        model.name === 'Кольцо «Волна»'
-        && (model.shareToken === 'demo-link' || model.fileName === 'test-model.stl')
-      ) {
-        model.name = 'JewelCast'
-        model.updatedAt = new Date().toISOString()
-        changed = true
-      }
-    }
-    const demo = db.models.find((m) => m.shareToken === 'demo-link')
-    if (demo) {
-      if (!demo.thumbnail) {
-        demo.thumbnail = '/demo-thumb.png'
-        changed = true
-      }
-      if (demo.smoothing === undefined) {
-        demo.smoothing = true
-        changed = true
-      }
-      if (!Array.isArray(demo.parts)) {
-        demo.parts = []
-        changed = true
-      }
-    }
-    if (changed) save()
-    return
-  }
-  const source = path.join(ROOT, 'public', 'test-model.stl')
-  if (!fs.existsSync(source)) return
-
+function demoPasswordFields() {
   const salt = crypto.randomBytes(16).toString('hex')
   const passwordHash = crypto.scryptSync(DEMO_PASSWORD, salt, 64).toString('hex')
-  const user = {
-    id: 'demo-designer',
-    email: DEMO_EMAIL,
-    name: 'Анна Ювелир',
-    salt,
-    passwordHash,
-    emailVerified: true,
-    notifyEmail: false,
-    createdAt: new Date().toISOString(),
-  }
-  db.users.push(user)
+  return { salt, passwordHash }
+}
 
-  const id = 'demo-model'
-  const storedName = 'demo-model.stl'
-  await saveUploadFile(storedName, fs.readFileSync(source))
-  db.models.push({
+// Публичный демо-аккаунт всегда возвращается к известному паролю и нейтральному профилю,
+// чтобы посетители не могли забрать его себе или сломать демо-доступ.
+function ensureDemoUser() {
+  const access = demoPasswordFields()
+  let user = db.users.find((item) => isDemoUser(item))
+  let created = false
+  if (!user) {
+    user = {
+      id: DEMO_USER_ID,
+      email: DEMO_USER_EMAIL,
+      name: DEMO_NAME,
+      avatar: null,
+      portfolio: '',
+      portfolioLink: '',
+      portfolioLinks: [],
+      ...access,
+      emailVerified: true,
+      notifyEmail: false,
+      createdAt: new Date().toISOString(),
+    }
+    db.users.push(user)
+    created = true
+  } else {
+    user.email = DEMO_USER_EMAIL
+    user.name = DEMO_NAME
+    user.avatar = null
+    user.portfolio = ''
+    user.portfolioLink = ''
+    user.portfolioLinks = []
+    user.notifyEmail = false
+    user.emailVerified = true
+    user.salt = access.salt
+    user.passwordHash = access.passwordHash
+    delete user.isAdmin
+    user.telegramChatId = null
+    user.telegramLinkCode = null
+    user.telegramLinkCodeExpiresAt = null
+    delete user.resetTokenHash
+    delete user.resetTokenExpiresAt
+    delete user.verifyTokenHash
+    delete user.verifyTokenExpiresAt
+  }
+  return { user, created }
+}
+
+function newDemoModel(user, buffer) {
+  const now = new Date().toISOString()
+  const id = db.models.some((item) => item.id === DEMO_MODEL_ID)
+    ? `demo-model-${crypto.randomBytes(4).toString('hex')}`
+    : DEMO_MODEL_ID
+  return {
     id,
     ownerId: user.id,
     ownerName: user.name,
     name: 'JewelCast',
     fileName: 'test-model.stl',
-    storedName,
-    size: fs.statSync(source).size,
-    stats: {
-      volume: 16009.524386637995,
-      bbox: { x: 59.65543746948242, y: 9, z: 88.28696823120117 },
-      polygons: 1490,
-    },
-    meshCheck: { isWatertight: true, openEdges: 0, totalEdges: 2234 },
+    storedName: DEMO_STORED_NAME,
+    size: buffer.length,
+    stats: structuredClone(DEMO_STATS),
+    meshCheck: { ...DEMO_MESH },
     smoothing: true,
     parts: [],
     thumbnail: '/demo-thumb.png',
-    shareToken: 'demo-link',
+    shareToken: DEMO_SHARE_TOKEN,
     shareRevokedAt: null,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    shareExpiresAt: null,
+    sharePasswordSalt: null,
+    sharePasswordHash: null,
+    createdAt: now,
+    updatedAt: now,
     comments: [],
     events: [],
     visitors: {},
     deletedFor: {},
     deletedAt: null,
-  })
+  }
+}
+
+export async function seedDemo() {
+  const { user, created } = ensureDemoUser()
+  const source = path.join(ROOT, 'public', 'test-model.stl')
+  if (fs.existsSync(source)) {
+    const buffer = fs.readFileSync(source)
+    let model = db.models.find((item) => item.shareToken === DEMO_SHARE_TOKEN)
+      || db.models.find((item) => item.id === DEMO_MODEL_ID && item.ownerId === user.id)
+    if (!model) model = newDemoModel(user, buffer)
+    if (!db.models.includes(model)) db.models.push(model)
+    const storedName = model.storedName || DEMO_STORED_NAME
+    // Восстанавливаем файл, даже если модель или её файлы удалили через демо-аккаунт
+    try {
+      await saveUploadFile(storedName, buffer)
+    } catch (error) {
+      console.error('Не удалось сохранить файл демо-модели:', error.message)
+    }
+    model.ownerId = user.id
+    model.ownerName = user.name
+    model.name = 'JewelCast'
+    model.fileName = 'test-model.stl'
+    model.storedName = storedName
+    model.size = buffer.length
+    if (!model.stats) model.stats = structuredClone(DEMO_STATS)
+    if (!model.meshCheck) model.meshCheck = { ...DEMO_MESH }
+    model.smoothing = true
+    model.parts = []
+    if (!model.thumbnail) model.thumbnail = '/demo-thumb.png'
+    model.shareToken = DEMO_SHARE_TOKEN
+    model.shareRevokedAt = null
+    model.shareExpiresAt = null
+    model.sharePasswordSalt = null
+    model.sharePasswordHash = null
+    model.deletedAt = null
+    model.updatedAt = new Date().toISOString()
+    if (!model.createdAt) model.createdAt = model.updatedAt
+    if (!Array.isArray(model.comments)) model.comments = []
+    if (!Array.isArray(model.events)) model.events = []
+    if (!model.visitors || typeof model.visitors !== 'object') model.visitors = {}
+    if (!model.deletedFor || typeof model.deletedFor !== 'object') model.deletedFor = {}
+  }
   save()
-  console.log(`Демо-доступ: ${DEMO_EMAIL} / ${DEMO_PASSWORD}`)
+  if (created) console.log(`Демо-доступ: ${DEMO_USER_EMAIL} / ${DEMO_PASSWORD}`)
 }

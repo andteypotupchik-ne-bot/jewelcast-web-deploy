@@ -174,6 +174,15 @@ export function envAdminEmails() {
   return [...adminEmails()]
 }
 
+export const DEMO_USER_ID = 'demo-designer'
+export const DEMO_USER_EMAIL = 'demo@jewelcast.local'
+
+// Публичный демо-аккаунт с известным паролем: только просмотр, никогда не администратор
+export function isDemoUser(user) {
+  if (!user) return false
+  return user.id === DEMO_USER_ID || String(user.email || '').trim().toLowerCase() === DEMO_USER_EMAIL
+}
+
 // Владелец сервиса задаётся через ADMIN_EMAILS и не может быть снят или заблокирован из панели.
 export function isOwnerUser(user) {
   if (!user) return false
@@ -182,6 +191,7 @@ export function isOwnerUser(user) {
 
 export function isAdminUser(user) {
   if (!user) return false
+  if (isDemoUser(user)) return false
   if (isOwnerUser(user)) return true
   return user.isAdmin === true
 }
