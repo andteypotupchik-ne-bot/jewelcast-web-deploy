@@ -10,6 +10,7 @@ import ResetPassword from './pages/ResetPassword'
 import VerifyEmail from './pages/VerifyEmail'
 import Legal from './pages/Legal'
 import Admin from './pages/Admin'
+import NotFound from './pages/NotFound'
 import { useStore } from './store'
 import { Spinner } from './components/ui/Bits'
 import ErrorBoundary from './components/ErrorBoundary'
@@ -25,6 +26,14 @@ function RequireAuth({ children }) {
   }
   if (!user) return <Navigate to="/" replace />
   return children
+}
+
+function RootRoute() {
+  if (typeof window !== 'undefined') {
+    const { pathname } = window.location
+    if (pathname && pathname !== '/' && pathname !== '/index.html') return <NotFound />
+  }
+  return <Landing />
 }
 
 function RequireAdmin({ children }) {
@@ -64,7 +73,7 @@ export default function App() {
         <GlobalShortcuts />
         <ErrorBoundary>
         <Routes>
-          <Route path="/" element={<Landing />} />
+          <Route path="/" element={<RootRoute />} />
           <Route path="/library" element={<RequireAuth><Library /></RequireAuth>} />
           <Route path="/model/:id" element={<RequireAuth><ModelWorkspace /></RequireAuth>} />
           <Route path="/v/:token" element={<PublicViewer />} />
@@ -74,7 +83,7 @@ export default function App() {
           <Route path="/privacy" element={<Legal kind="privacy" />} />
           <Route path="/terms" element={<Legal kind="terms" />} />
           <Route path="/admin" element={<RequireAdmin><Admin /></RequireAdmin>} />
-          <Route path="*" element={<Navigate to="/" replace />} />
+          <Route path="*" element={<NotFound />} />
         </Routes>
         </ErrorBoundary>
       </AuthProvider>

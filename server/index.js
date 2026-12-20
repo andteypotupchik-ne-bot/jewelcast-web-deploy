@@ -2174,6 +2174,8 @@ if (fs.existsSync(DIST)) {
     if (req.path.startsWith('/api')) return next()
     // Отсутствующие файлы с расширением (js/css/png/stl/...) должны давать 404, а не HTML приложения
     if (/\.[A-Za-z0-9]{1,8}$/.test(req.path)) return res.status(404).type('text/plain').send('Not found')
+    const isRootDocument = req.path === '/' || req.path === '/index.html'
+    res.status(isRootDocument ? 200 : 404)
     res.setHeader('Cache-Control', 'no-cache')
     res.sendFile(path.join(DIST, 'index.html'))
   })
