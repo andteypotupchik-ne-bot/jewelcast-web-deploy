@@ -182,6 +182,41 @@ export function isAdminUser(user) {
   return user.isAdmin === true
 }
 
+export function sanitizePortfolioLinks(value, legacyLink = '') {
+  const source = Array.isArray(value) ? value : []
+  const links = []
+  for (const item of source) {
+    if (!item || typeof item !== 'object') continue
+    const url = String(item.url || '').trim()
+    if (!url || url.length > 500 || !/^https?:\/\//i.test(url)) continue
+    let host = ''
+    try {
+      const parsed = new URL(url)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue
+      host = parsed.hostname.replace(/^www\./i, '')
+    } catch {
+      continue
+    }
+    const label = String(item.label || '').trim().slice(0, 40) || host.slice(0, 40) || 'Ссылка'
+    links.push({ label, url })
+    if (links.length >= 8) break
+  }
+  if (links.length === 0 && typeof legacyLink === 'string') {
+    const url = legacyLink.trim()
+    if (url && url.length <= 500 && /^https?:\/\//i.test(url)) {
+      try {
+        const parsed = new URL(url)
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          links.push({ label: 'Портфолио', url })
+        }
+      } catch {
+        // некорректная старая ссылка — не показываем
+      }
+    }
+  }
+  return links
+}
+
 export function publicUser(user) {
   if (!user) return null
   return {
@@ -191,6 +226,7 @@ export function publicUser(user) {
     avatar: safeAvatar(user.avatar),
     portfolio: user.portfolio || '',
     portfolioLink: user.portfolioLink || '',
+    portfolioLinks: sanitizePortfolioLinks(user.portfolioLinks, user.portfolioLink),
     notifyEmail: user.notifyEmail !== false,
     createdAt: user.createdAt,
     emailVerified: Boolean(user.emailVerified),

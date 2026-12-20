@@ -732,6 +732,153 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(missing.status, 404)
   })
 
+  await t.test('portfolio: external links, direct upload and view-only models', async () => {
+    const designer = createClient(base)
+    const registered = await designer.request('/api/auth/register', {
+      method: 'POST',
+      json: { email: 'portfolio@example.test', name: 'Портфолио Тест', password: 'portfolio-pass-123' },
+    })
+    assert.equal(registered.status, 200)
+    const designerId = registered.data.user.id
+
+    const profile = await designer.request('/api/me', {
+      method: 'PATCH',
+      json: {
+        portfolio: 'Делаю кольца и серьги на заказ.',
+        portfolioLinks: [
+          { label: 'Kwork', url: 'https://kwork.ru/user/test' },
+          { label: '', url: 'https://www.fl.ru/users/test' },
+        ],
+      },
+    })
+    assert.equal(profile.status, 200)
+    assert.equal(profile.data.user.portfolioLinks.length, 2)
+    assert.deepEqual(profile.data.user.portfolioLinks[0], { label: 'Kwork', url: 'https://kwork.ru/user/test' })
+    assert.deepEqual(profile.data.user.portfolioLinks[1], { label: 'fl.ru', url: 'https://www.fl.ru/users/test' })
+
+    const badLink = await designer.request('/api/me', {
+      method: 'PATCH',
+      json: { portfolioLinks: [{ label: 'XSS', url: 'javascript:alert(1)' }] },
+    })
+    assert.equal(badLink.status, 400)
+    assert.equal(badLink.data.error, 'bad_link')
+    const tooManyLinks = await designer.request('/api/me', {
+      method: 'PATCH',
+      json: {
+        portfolioLinks: Array.from({ length: 9 }, (_, index) => ({
+          label: `Ссылка ${index + 1}`,
+          url: `https://example.com/${index + 1}`,
+        })),
+      },
+    })
+    assert.equal(tooManyLinks.status, 400)
+    assert.equal(tooManyLinks.data.error, 'too_many_links')
+
+    const visibleUpload = await designer.request('/api/models', {
+      method: 'POST',
+      json: {
+        name: 'Витринное кольцо',
+        fileName: 'showcase.stl',
+        dataBase64: tinyBinaryStl().toString('base64'),
+        portfolioVisible: true,
+      },
+    })
+    assert.equal(visibleUpload.status, 200)
+    assert.equal(visibleUpload.data.model.portfolioVisible, true)
+    const visibleId = visibleUpload.data.model.id
+    const hiddenUpload = await designer.request('/api/models', {
+      method: 'POST',
+      json: {
+        name: 'Скрытая модель',
+        fileName: 'hidden.stl',
+        dataBase64: tinyBinaryStl().toString('base64'),
+      },
+    })
+    assert.equal(hiddenUpload.status, 200)
+    assert.equal(hiddenUpload.data.model.portfolioVisible, false)
+    const hiddenId = hiddenUpload.data.model.id
+
+    const publicPortfolio = await fetch(`${base}/api/portfolio/${designerId}`)
+    assert.equal(publicPortfolio.status, 200)
+    const portfolioData = await publicPortfolio.json()
+    assert.equal(portfolioData.designer.portfolio, 'Делаю кольца и серьги на заказ.')
+    assert.equal(portfolioData.designer.portfolioLinks.length, 2)
+    assert.equal(portfolioData.designer.portfolioLinks[0].label, 'Kwork')
+    assert.equal(portfolioData.models.length, 1)
+    assert.equal(portfolioData.models[0].name, 'Витринное кольцо')
+    assert.equal(portfolioData.models[0].id, visibleId)
+    assert.equal(typeof portfolioData.models[0].portfolioToken, 'string')
+    assert.equal('shareToken' in portfolioData.models[0], false)
+    const portfolioToken = portfolioData.models[0].portfolioToken
+
+    const portfolioMeta = await fetch(`${base}/api/public/${portfolioToken}`)
+    assert.equal(portfolioMeta.status, 200)
+    const meta = await portfolioMeta.json()
+    assert.equal(meta.portfolioView, true)
+    assert.equal(meta.adminPreview, undefined)
+    assert.deepEqual(meta.model.comments, [])
+    assert.equal(meta.visitor, null)
+
+    const directDownload = await fetch(`${base}/api/public/${portfolioToken}/model?download=1`)
+    assert.equal(directDownload.status, 403)
+    assert.equal((await directDownload.json()).error, 'download_disabled')
+    const renderFile = await fetch(`${base}/api/public/${portfolioToken}/model`)
+    assert.equal(renderFile.status, 200)
+    assert.equal(renderFile.headers.get('content-type'), 'model/stl')
+    assert.equal(renderFile.headers.get('content-disposition'), null)
+    assert.equal(renderFile.headers.get('cache-control'), 'private, no-store')
+    await renderFile.arrayBuffer()
+
+    const portfolioEvent = await fetch(`${base}/api/public/${portfolioToken}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visitorId: VISITOR_A, type: 'download-model' }),
+    })
+    assert.equal(portfolioEvent.status, 403)
+    assert.equal((await portfolioEvent.json()).error, 'portfolio_view_readonly')
+    const portfolioComment = await fetch(`${base}/api/public/${portfolioToken}/comments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visitorId: VISITOR_A, text: 'нельзя', point: { x: 0, y: 0, z: 0 } }),
+    })
+    assert.equal(portfolioComment.status, 403)
+    const portfolioDelete = await fetch(`${base}/api/public/${portfolioToken}/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visitorId: VISITOR_A }),
+    })
+    assert.equal(portfolioDelete.status, 403)
+    const portfolioStream = await fetch(`${base}/api/public/${portfolioToken}/stream`)
+    assert.equal(portfolioStream.status, 403)
+    assert.equal((await portfolioStream.json()).error, 'portfolio_view_readonly')
+
+    // Обычная публичная ссылка на другую модель по-прежнему позволяет скачать STL.
+    const share = await designer.request(`/api/models/${hiddenId}/share`, { method: 'POST' })
+    assert.equal(share.status, 200)
+    const shareDownload = await fetch(`${base}/api/public/${share.data.token}/model?download=1`)
+    assert.equal(shareDownload.status, 200)
+    assert.match(shareDownload.headers.get('content-disposition') || '', /^attachment;/)
+    await shareDownload.arrayBuffer()
+
+    // Скрытие из портфолио закрывает портфолио-ссылку, возврат — открывает снова.
+    const hidden = await designer.request(`/api/models/${visibleId}`, {
+      method: 'PATCH',
+      json: { portfolioVisible: false },
+    })
+    assert.equal(hidden.status, 200)
+    const emptyPortfolio = await fetch(`${base}/api/portfolio/${designerId}`).then((r) => r.json())
+    assert.equal(emptyPortfolio.models.length, 0)
+    const closedMeta = await fetch(`${base}/api/public/${portfolioToken}`)
+    assert.equal(closedMeta.status, 404)
+    const shown = await designer.request(`/api/models/${visibleId}`, {
+      method: 'PATCH',
+      json: { portfolioVisible: true },
+    })
+    assert.equal(shown.status, 200)
+    const reopenedMeta = await fetch(`${base}/api/public/${portfolioToken}`)
+    assert.equal(reopenedMeta.status, 200)
+  })
+
   await t.test('admin panel: access control, analytics, moderation and audit', async () => {
     const admin = createClient(base)
     const adminRegister = await admin.request('/api/auth/register', {

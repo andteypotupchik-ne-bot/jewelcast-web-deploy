@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave, isAdminUser } from './db.js'
+import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave, isAdminUser, sanitizePortfolioLinks } from './db.js'
 import { initPostgres, isPgReady, pgConfigured, closePool, pingPostgres } from './pg.js'
 import { createAdminRouter } from './admin.js'
 import { getPreviewToken } from './preview.js'
@@ -343,12 +343,20 @@ async function linkPasswordOk(req, model) {
 }
 
 async function checkPublicAccess(req, res, model) {
-  const preview = getPreviewToken(req.params.token)
+  const token = req.params.token
+  const preview = getPreviewToken(token)
   if (preview) {
     const session = currentSession(req)
     const viewer = session ? db.users.find((user) => user.id === session.userId) : null
     if (!model || !viewer || viewer.blocked || !isAdminUser(viewer) || viewer.id !== preview.adminId || model.id !== preview.modelId) {
       res.status(403).json({ error: 'admin_preview_forbidden', message: 'Предпросмотр доступен только администратору' })
+      return false
+    }
+    return true
+  }
+  if (isPortfolioToken(token)) {
+    if (!model || !model.portfolioVisible || model.deletedAt) {
+      res.status(404).json({ error: 'not_found', message: 'Модель не найдена в портфолио' })
       return false
     }
     return true
@@ -600,6 +608,37 @@ function normalizeEmail(value) {
   return String(value || '').trim().toLowerCase()
 }
 
+function parsePortfolioLinksInput(raw) {
+  if (!Array.isArray(raw)) return { error: 'bad_link', message: 'Передайте список ссылок' }
+  if (raw.length > 8) return { error: 'too_many_links', message: 'Можно добавить не больше 8 ссылок' }
+  const links = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const url = String(item.url || '').trim()
+    const label = String(item.label || '').trim().slice(0, 40)
+    if (!url) {
+      if (label) return { error: 'bad_link', message: 'Укажите ссылку или удалите строку' }
+      continue
+    }
+    if (url.length > 500) return { error: 'bad_link', message: 'Ссылка слишком длинная' }
+    if (!/^https?:\/\//i.test(url)) {
+      return { error: 'bad_link', message: 'Ссылка должна начинаться с http:// или https://' }
+    }
+    let parsed
+    try {
+      parsed = new URL(url)
+    } catch {
+      return { error: 'bad_link', message: 'Некорректная ссылка' }
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { error: 'bad_link', message: 'Поддерживаются только ссылки http:// или https://' }
+    }
+    const host = parsed.hostname.replace(/^www\./i, '').slice(0, 40)
+    links.push({ label: label || host || 'Ссылка', url })
+  }
+  return { links }
+}
+
 function publicModel(model, user) {
   return {
     id: model.id,
@@ -774,12 +813,27 @@ function addEvent(model, visitorId, type, extra = {}) {
   )
 }
 
+function ensurePortfolioToken(model) {
+  if (!model) return false
+  if (model.portfolioToken) return false
+  model.portfolioToken = crypto.randomBytes(20).toString('hex')
+  return true
+}
+
+function isPortfolioToken(token) {
+  if (!token) return false
+  if (db.models.some((m) => m.shareToken === token)) return false
+  return db.models.some((m) => m.portfolioToken === token)
+}
+
 function findModelByToken(token) {
   const direct = db.models.find((m) => m.shareToken === token)
   if (direct) return direct
+  const portfolio = db.models.find((m) => m.portfolioToken === token)
+  if (portfolio) return portfolio
   const preview = getPreviewToken(token)
   if (!preview) return null
-  return db.models.find((m) => m.id === preview.modelId)
+  return db.models.find((m) => m.id === preview.modelId) || null
 }
 
 function isLinkAlive(model) {
@@ -1120,18 +1174,27 @@ app.patch('/api/me', requireUser, (req, res) => {
   let nextPortfolio = req.user.portfolio || ''
   if (typeof body.portfolio === 'string') nextPortfolio = body.portfolio.trim().slice(0, 2000)
   let nextPortfolioLink = req.user.portfolioLink || ''
-  if (Object.prototype.hasOwnProperty.call(body, 'portfolioLink')) {
+  let nextPortfolioLinks = sanitizePortfolioLinks(req.user.portfolioLinks, req.user.portfolioLink)
+  if (Object.prototype.hasOwnProperty.call(body, 'portfolioLinks')) {
+    const parsed = parsePortfolioLinksInput(body.portfolioLinks)
+    if (parsed.error) return res.status(400).json(parsed)
+    nextPortfolioLinks = parsed.links
+    nextPortfolioLink = nextPortfolioLinks[0]?.url || ''
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'portfolioLink') && !Object.prototype.hasOwnProperty.call(body, 'portfolioLinks')) {
     const raw = String(body.portfolioLink || '').trim()
     if (raw && !/^https?:\/\//i.test(raw)) {
       return res.status(400).json({ error: 'bad_link', message: 'Ссылка должна начинаться с http:// или https://' })
     }
     nextPortfolioLink = raw.slice(0, 300)
+    nextPortfolioLinks = raw ? sanitizePortfolioLinks([{ label: 'Портфолио', url: nextPortfolioLink }]) : []
   }
   if (typeof body.notifyEmail === 'boolean') req.user.notifyEmail = body.notifyEmail
   req.user.name = nextName
   req.user.avatar = nextAvatar
   req.user.portfolio = nextPortfolio
   req.user.portfolioLink = nextPortfolioLink
+  req.user.portfolioLinks = nextPortfolioLinks
   for (const model of db.models) {
     if (model.ownerId === req.user.id) model.ownerName = nextName
   }
@@ -1598,7 +1661,8 @@ app.post('/api/models', requireUser, jsonUpload, async (req, res) => {
     smoothing: smoothing !== false,
     parts: savedParts,
     thumbnail: sanitizeImageDataUrl(thumbnail),
-    portfolioVisible: false,
+    portfolioVisible: req.body?.portfolioVisible === true,
+    portfolioToken: crypto.randomBytes(20).toString('hex'),
     shareToken: null,
     shareRevokedAt: null,
     shareExpiresAt: null,
@@ -1651,7 +1715,10 @@ app.patch('/api/models/:id', requireUser, (req, res) => {
   const name = String(req.body?.name || '').trim()
   if (name) model.name = name.slice(0, 160)
   if (typeof req.body?.smoothing === 'boolean') model.smoothing = req.body.smoothing
-  if (typeof req.body?.portfolioVisible === 'boolean') model.portfolioVisible = req.body.portfolioVisible
+  if (typeof req.body?.portfolioVisible === 'boolean') {
+    model.portfolioVisible = req.body.portfolioVisible
+    if (model.portfolioVisible && !model.portfolioToken) model.portfolioToken = crypto.randomBytes(20).toString('hex')
+  }
   model.updatedAt = new Date().toISOString()
   save()
   broadcastModel(model, { kind: 'model-updated' })
@@ -1827,6 +1894,9 @@ app.delete('/api/models/:id/comments/:commentId', requireUser, (req, res) => {
 app.get('/api/public/:token/stream', async (req, res) => {
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
+  if (isPortfolioToken(req.params.token)) {
+    return res.status(403).json({ error: 'portfolio_view_readonly', message: 'Портфолио доступно только для просмотра' })
+  }
   if (!checkRateLimit(`public-stream:${req.ip}`, 120, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много подключений. Попробуйте позже.' })
   }
@@ -1842,13 +1912,15 @@ app.get('/api/public/:token', async (req, res) => {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
   const preview = Boolean(getPreviewToken(req.params.token))
+  const portfolioView = isPortfolioToken(req.params.token)
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
-  if (!preview && rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
-  if (preview) {
+  if (!preview && !portfolioView && rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (preview || portfolioView) {
     return res.json({
       deleted: false,
-      adminPreview: true,
+      adminPreview: preview || undefined,
+      portfolioView: portfolioView || undefined,
       model: {
         name: model.name,
         fileName: model.fileName,
@@ -1868,7 +1940,9 @@ app.get('/api/public/:token', async (req, res) => {
           stats: part.stats,
           meshCheck: part.meshCheck,
         })),
-        comments: (model.comments || []).filter((comment) => !comment.hidden).map(publicComment),
+        comments: portfolioView
+          ? []
+          : (model.comments || []).filter((comment) => !comment.hidden).map(publicComment),
       },
       visitor: null,
     })
@@ -1917,9 +1991,13 @@ app.get('/api/public/:token/model', async (req, res) => {
   if (!checkRateLimit(`public-file:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много скачиваний. Попробуйте позже.' })
   }
+  const portfolioView = isPortfolioToken(req.params.token)
+  if (portfolioView && req.query.download === '1') {
+    return res.status(403).json({ error: 'download_disabled', message: 'Скачивание моделей из портфолио отключено' })
+  }
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
-  if (!getPreviewToken(req.params.token)) {
+  if (!getPreviewToken(req.params.token) && !portfolioView) {
     if (rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
     if (visitorId && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
       return res.status(410).json({ error: 'deleted_for_visitor' })
@@ -1929,9 +2007,10 @@ app.get('/api/public/:token/model', async (req, res) => {
   if (!resolved) return res.status(404).json({ error: 'part_not_found' })
   const localFile = await ensureLocalFile(resolved.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing' })
-  const asDownload = req.query.download === '1'
   res.setHeader('Content-Type', 'model/stl')
-  if (asDownload) {
+  if (portfolioView) {
+    res.setHeader('Cache-Control', 'private, no-store')
+  } else if (req.query.download === '1') {
     res.setHeader('Content-Disposition', contentDisposition(resolved.fileName, false))
   }
   res.sendFile(localFile)
@@ -1941,6 +2020,7 @@ app.post('/api/public/:token/events', async (req, res) => {
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'Предпросмотр доступен только для просмотра' })
+  if (isPortfolioToken(req.params.token)) return res.status(403).json({ error: 'portfolio_view_readonly', message: 'Портфолио доступно только для просмотра' })
   if (!checkRateLimit(`public-events:${model.id}:${req.ip}`, 400, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много событий. Попробуйте позже.' })
   }
@@ -1971,6 +2051,7 @@ app.post('/api/public/:token/comments', async (req, res) => {
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя оставлять правки' })
+  if (isPortfolioToken(req.params.token)) return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя оставлять правки' })
   if (!checkRateLimit(`public-comment:${req.ip}:${model.id}`, 60, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много правок подряд. Попробуйте позже.' })
   }
@@ -2019,6 +2100,7 @@ app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя изменять правки' })
+  if (isPortfolioToken(req.params.token)) return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя изменять правки' })
   if (!checkRateLimit(`public-comment-delete:${req.ip}`, 120, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
@@ -2041,6 +2123,7 @@ app.post('/api/public/:token/delete', async (req, res) => {
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя удалять модель' })
+  if (isPortfolioToken(req.params.token)) return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя удалять модель' })
   if (!checkRateLimit(`public-delete:${req.ip}`, 60, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
@@ -2058,20 +2141,23 @@ app.post('/api/public/:token/delete', async (req, res) => {
 app.get('/api/portfolio/:userId', (req, res) => {
   const user = db.users.find((item) => item.id === req.params.userId)
   if (!user) return res.status(404).json({ error: 'not_found', message: 'Дизайнер не найден' })
+  let tokensChanged = false
   const models = db.models
     .filter((m) => m.ownerId === user.id && !m.deletedAt && m.portfolioVisible)
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
-    .map((m) => ({
-      id: m.id,
-      name: m.name,
-      fileName: m.fileName,
-      thumbnail: m.thumbnail || null,
-      size: m.size,
-      stats: m.stats,
-      createdAt: m.createdAt,
-      shareToken: isLinkAlive(m) ? m.shareToken : null,
-      shareHasPassword: Boolean(m.sharePasswordHash),
-    }))
+    .map((m) => {
+      if (ensurePortfolioToken(m)) tokensChanged = true
+      return {
+        id: m.id,
+        name: m.name,
+        thumbnail: m.thumbnail || null,
+        size: m.size,
+        stats: m.stats,
+        createdAt: m.createdAt,
+        portfolioToken: m.portfolioToken,
+      }
+    })
+  if (tokensChanged) save()
   const pub = publicUser(user)
   res.json({
     designer: {
@@ -2080,6 +2166,7 @@ app.get('/api/portfolio/:userId', (req, res) => {
       avatar: pub.avatar,
       portfolio: pub.portfolio,
       portfolioLink: pub.portfolioLink,
+      portfolioLinks: pub.portfolioLinks,
       createdAt: pub.createdAt,
     },
     models,

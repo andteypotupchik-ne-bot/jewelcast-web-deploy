@@ -5,7 +5,7 @@ import { api } from '../api'
 import { prepareModelUpload, fileToBase64 } from '../upload'
 import { UploadIcon, PlusIcon, TrashIcon } from './ui/icons'
 
-export default function UploadModal({ open, onClose, onUploaded }) {
+export default function UploadModal({ open, onClose, onUploaded, portfolioDefault = false }) {
   const [prepared, setPrepared] = useState(null)
   const [parts, setParts] = useState([])
   const [busy, setBusy] = useState(false)
@@ -87,7 +87,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
   const upload = async () => {
     if (!prepared) return
     setBusy(true)
-    setPhase(parts.length ? 'Загружаем сборку и детали…' : 'Загружаем модель в библиотеку…')
+    setPhase(parts.length ? 'Загружаем сборку и детали…' : (portfolioDefault ? 'Загружаем модель в портфолио…' : 'Загружаем модель в библиотеку…'))
     setError('')
     try {
       let payload
@@ -146,7 +146,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
           parts: partsPayload,
         }
       }
-      const data = await api.uploadModel(payload)
+      const data = await api.uploadModel(portfolioDefault ? { ...payload, portfolioVisible: true } : payload)
       onUploaded?.(data.model)
       onClose?.()
     } catch (err) {
@@ -174,8 +174,10 @@ export default function UploadModal({ open, onClose, onUploaded }) {
     <Modal
       open={open}
       onClose={busy ? undefined : onClose}
-      title="Новая модель"
-      subtitle="Сборка и детали в STL, до 200 МБ суммарно"
+      title={portfolioDefault ? 'Новая модель в портфолио' : 'Новая модель'}
+      subtitle={portfolioDefault
+        ? 'STL до 200 МБ · модель появится в портфолио, гости смогут только смотреть её без скачивания'
+        : 'Сборка и детали в STL, до 200 МБ суммарно'}
       width="max-w-2xl"
       footer={
         <div className="flex gap-2">
@@ -186,7 +188,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
             className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center justify-center gap-2"
           >
             {busy && <Spinner className="w-4 h-4" />}
-            {busy ? phase || 'Загрузка…' : `Добавить в библиотеку${parts.length ? ` · ${parts.length} дет.` : ''}`}
+            {busy ? phase || 'Загрузка…' : `${portfolioDefault ? 'Добавить в портфолио' : 'Добавить в библиотеку'}${parts.length ? ` · ${parts.length} дет.` : ''}`}
           </button>
           <button
             type="button"

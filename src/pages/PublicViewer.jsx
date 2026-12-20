@@ -149,6 +149,8 @@ export default function PublicViewer() {
 
   const visitorLabel = meta?.visitor?.label || ''
   const adminPreview = Boolean(meta?.adminPreview)
+  const portfolioView = Boolean(meta?.portfolioView)
+  const readOnlyView = adminPreview || portfolioView
   const model = meta?.model
   const parts = model?.parts || []
   const activePart = selectedPart === 'assembly' ? null : parts.find((part) => part.id === selectedPart) || null
@@ -270,7 +272,7 @@ export default function PublicViewer() {
   }, [model?.fileUrl, selectedPart, token, password])
 
   useEffect(() => {
-    if (state !== 'ready' || !model?.fileUrl || adminPreview) return
+    if (state !== 'ready' || !model?.fileUrl || readOnlyView) return
     const controller = new AbortController()
     let refreshTimer = null
     const handlePayload = (payload) => {
@@ -309,10 +311,10 @@ export default function PublicViewer() {
       clearTimeout(refreshTimer)
       controller.abort()
     }
-  }, [state, model?.fileUrl, token, password, load, adminPreview])
+  }, [state, model?.fileUrl, token, password, load, readOnlyView])
 
   useEffect(() => {
-    if (state !== 'ready' || !model || adminPreview) return
+    if (state !== 'ready' || !model || readOnlyView) return
     let seenTour = false
     let seenHint = false
     try {
@@ -327,7 +329,19 @@ export default function PublicViewer() {
       return
     }
     setTourOpen(true)
-  }, [state, model, isTouchUi, adminPreview])
+  }, [state, model, isTouchUi, readOnlyView])
+
+  // В режиме только просмотра (портфолио / предпросмотр админа) блокируем сохранение горячей клавишей.
+  useEffect(() => {
+    if (!readOnlyView) return undefined
+    const onKeyDown = (event) => {
+      if ((event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 's') {
+        event.preventDefault()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [readOnlyView])
 
   const hideHint = useCallback(() => {
     setShowGestureHint(false)
@@ -505,6 +519,7 @@ export default function PublicViewer() {
   }
 
   const downloadModel = async ({ shrinkPct }) => {
+    if (portfolioView) return
     setDownloading(true)
     try {
       const partQuery = selectedPart === 'assembly' ? '' : `?part=${encodeURIComponent(selectedPart)}`
@@ -537,6 +552,7 @@ export default function PublicViewer() {
   }
 
   const downloadCard = ({ format = 'png' } = {}) => {
+    if (portfolioView) return
     setExportShrink(0)
     setExportFormat(format)
     setIsExporting(true)
@@ -650,7 +666,10 @@ export default function PublicViewer() {
   const menuItem = 'w-full min-h-12 px-3 rounded-xl text-sm text-silver hover:bg-panelLight active:bg-panelLight transition-colors flex items-center gap-3 text-left'
 
   return (
-    <div className="brand-bg viewport-shell flex flex-col bg-bg text-text overflow-hidden">
+    <div
+      className="brand-bg viewport-shell flex flex-col bg-bg text-text overflow-hidden"
+      onContextMenu={portfolioView ? (event) => event.preventDefault() : undefined}
+    >
       {!focusMode && (
         <header className="safe-header relative z-40 bg-panel border-b border-border flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -663,31 +682,35 @@ export default function PublicViewer() {
           </div>
 
           <div className="flex items-center gap-1.5 desktop:gap-2 shrink-0">
-            <button
-              type="button"
-              data-tour="client-download"
-              onClick={() => setDownload({ open: true, kind: 'model' })}
-              title="Скачать модель"
-              aria-label="Скачать модель"
-              className="h-11 px-3 desktop:h-10 desktop:px-3 rounded-xl bg-silver text-bg text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 active:scale-[0.98] transition shrink-0 max-[359px]:w-11 max-[359px]:px-0 max-[359px]:justify-center"
-            >
-              <DownloadIcon className="w-4 h-4" />
-              <span className="hidden sm:inline max-[359px]:hidden">Скачать модель</span>
-              <span className="sm:hidden max-[359px]:hidden">STL</span>
-            </button>
+            {!portfolioView && (
+              <>
+                <button
+                  type="button"
+                  data-tour="client-download"
+                  onClick={() => setDownload({ open: true, kind: 'model' })}
+                  title="Скачать модель"
+                  aria-label="Скачать модель"
+                  className="h-11 px-3 desktop:h-10 desktop:px-3 rounded-xl bg-silver text-bg text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 active:scale-[0.98] transition shrink-0 max-[359px]:w-11 max-[359px]:px-0 max-[359px]:justify-center"
+                >
+                  <DownloadIcon className="w-4 h-4" />
+                  <span className="hidden sm:inline max-[359px]:hidden">Скачать модель</span>
+                  <span className="sm:hidden max-[359px]:hidden">STL</span>
+                </button>
 
-            <button
-              type="button"
-              data-tour="client-card"
-              onClick={() => setDownload({ open: true, kind: 'card' })}
-              title="Скачать техкарту"
-              aria-label="Скачать техкарту"
-              className={`hidden desktop:inline-flex ${headerIconBtn}`}
-            >
-              <RulerIcon className="w-4 h-4" />
-            </button>
+                <button
+                  type="button"
+                  data-tour="client-card"
+                  onClick={() => setDownload({ open: true, kind: 'card' })}
+                  title="Скачать техкарту"
+                  aria-label="Скачать техкарту"
+                  className={`hidden desktop:inline-flex ${headerIconBtn}`}
+                >
+                  <RulerIcon className="w-4 h-4" />
+                </button>
+              </>
+            )}
 
-            {!adminPreview && (
+            {!readOnlyView && (
               <button
                 type="button"
                 onClick={() => setDeleteOpen(true)}
@@ -737,18 +760,20 @@ export default function PublicViewer() {
                     aria-label="Дополнительные действия"
                     className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(280px,calc(100vw-24px))] rounded-2xl border border-border bg-panel p-1.5 shadow-2xl animate-fade-in"
                   >
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => { setMoreOpen(false); setDownload({ open: true, kind: 'card' }) }}
-                      className={menuItem}
-                    >
-                      <RulerIcon className="w-4 h-4 text-muted shrink-0" />
-                      <span className="flex-1">
-                        Техкарта
-                        <span className="block text-[10px] text-muted mt-0.5">PNG или PDF A4</span>
-                      </span>
-                    </button>
+                    {!portfolioView && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => { setMoreOpen(false); setDownload({ open: true, kind: 'card' }) }}
+                        className={menuItem}
+                      >
+                        <RulerIcon className="w-4 h-4 text-muted shrink-0" />
+                        <span className="flex-1">
+                          Техкарта
+                          <span className="block text-[10px] text-muted mt-0.5">PNG или PDF A4</span>
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       role="menuitem"
@@ -758,16 +783,18 @@ export default function PublicViewer() {
                       <FullscreenIcon className="w-4 h-4 text-muted shrink-0" />
                       <span className="flex-1">Во весь экран</span>
                     </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={openTour}
-                      className={menuItem}
-                    >
-                      <span className="w-4 text-center text-xs font-bold text-muted shrink-0" aria-hidden="true">?</span>
-                      <span className="flex-1">Как смотреть</span>
-                    </button>
-                    {!adminPreview && (
+                    {!portfolioView && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={openTour}
+                        className={menuItem}
+                      >
+                        <span className="w-4 text-center text-xs font-bold text-muted shrink-0" aria-hidden="true">?</span>
+                        <span className="flex-1">Как смотреть</span>
+                      </button>
+                    )}
+                    {!readOnlyView && (
                       <>
                         <div className="my-1.5 h-px bg-border" />
                         <button
@@ -786,16 +813,18 @@ export default function PublicViewer() {
               )}
             </div>
 
-            <button
-              type="button"
-              data-tour="client-help"
-              onClick={openTour}
-              title="Мини-туториал"
-              aria-label="Мини-туториал"
-              className={`hidden desktop:inline-flex ${headerIconBtn} text-sm font-bold`}
-            >
-              ?
-            </button>
+            {!portfolioView && (
+              <button
+                type="button"
+                data-tour="client-help"
+                onClick={openTour}
+                title="Мини-туториал"
+                aria-label="Мини-туториал"
+                className={`hidden desktop:inline-flex ${headerIconBtn} text-sm font-bold`}
+              >
+                ?
+              </button>
+            )}
             <Logo compact className="hidden desktop:flex ml-1" />
           </div>
         </header>
@@ -821,7 +850,7 @@ export default function PublicViewer() {
             annotations={annotations}
             selectedAnnotationId={selectedComment?.id}
             onAnnotationClick={(point) => {
-              if (adminPreview) return
+              if (readOnlyView) return
               setCommentPoint(point)
               setCommentOpen(true)
             }}
@@ -847,14 +876,20 @@ export default function PublicViewer() {
             <div className="absolute top-3 left-3 z-10 pointer-events-none max-w-[calc(100%-24px)]">
               <div className="bg-panel/80 backdrop-blur border border-border rounded-lg px-3 py-2 text-[11px] text-muted inline-flex items-center gap-1.5">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-                <span className="text-silver/90 font-medium truncate">{adminPreview ? 'Предпросмотр администратора' : (visitorLabel || 'Гость')}</span>
+                <span className="text-silver/90 font-medium truncate">
+                  {adminPreview
+                    ? 'Предпросмотр администратора'
+                    : portfolioView
+                      ? (model.ownerName ? `Портфолио · ${model.ownerName}` : 'Портфолио')
+                      : (visitorLabel || 'Гость')}
+                </span>
                 <span className="text-muted/60 max-[339px]:hidden">·</span>
-                <span className="truncate max-[339px]:hidden">{adminPreview ? 'только просмотр' : <>правки <span className="hidden xs:inline">точками </span>на модели</>}</span>
+                <span className="truncate max-[339px]:hidden">{readOnlyView ? 'только просмотр' : <>правки <span className="hidden xs:inline">точками </span>на модели</>}</span>
               </div>
             </div>
           )}
           <ViewerDock
-            canComment={!adminPreview}
+            canComment={!readOnlyView}
             tourId="client-dock"
             focusMode={focusMode}
             onToggleFocus={toggleFocus}
@@ -878,7 +913,7 @@ export default function PublicViewer() {
         </div>
 
         <aside className="brand-panel hidden desktop:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
-          <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} />
+          <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} hideComments={portfolioView} />
           <div className="flex-1 min-h-0 overflow-y-auto">
             {tab === 'info' && (
               <ModelInfoPanel
@@ -887,8 +922,9 @@ export default function PublicViewer() {
                 stats={activeStats}
                 meshCheck={activeMesh}
                 partName={activePartName}
-                onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
-                onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
+                onDownloadModel={portfolioView ? undefined : () => setDownload({ open: true, kind: 'model' })}
+                onDownloadCard={portfolioView ? undefined : () => setDownload({ open: true, kind: 'card' })}
+                showCommentsHint={!portfolioView}
               />
             )}
             {tab === 'comments' && (
@@ -901,16 +937,16 @@ export default function PublicViewer() {
                 visitorLabel={visitorLabel}
                 selectedId={selectedComment?.id}
                 onSelect={setSelectedComment}
-                onDelete={adminPreview ? undefined : setCommentToDelete}
-                onStartComment={adminPreview ? undefined : startComment}
+                onDelete={readOnlyView ? undefined : setCommentToDelete}
+                onStartComment={readOnlyView ? undefined : startComment}
               />
             )}
           </div>
           <div className="px-4 py-3 border-t border-border text-[10px] text-muted flex items-center justify-between">
-            <span>{adminPreview ? 'Предпросмотр админа' : 'Без регистрации'}</span>
+            <span>{adminPreview ? 'Предпросмотр админа' : portfolioView ? 'Портфолио' : 'Без регистрации'}</span>
             <span className="inline-flex items-center gap-1.5">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              {adminPreview ? 'Только просмотр' : 'Живая ссылка'}
+              {readOnlyView ? 'Только просмотр' : 'Живая ссылка'}
             </span>
           </div>
         </aside>
@@ -944,7 +980,7 @@ export default function PublicViewer() {
                 <CloseIcon className="w-5 h-5" />
               </button>
             </div>
-            <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} />
+            <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} hideComments={portfolioView} />
             <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
               {tab === 'info' && (
                 <ModelInfoPanel
@@ -953,8 +989,9 @@ export default function PublicViewer() {
                   stats={activeStats}
                   meshCheck={activeMesh}
                   partName={activePartName}
-                  onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
-                  onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
+                  onDownloadModel={portfolioView ? undefined : () => setDownload({ open: true, kind: 'model' })}
+                  onDownloadCard={portfolioView ? undefined : () => setDownload({ open: true, kind: 'card' })}
+                  showCommentsHint={!portfolioView}
                 />
               )}
               {tab === 'comments' && (
@@ -967,8 +1004,8 @@ export default function PublicViewer() {
                   visitorLabel={visitorLabel}
                   selectedId={selectedComment?.id}
                   onSelect={setSelectedComment}
-                  onDelete={adminPreview ? undefined : setCommentToDelete}
-                  onStartComment={adminPreview ? undefined : startComment}
+                  onDelete={readOnlyView ? undefined : setCommentToDelete}
+                  onStartComment={readOnlyView ? undefined : startComment}
                 />
               )}
             </div>
@@ -1092,10 +1129,11 @@ function PublicHeader({ minimal }) {
   )
 }
 
-function PanelTabs({ tab, setTab, commentsCount = 0 }) {
+function PanelTabs({ tab, setTab, commentsCount = 0, hideComments = false }) {
+  const tabs = hideComments ? TABS.filter((item) => item.id !== 'comments') : TABS
   return (
-    <div className="grid grid-cols-2 border-b border-border shrink-0">
-      {TABS.map((item) => {
+    <div className={`grid ${tabs.length > 1 ? 'grid-cols-2' : 'grid-cols-1'} border-b border-border shrink-0`}>
+      {tabs.map((item) => {
         const active = tab === item.id
         return (
           <button

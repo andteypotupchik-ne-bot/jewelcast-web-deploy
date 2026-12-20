@@ -3,7 +3,20 @@ import { useAuth } from '../AuthContext'
 import { api } from '../api'
 import Modal from './ui/Modal'
 import { Spinner } from './ui/Bits'
-import { UserIcon, TrashIcon, LinkIcon, TelegramIcon } from './ui/icons'
+import { UserIcon, TrashIcon, LinkIcon, TelegramIcon, PlusIcon } from './ui/icons'
+
+const PORTFOLIO_LINK_PRESETS = ['Kwork', 'FL.ru', 'Freelancehunt', 'Behance', 'Dribbble', 'Instagram', 'Telegram', 'Личный сайт']
+
+function newPortfolioLinkRow(label = '', url = '') {
+  return { key: `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`, label, url }
+}
+
+function initialPortfolioLinks(user) {
+  const list = Array.isArray(user?.portfolioLinks) ? user.portfolioLinks : []
+  if (list.length > 0) return list.map((item) => newPortfolioLinkRow(item?.label || '', item?.url || ''))
+  if (user?.portfolioLink) return [newPortfolioLinkRow('Портфолио', user.portfolioLink)]
+  return []
+}
 
 function resizeAvatar(file) {
   return new Promise((resolve, reject) => {
@@ -43,7 +56,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   const [name, setName] = useState('')
   const [avatar, setAvatar] = useState(null)
   const [portfolio, setPortfolio] = useState('')
-  const [portfolioLink, setPortfolioLink] = useState('')
+  const [portfolioLinks, setPortfolioLinks] = useState([])
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [pwBusy, setPwBusy] = useState(false)
@@ -80,7 +93,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     setName(user?.name || '')
     setAvatar(user?.avatar || null)
     setPortfolio(user?.portfolio || '')
-    setPortfolioLink(user?.portfolioLink || '')
+    setPortfolioLinks(initialPortfolioLinks(user))
     setCurrentPassword('')
     setNewPassword('')
     setPwMessage('')
@@ -153,9 +166,38 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     setBusy(true)
     setError('')
     try {
-      let link = portfolioLink.trim()
-      if (link && !/^https?:\/\//i.test(link)) link = `https://${link}`
-      await updateProfile({ name: cleanName, avatar, portfolio, portfolioLink: link, notifyEmail })
+      const cleanLinks = portfolioLinks
+        .map((item) => {
+          let url = String(item.url || '').trim()
+          if (url && !/^https?:\/\//i.test(url)) url = `https://${url}`
+          return { label: String(item.label || '').trim().slice(0, 40), url }
+        })
+        .filter((item) => item.url)
+      if (cleanLinks.length > 8) {
+        setError('Можно добавить не больше 8 ссылок')
+        return
+      }
+      for (const item of cleanLinks) {
+        if (item.url.length > 500) {
+          setError('Ссылка слишком длинная')
+          return
+        }
+        try {
+          const parsed = new URL(item.url)
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('protocol')
+        } catch {
+          setError('Ссылки должны начинаться с http:// или https://')
+          return
+        }
+      }
+      await updateProfile({
+        name: cleanName,
+        avatar,
+        portfolio,
+        portfolioLinks: cleanLinks,
+        portfolioLink: cleanLinks[0]?.url || '',
+        notifyEmail,
+      })
       onClose?.()
     } catch (err) {
       setError(err.message || 'Не удалось сохранить профиль')
@@ -379,7 +421,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
 
           {!tgStatus?.configured ? (
             <div className="relative text-[11px] text-muted leading-relaxed">
-              Бот не настроен на сервере. Добавьте <code className="text-silver">TELEGRAM_BOT_TOKEN</code> в переменные окружения Render.
+              Бот не настроен на сервере. Добавьте <code className="text-silver">TELEGRAM_BOT_TOKEN</code> в переменные окружения Northflank.
             </div>
           ) : (
             <div className="relative space-y-3">
@@ -542,16 +584,75 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               className="w-full bg-bg border border-border rounded-lg px-3.5 py-2.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition resize-y"
             />
           </label>
-          <label className="block">
-            <span className="block text-[10px] text-muted mb-1.5">Ссылка на портфолио</span>
-            <input
-              value={portfolioLink}
-              onChange={(event) => setPortfolioLink(event.target.value)}
-              maxLength={300}
-              placeholder="https://..."
-              className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition"
-            />
-          </label>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="block text-[10px] text-muted">
+                Ссылки на фриланс-ресурсы, соцсети или сайт
+              </span>
+              <button
+                type="button"
+                onClick={() => setPortfolioLinks((current) => (
+                  current.length >= 8 ? current : [...current, newPortfolioLinkRow()]
+                ))}
+                disabled={portfolioLinks.length >= 8}
+                className="min-h-11 desktop:min-h-8 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-1.5 shrink-0"
+              >
+                <PlusIcon className="w-3.5 h-3.5" />
+                Добавить ссылку
+              </button>
+            </div>
+            {portfolioLinks.length === 0 ? (
+              <div className="text-[11px] text-muted leading-relaxed border border-dashed border-border rounded-lg px-3 py-2.5">
+                Добавьте страницы, где с вами можно связаться или заказать работу: Kwork, FL.ru, Freelancehunt, Behance и др.
+                Ссылки появятся в публичном портфолио.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {portfolioLinks.map((item, index) => (
+                  <div key={item.key} className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      value={item.label}
+                      onChange={(event) => setPortfolioLinks((current) => current.map((row) => (
+                        row.key === item.key ? { ...row, label: event.target.value } : row
+                      )))}
+                      list="portfolio-link-presets"
+                      maxLength={40}
+                      placeholder="Название (Kwork)"
+                      aria-label={`Название ссылки ${index + 1}`}
+                      className="sm:w-40 shrink-0 h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition"
+                    />
+                    <div className="flex items-center gap-2 flex-1 min-w-0">
+                      <input
+                        value={item.url}
+                        onChange={(event) => setPortfolioLinks((current) => current.map((row) => (
+                          row.key === item.key ? { ...row, url: event.target.value } : row
+                        )))}
+                        maxLength={500}
+                        inputMode="url"
+                        autoComplete="url"
+                        placeholder="https://..."
+                        aria-label={`Адрес ссылки ${index + 1}`}
+                        className="flex-1 min-w-0 h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setPortfolioLinks((current) => current.filter((row) => row.key !== item.key))}
+                        title="Удалить ссылку"
+                        aria-label={`Удалить ссылку ${index + 1}`}
+                        className="w-11 h-11 rounded-lg border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center shrink-0"
+                      >
+                        <TrashIcon className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            <datalist id="portfolio-link-presets">
+              {PORTFOLIO_LINK_PRESETS.map((label) => <option key={label} value={label} />)}
+            </datalist>
+            <div className="text-[10px] text-muted">До 8 ссылок. Название можно выбрать из подсказок или вписать своё.</div>
+          </div>
           {user?.id && (
             <a
               href={`#/p/${user.id}`}

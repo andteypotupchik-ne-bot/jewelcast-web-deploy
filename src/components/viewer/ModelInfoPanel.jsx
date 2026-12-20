@@ -12,6 +12,7 @@ export default function ModelInfoPanel({
   onTogglePortfolio,
   onDownloadModel,
   onDownloadCard,
+  showCommentsHint = true,
 }) {
   if (!model?.stats) return null
   const displayStats = stats || model.stats
@@ -113,10 +114,12 @@ export default function ModelInfoPanel({
         </div>
       )}
 
-      <div className="text-[10px] text-muted flex items-center gap-1.5 pt-1">
-        <MessageIcon className="w-3 h-3" />
-        Правки на модели видны в соседней вкладке
-      </div>
+      {showCommentsHint && (
+        <div className="text-[10px] text-muted flex items-center gap-1.5 pt-1">
+          <MessageIcon className="w-3 h-3" />
+          Правки на модели видны в соседней вкладке
+        </div>
+      )}
     </div>
   )
 }

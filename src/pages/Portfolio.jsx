@@ -1,17 +1,47 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
+import { useAuth } from '../AuthContext'
 import { api, formatBytes, formatDate } from '../api'
 import Logo from '../components/ui/Logo'
 import { Spinner } from '../components/ui/Bits'
-import { CubeIcon, LinkIcon, UserIcon } from '../components/ui/icons'
+import UploadModal from '../components/UploadModal'
+import ProfileModal from '../components/ProfileModal'
+import {
+  CubeIcon, LinkIcon, UserIcon, UploadIcon, PlusIcon, TrashIcon, EyeIcon, ShieldIcon,
+} from '../components/ui/icons'
+
+function portfolioLinksOf(designer) {
+  const list = Array.isArray(designer?.portfolioLinks) ? designer.portfolioLinks : []
+  if (list.length > 0) return list
+  if (designer?.portfolioLink) return [{ label: 'Портфолио', url: designer.portfolioLink }]
+  return []
+}
 
 export default function Portfolio() {
   const { userId } = useParams()
+  const { user } = useAuth()
+  const isOwner = Boolean(user && user.id === userId)
   const [state, setState] = useState({ loading: true, error: '', data: null })
+  const [profileOpen, setProfileOpen] = useState(false)
+  const [uploadOpen, setUploadOpen] = useState(false)
+  const [manageBusy, setManageBusy] = useState('')
+  const [manageError, setManageError] = useState('')
+  const [manageNotice, setManageNotice] = useState('')
+
+  const refetch = useCallback(async () => {
+    try {
+      const data = await api.getPortfolio(userId)
+      setState({ loading: false, error: '', data })
+    } catch (err) {
+      setState({ loading: false, error: err.message || 'Портфолио не найдено', data: null })
+    }
+  }, [userId])
 
   useEffect(() => {
     let alive = true
     setState({ loading: true, error: '', data: null })
+    setManageError('')
+    setManageNotice('')
     api
       .getPortfolio(userId)
       .then((data) => alive && setState({ loading: false, error: '', data }))
@@ -21,8 +51,25 @@ export default function Portfolio() {
     }
   }, [userId])
 
+  const removeFromPortfolio = async (model) => {
+    if (!window.confirm(`Убрать модель «${model.name}» из портфолио? Ссылка на просмотр перестанет работать.`)) return
+    setManageBusy(model.id)
+    setManageError('')
+    setManageNotice('')
+    try {
+      await api.updateModel(model.id, { portfolioVisible: false })
+      setManageNotice(`Модель «${model.name}» скрыта из портфолио`)
+      await refetch()
+    } catch (err) {
+      setManageError(err.message || 'Не удалось убрать модель из портфолио')
+    } finally {
+      setManageBusy('')
+    }
+  }
+
   const designer = state.data?.designer
   const models = state.data?.models || []
+  const links = portfolioLinksOf(designer)
   const initial = designer?.name?.trim()?.[0] || ''
 
   return (
@@ -56,6 +103,55 @@ export default function Portfolio() {
 
         {!state.loading && designer && (
           <>
+            {isOwner && (
+              <section className="brand-glass relative mt-6 rounded-2xl border border-silver/20 p-4 md:p-5">
+                <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <span className="w-10 h-10 rounded-xl border border-silver/30 bg-silver/10 text-silver flex items-center justify-center shrink-0">
+                      <ShieldIcon className="w-5 h-5" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-white">Это ваше публичное портфолио</div>
+                      <p className="text-[11px] md:text-xs text-muted leading-relaxed mt-1 max-w-2xl">
+                        Модели в портфолио гости могут только смотреть — скачивание STL и техкарты для них отключено.
+                        Новые работы можно загрузить прямо сюда, они сразу появятся на странице.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-col xs:flex-row gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setProfileOpen(true)}
+                      className="h-11 px-4 rounded-xl border border-border text-xs font-semibold text-silver hover:border-silver/50 transition inline-flex items-center justify-center gap-2"
+                    >
+                      <LinkIcon className="w-4 h-4" />
+                      Редактировать портфолио
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setUploadOpen(true)}
+                      className="h-11 px-4 rounded-xl bg-silver text-bg text-xs font-semibold hover:opacity-90 transition inline-flex items-center justify-center gap-2"
+                    >
+                      <UploadIcon className="w-4 h-4" />
+                      Загрузить модель
+                    </button>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {(manageNotice || manageError) && (
+              <div
+                className={`mt-4 text-xs rounded-xl px-3.5 py-2.5 border leading-relaxed ${
+                  manageError
+                    ? 'text-danger bg-danger/10 border-danger/30'
+                    : 'text-emerald-300 bg-emerald-400/10 border-emerald-400/25'
+                }`}
+              >
+                {manageError || manageNotice}
+              </div>
+            )}
+
             <section className="mt-10 md:mt-14 flex flex-col md:flex-row md:items-start gap-6 border-b border-border pb-10">
               <div className="brand-avatar w-24 h-24 md:w-28 md:h-28 rounded-2xl overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-4xl font-bold uppercase shrink-0">
                 {designer.avatar ? (
@@ -74,43 +170,76 @@ export default function Portfolio() {
                     {designer.portfolio}
                   </p>
                 )}
-                {designer.portfolioLink && (
-                  <a
-                    href={designer.portfolioLink}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="mt-4 inline-flex items-center gap-2 h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition-colors"
-                  >
-                    <LinkIcon className="w-4 h-4" />
-                    Внешнее портфолио
-                  </a>
+                {links.length > 0 && (
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    {links.map((link, index) => (
+                      <a
+                        key={`${link.url}-${index}`}
+                        href={link.url}
+                        target="_blank"
+                        rel="noopener noreferrer nofollow"
+                        title={link.url}
+                        className="inline-flex items-center gap-2 min-h-11 desktop:min-h-9 px-3.5 rounded-xl border border-border bg-panel/60 text-xs text-silver hover:border-silver/50 hover:text-white transition-colors max-w-full"
+                      >
+                        <LinkIcon className="w-3.5 h-3.5 text-muted shrink-0" />
+                        <span className="font-medium truncate">{link.label}</span>
+                        <span className="text-[10px] text-muted" aria-hidden="true">↗</span>
+                      </a>
+                    ))}
+                  </div>
                 )}
               </div>
             </section>
 
             <section className="mt-8">
-              <div className="flex items-end justify-between gap-4">
+              <div className="flex flex-wrap items-end justify-between gap-4">
                 <div>
                   <h2 className="text-lg md:text-xl font-bold text-white">Работы</h2>
-                  <div className="text-xs text-muted mt-1">Модели, которые дизайнер открыл для публичного просмотра</div>
+                  <div className="text-xs text-muted mt-1">
+                    Модели в портфолио · только просмотр, без скачивания
+                  </div>
                 </div>
                 <div className="text-xs text-muted">{models.length} работ</div>
               </div>
 
               {models.length === 0 ? (
-                <div className="mt-6 border border-dashed border-border rounded-2xl py-16 px-6 text-center text-sm text-muted">
-                  Дизайнер ещё не добавил работы в портфолио.
-                </div>
+                isOwner ? (
+                  <div className="mt-6 border border-dashed border-border rounded-2xl py-14 px-6 text-center">
+                    <div className="w-14 h-14 rounded-full bg-panel border border-border text-silver flex items-center justify-center mx-auto">
+                      <UploadIcon className="w-6 h-6" />
+                    </div>
+                    <div className="text-sm font-semibold text-white mt-4">В портфолио пока нет работ</div>
+                    <div className="text-xs text-muted mt-1.5 max-w-md mx-auto leading-relaxed">
+                      Загрузите STL-модель — она сразу появится здесь. Гости увидят её в 3D и не смогут скачать.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setUploadOpen(true)}
+                      className="mt-5 h-11 px-4 rounded-xl bg-silver text-bg text-xs font-semibold hover:opacity-90 transition inline-flex items-center justify-center gap-2"
+                    >
+                      <PlusIcon className="w-4 h-4" />
+                      Загрузить первую модель в портфолио
+                    </button>
+                  </div>
+                ) : (
+                  <div className="mt-6 border border-dashed border-border rounded-2xl py-16 px-6 text-center text-sm text-muted">
+                    Дизайнер ещё не добавил работы в портфолио.
+                  </div>
+                )
               ) : (
                 <div className="mt-5 grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
                   {models.map((model) => (
                     <article key={model.id} className="brand-card bg-panel border border-border rounded-2xl overflow-hidden flex flex-col">
-                      <div className="h-44 bg-gradient-to-br from-panelLight to-bg flex items-center justify-center overflow-hidden">
+                      <div className="relative h-44 bg-gradient-to-br from-panelLight to-bg flex items-center justify-center overflow-hidden">
                         {model.thumbnail ? (
                           <img src={model.thumbnail} alt={model.name} className="w-full h-full object-contain p-3" />
                         ) : (
                           <CubeIcon className="w-14 h-14 text-border" />
                         )}
+                        <span className="absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 rounded-full border border-border bg-bg/75 backdrop-blur px-2.5 py-1 text-[10px] text-muted">
+                          <EyeIcon className="w-3 h-3" />
+                          только просмотр
+                        </span>
                       </div>
                       <div className="p-4 flex flex-col flex-1">
                         <h3 className="text-sm font-semibold text-white truncate" title={model.name}>{model.name}</h3>
@@ -118,19 +247,44 @@ export default function Portfolio() {
                           {formatDate(model.createdAt)} · {formatBytes(model.size)}
                         </div>
                         <div className="mt-3 flex items-center gap-2">
-                          {model.shareToken ? (
+                          {model.portfolioToken ? (
                             <Link
-                              to={`/v/${model.shareToken}`}
-                              className="flex-1 h-11 desktop:h-9 rounded-lg bg-silver text-bg text-xs font-semibold inline-flex items-center justify-center hover:opacity-90 transition-opacity"
+                              to={`/v/${model.portfolioToken}`}
+                              className="flex-1 h-11 desktop:h-10 rounded-lg bg-silver text-bg text-xs font-semibold inline-flex items-center justify-center gap-2 hover:opacity-90 transition-opacity"
                             >
-                              {model.shareHasPassword ? 'Открыть по паролю' : 'Смотреть модель'}
+                              <EyeIcon className="w-4 h-4" />
+                              Смотреть модель
                             </Link>
                           ) : (
-                            <span className="flex-1 h-11 desktop:h-9 rounded-lg border border-border text-muted text-xs inline-flex items-center justify-center">
-                              Ссылка не активна
+                            <span className="flex-1 h-11 desktop:h-10 rounded-lg border border-border text-muted text-xs inline-flex items-center justify-center">
+                              Просмотр недоступен
                             </span>
                           )}
                         </div>
+                        <div className="mt-2 flex items-center gap-1.5 text-[10px] text-muted">
+                          <ShieldIcon className="w-3.5 h-3.5" />
+                          Без скачивания STL и техкарты
+                        </div>
+
+                        {isOwner && (
+                          <div className="mt-3 pt-3 border-t border-border/70 grid grid-cols-2 gap-2">
+                            <Link
+                              to={`/model/${model.id}`}
+                              className="h-11 desktop:h-9 rounded-lg border border-border text-xs desktop:text-[11px] font-medium text-silver hover:border-silver/50 transition inline-flex items-center justify-center"
+                            >
+                              В кабинете
+                            </Link>
+                            <button
+                              type="button"
+                              onClick={() => removeFromPortfolio(model)}
+                              disabled={manageBusy === model.id}
+                              className="h-11 desktop:h-9 rounded-lg border border-danger/30 text-xs desktop:text-[11px] font-medium text-danger hover:bg-danger/10 transition inline-flex items-center justify-center gap-1.5 disabled:opacity-40"
+                            >
+                              {manageBusy === model.id ? <Spinner className="w-3.5 h-3.5" /> : <TrashIcon className="w-3.5 h-3.5" />}
+                              Убрать
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </article>
                   ))}
@@ -140,6 +294,28 @@ export default function Portfolio() {
           </>
         )}
       </div>
+
+      {isOwner && (
+        <>
+          <ProfileModal
+            open={profileOpen}
+            onClose={() => {
+              setProfileOpen(false)
+              refetch()
+            }}
+          />
+          <UploadModal
+            open={uploadOpen}
+            portfolioDefault
+            onClose={() => setUploadOpen(false)}
+            onUploaded={() => {
+              setManageError('')
+              setManageNotice('Модель добавлена в портфолио')
+              refetch()
+            }}
+          />
+        </>
+      )}
     </div>
   )
 }
