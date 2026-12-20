@@ -32,7 +32,7 @@ export async function sendEmail({ to, subject, text, html }) {
       body: JSON.stringify({
         from: process.env.EMAIL_FROM,
         to: [to],
-        subject,
+        subject: String(subject || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 200),
         text,
         html: html || undefined,
       }),

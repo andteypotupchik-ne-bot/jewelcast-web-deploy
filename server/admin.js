@@ -603,6 +603,9 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
     const target = (db.users || []).find((user) => user.id === req.params.id)
     if (!target) return res.status(404).json({ error: 'not_found', message: 'Пользователь не найден' })
     if (target.id === req.user.id) return res.status(400).json({ error: 'cannot_modify_self', message: 'Нельзя завершить текущую сессию через админку' })
+    if (isOwnerUser(target)) {
+      return res.status(403).json({ error: 'owner_protected', message: 'Сессии владельца сервиса нельзя завершить из панели' })
+    }
     let revokedSessions = 0
     for (const [token, session] of Object.entries(db.sessions || {})) {
       if (session?.userId === target.id) {

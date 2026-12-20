@@ -4,10 +4,63 @@ export function sanitizeVisitorId(value) {
   return /^[A-Za-z0-9][A-Za-z0-9_-]{7,99}$/.test(raw) ? raw : null
 }
 
+function imageSignatureOk(kind, payload) {
+  // Проверяем только короткий префикс base64, чтобы не декодировать весь payload
+  const buffer = Buffer.from(payload.slice(0, 32), 'base64')
+  if (kind === 'png') {
+    return buffer.length >= 8
+      && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47
+      && buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
+  }
+  if (kind === 'jpeg' || kind === 'jpg') {
+    return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff
+  }
+  if (kind === 'webp') {
+    return buffer.length >= 12
+      && buffer.toString('ascii', 0, 4) === 'RIFF'
+      && buffer.toString('ascii', 8, 12) === 'WEBP'
+  }
+  return false
+}
+
 export function sanitizeImageDataUrl(value, maxLength = 1_500_000) {
   if (typeof value !== 'string' || value.length > maxLength) return null
-  if (!/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/]+={0,2}$/i.test(value)) return null
+  const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(value)
+  if (!match) return null
+  const kind = match[1].toLowerCase()
+  if (!imageSignatureOk(kind, match[2])) return null
   return value
+}
+
+export function sanitizeHttpUrl(value, maxLength = 500) {
+  if (typeof value !== 'string') return null
+  const raw = value.trim()
+  if (!raw || raw.length > maxLength) return null
+  for (let index = 0; index < raw.length; index++) {
+    const code = raw.charCodeAt(index)
+    if (code <= 0x20 || code === 0x7f) return null
+  }
+  if (!/^https?:\/\//i.test(raw)) return null
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  } catch {
+    return null
+  }
+  return raw
+}
+
+export function safeThumbnail(value) {
+  if (typeof value !== 'string' || !value || value.length > 1_500_000) return null
+  if (
+    value.startsWith('/')
+    && !value.startsWith('//')
+    && !value.includes('..')
+    && /^\/[A-Za-z0-9._/-]{1,200}$/.test(value)
+  ) {
+    return value
+  }
+  return sanitizeImageDataUrl(value)
 }
 
 export function decodeBase64Strict(value, maxBytes) {

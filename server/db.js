@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isPgReady, loadState, saveState } from './pg.js'
+import { sanitizeImageDataUrl, sanitizeHttpUrl } from './validation.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const DATA_DIR = process.env.JEWELCAST_DATA_DIR
@@ -153,8 +154,11 @@ export async function flushRemoteSave() {
 }
 
 function safeAvatar(value) {
-  if (typeof value !== 'string') return null
-  return /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/]+={0,2}$/i.test(value) ? value : null
+  return sanitizeImageDataUrl(value)
+}
+
+function cleanPortfolioLink(value) {
+  return sanitizeHttpUrl(value, 500) || ''
 }
 
 function adminEmails() {
@@ -187,12 +191,11 @@ export function sanitizePortfolioLinks(value, legacyLink = '') {
   const links = []
   for (const item of source) {
     if (!item || typeof item !== 'object') continue
-    const url = String(item.url || '').trim()
-    if (!url || url.length > 500 || !/^https?:\/\//i.test(url)) continue
+    const url = sanitizeHttpUrl(item.url, 500)
+    if (!url) continue
     let host = ''
     try {
       const parsed = new URL(url)
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue
       host = parsed.hostname.replace(/^www\./i, '')
     } catch {
       continue
@@ -202,16 +205,9 @@ export function sanitizePortfolioLinks(value, legacyLink = '') {
     if (links.length >= 8) break
   }
   if (links.length === 0 && typeof legacyLink === 'string') {
-    const url = legacyLink.trim()
-    if (url && url.length <= 500 && /^https?:\/\//i.test(url)) {
-      try {
-        const parsed = new URL(url)
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-          links.push({ label: 'Портфолио', url })
-        }
-      } catch {
-        // некорректная старая ссылка — не показываем
-      }
+    const url = sanitizeHttpUrl(legacyLink, 500)
+    if (url) {
+      links.push({ label: 'Портфолио', url })
     }
   }
   return links
@@ -225,7 +221,7 @@ export function publicUser(user) {
     name: user.name,
     avatar: safeAvatar(user.avatar),
     portfolio: user.portfolio || '',
-    portfolioLink: user.portfolioLink || '',
+    portfolioLink: cleanPortfolioLink(user.portfolioLink),
     portfolioLinks: sanitizePortfolioLinks(user.portfolioLinks, user.portfolioLink),
     notifyEmail: user.notifyEmail !== false,
     createdAt: user.createdAt,

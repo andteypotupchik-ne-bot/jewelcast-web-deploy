@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import {
   sanitizeVisitorId,
   sanitizeImageDataUrl,
+  sanitizeHttpUrl,
+  safeThumbnail,
   decodeBase64Strict,
   looksLikeStl,
   looksLikeStlPrefix,
@@ -21,10 +23,39 @@ test('visitor id rejects prototype-pollution keys and invalid formats', () => {
 test('image data URL allows only raster base64 formats', () => {
   assert.ok(sanitizeImageDataUrl('data:image/png;base64,iVBORw0KGgo='))
   assert.ok(sanitizeImageDataUrl('data:image/jpeg;base64,/9j/4AAQ'))
+  const webp = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBP')]).toString('base64')
+  assert.ok(sanitizeImageDataUrl(`data:image/webp;base64,${webp}`))
   assert.equal(sanitizeImageDataUrl('data:image/svg+xml;base64,PHN2Zz4='), null)
   assert.equal(sanitizeImageDataUrl('data:text/html;base64,PHNjcmlwdD4='), null)
   assert.equal(sanitizeImageDataUrl('javascript:alert(1)'), null)
   assert.equal(sanitizeImageDataUrl('data:image/png;base64,' + 'A'.repeat(50), 20), null)
+})
+
+test('image data URL checks real raster magic bytes', () => {
+  assert.equal(sanitizeImageDataUrl('data:image/png;base64,AAAA'), null)
+  assert.equal(sanitizeImageDataUrl('data:image/jpeg;base64,AAAA'), null)
+  assert.equal(sanitizeImageDataUrl('data:image/webp;base64,AAAA'), null)
+  assert.equal(sanitizeImageDataUrl('data:image/jpeg;base64,iVBORw0KGgo='), null)
+})
+
+test('http URL sanitizer blocks script and control characters', () => {
+  assert.equal(sanitizeHttpUrl('https://kwork.ru/user/test'), 'https://kwork.ru/user/test')
+  assert.equal(sanitizeHttpUrl('http://example.com/a?b=1'), 'http://example.com/a?b=1')
+  assert.equal(sanitizeHttpUrl('javascript:alert(1)'), null)
+  assert.equal(sanitizeHttpUrl('data:text/html,<script>'), null)
+  assert.equal(sanitizeHttpUrl('https://example.com/\nnext'), null)
+  assert.equal(sanitizeHttpUrl('https://example.com/ path'), null)
+  assert.equal(sanitizeHttpUrl(''), null)
+  assert.equal(sanitizeHttpUrl(null), null)
+})
+
+test('thumbnail guard allows only local paths and raster data URLs', () => {
+  assert.equal(safeThumbnail('/demo-thumb.png'), '/demo-thumb.png')
+  assert.equal(safeThumbnail('/../secret.png'), null)
+  assert.equal(safeThumbnail('//evil.example/x.png'), null)
+  assert.equal(safeThumbnail('javascript:alert(1)'), null)
+  assert.equal(safeThumbnail('data:image/svg+xml;base64,PHN2Zz4='), null)
+  assert.ok(safeThumbnail('data:image/png;base64,iVBORw0KGgo='))
 })
 
 test('strict base64 decoder enforces format and size', () => {

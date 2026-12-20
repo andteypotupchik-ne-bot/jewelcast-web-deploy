@@ -256,6 +256,13 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     })
     assert.equal(response.status, 403)
     assert.equal(response.data.error, 'bad_origin')
+    const crossSite = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+      body: JSON.stringify({ email: 'demo@jewelcast.local', password: 'jewelcast' }),
+    })
+    assert.equal(crossSite.status, 403)
+    assert.equal((await crossSite.json()).error, 'bad_origin')
   })
 
   await t.test('register, duplicate email, cookies, logout and password rotation', async () => {
@@ -302,6 +309,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
       json: { currentPassword: 'old-password-1', newPassword: 'new-password-2' },
     })
     assert.equal(changed.status, 200)
+    assert.ok(changed.setCookie.some((item) => item.startsWith('jc_sid=') && !item.startsWith('jc_sid=;')))
     assert.equal((await first.request('/api/me')).data.user, null)
     assert.equal((await second.request('/api/me')).data.user.email, 'auth.test@example.com')
 
@@ -690,6 +698,34 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     })
     assert.equal(hiddenModel.status, 410)
 
+    // Рисунок правки проверяется по сигнатуре изображения
+    const badSketch = await fetch(`${base}/api/public/${shareToken}/comments`, {
+      method: 'POST',
+      headers: linkHeaders(VISITOR_C),
+      body: JSON.stringify({
+        visitorId: VISITOR_C,
+        point: { x: 1, y: 2, z: 3 },
+        text: 'с рисунком',
+        partId: 'assembly',
+        sketch: 'data:image/png;base64,AAAA',
+      }),
+    })
+    assert.equal(badSketch.status, 400)
+    assert.equal((await badSketch.json()).error, 'bad_sketch')
+    const goodSketchValue = 'data:image/png;base64,iVBORw0KGgo='
+    const goodSketch = await fetch(`${base}/api/public/${shareToken}/comments`, {
+      method: 'POST',
+      headers: linkHeaders(VISITOR_C),
+      body: JSON.stringify({
+        visitorId: VISITOR_C,
+        point: { x: 1, y: 2, z: 3 },
+        partId: 'assembly',
+        sketch: goodSketchValue,
+      }),
+    })
+    assert.equal(goodSketch.status, 200)
+    assert.equal((await goodSketch.json()).comment.sketch, goodSketchValue)
+
     // Защита от перебора пароля ссылки: после 25 неудач (включая одну выше) приходит 429
     let bruteStatus = 0
     let rejectedBeforeLimit = 0
@@ -773,6 +809,13 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     })
     assert.equal(tooManyLinks.status, 400)
     assert.equal(tooManyLinks.data.error, 'too_many_links')
+
+    const badAvatar = await designer.request('/api/me', {
+      method: 'PATCH',
+      json: { avatar: 'data:image/png;base64,AAAA' },
+    })
+    assert.equal(badAvatar.status, 400)
+    assert.equal(badAvatar.data.error, 'bad_avatar')
 
     const visibleUpload = await designer.request('/api/models', {
       method: 'POST',
@@ -956,7 +999,10 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal((await victim.request('/api/admin/overview')).status, 200)
     assert.equal((await victim.request('/api/me')).data.user.isAdmin, true)
 
-    // Владельца нельзя снять даже другому админу; себя снять нельзя; обычный админ снимается владельцем
+    // Владельца нельзя снять даже другому админу; его сессии тоже защищены; себя снять нельзя; обычный админ снимается владельцем
+    const ownerSessionsAttempt = await victim.request(`/api/admin/users/${adminRegister.data.user.id}/revoke-sessions`, { method: 'POST' })
+    assert.equal(ownerSessionsAttempt.status, 403)
+    assert.equal(ownerSessionsAttempt.data.error, 'owner_protected')
     const ownerRemoveAttempt = await victim.request(`/api/admin/admins/${adminRegister.data.user.id}`, { method: 'DELETE' })
     assert.equal(ownerRemoveAttempt.status, 403)
     assert.equal(ownerRemoveAttempt.data.error, 'owner_protected')

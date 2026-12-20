@@ -128,6 +128,7 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
     S3_ACCESS_KEY_ID: 'test-access-key',
     S3_SECRET_ACCESS_KEY: 'test-secret-key',
     S3_FORCE_PATH_STYLE: 'true',
+    MAX_PENDING_UPLOADS: '2',
   }
   const child = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
   let logs = ''
@@ -241,6 +242,14 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
   })
   assert.equal(partPut.status, 200)
 
+  // Незавершённые presign-загрузки ограничены по числу
+  const thirdPresign = await client.request('/api/uploads/presign', {
+    method: 'POST',
+    json: { fileName: 'third.stl', size: stl.length },
+  })
+  assert.equal(thirdPresign.status, 429)
+  assert.equal(thirdPresign.data.error, 'too_many_pending_uploads')
+
   const directUpload = await client.request('/api/models', {
     method: 'POST',
     json: {
@@ -257,6 +266,16 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
   })
   assert.equal(directUpload.status, 200)
   const directModel = directUpload.data.model
+
+  // Ключ уже зарегистрированной модели нельзя повторно привязать к другой
+  const reusedDirectKey = await client.request('/api/models', {
+    method: 'POST',
+    json: { name: 'Повтор ключа', fileName: 'reuse.stl', directKey: presigned.key },
+  })
+  assert.equal(reusedDirectKey.status, 400)
+  assert.equal(reusedDirectKey.data.error, 'bad_key')
+  assert.equal(fake.objects.has(`uploads/${presigned.key}`), true)
+
   assert.equal(directModel.size, stl.length)
   assert.equal(directModel.parts.length, 1)
   assert.equal(directModel.parts[0].size, stl.length)
