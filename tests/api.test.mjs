@@ -779,6 +779,55 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     const analyticsFallback = await admin.request('/api/admin/analytics?days=999')
     assert.equal(analyticsFallback.data.days, 7)
 
+    // Управление администраторами: владелец защищён, остальных можно добавлять и снимать
+    const adminsList = await admin.request('/api/admin/admins')
+    assert.equal(adminsList.status, 200)
+    const ownerRow = adminsList.data.admins.find((item) => item.email === 'admin@example.test')
+    assert.equal(ownerRow.isOwner, true)
+    assert.equal(ownerRow.removable, false)
+    assert.equal(adminsList.data.ownerEmails.includes('admin@example.test'), true)
+    assert.equal((await victim.request('/api/admin/admins')).status, 403)
+    assert.equal(
+      (await victim.request('/api/admin/admins', { method: 'POST', json: { email: 'nobody@example.test' } })).status,
+      403,
+    )
+    assert.equal(
+      (await victim.request(`/api/admin/admins/${adminRegister.data.user.id}`, { method: 'DELETE' })).status,
+      403,
+    )
+
+    const addUnknown = await admin.request('/api/admin/admins', { method: 'POST', json: { email: 'nobody@example.test' } })
+    assert.equal(addUnknown.status, 404)
+    assert.equal(addUnknown.data.error, 'user_not_found')
+    const addOwnerAgain = await admin.request('/api/admin/admins', { method: 'POST', json: { email: 'admin@example.test' } })
+    assert.equal(addOwnerAgain.status, 409)
+    assert.equal(addOwnerAgain.data.error, 'already_admin')
+
+    const addVictimAdmin = await admin.request('/api/admin/admins', { method: 'POST', json: { email: 'victim@example.test' } })
+    assert.equal(addVictimAdmin.status, 200)
+    assert.equal(addVictimAdmin.data.admin.email, 'victim@example.test')
+    assert.equal((await victim.request('/api/admin/overview')).status, 200)
+    assert.equal((await victim.request('/api/me')).data.user.isAdmin, true)
+
+    // Владельца нельзя снять даже другому админу; себя снять нельзя; обычный админ снимается владельцем
+    const ownerRemoveAttempt = await victim.request(`/api/admin/admins/${adminRegister.data.user.id}`, { method: 'DELETE' })
+    assert.equal(ownerRemoveAttempt.status, 403)
+    assert.equal(ownerRemoveAttempt.data.error, 'owner_protected')
+    const selfRemoveAttempt = await victim.request(`/api/admin/admins/${victimRegister.data.user.id}`, { method: 'DELETE' })
+    assert.equal(selfRemoveAttempt.status, 400)
+    assert.equal(selfRemoveAttempt.data.error, 'cannot_modify_self')
+    assert.equal(
+      (await victim.request(`/api/admin/users/${adminRegister.data.user.id}/block`, { method: 'POST', json: { blocked: true } })).status,
+      403,
+    )
+    const removeVictimAdmin = await admin.request(`/api/admin/admins/${victimRegister.data.user.id}`, { method: 'DELETE' })
+    assert.equal(removeVictimAdmin.status, 200)
+    assert.equal((await victim.request('/api/admin/overview')).status, 403)
+    assert.equal((await victim.request('/api/me')).data.user.isAdmin, false)
+    const removeVictimAgain = await admin.request(`/api/admin/admins/${victimRegister.data.user.id}`, { method: 'DELETE' })
+    assert.equal(removeVictimAgain.status, 400)
+    assert.equal(removeVictimAgain.data.error, 'not_admin')
+
     const users = await admin.request('/api/admin/users?limit=100')
     assert.equal(users.status, 200)
     for (const secretField of ['passwordHash', 'resetTokenHash', 'verifyTokenHash', 'telegramChatId']) {
@@ -788,6 +837,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     const adminRow = users.data.users.find((user) => user.email === 'admin@example.test')
     assert.equal(victimRow.isAdmin, false)
     assert.equal(adminRow.isAdmin, true)
+    assert.equal(adminRow.isOwner, true)
     assert.ok(victimRow.sessionsCount >= 1)
     const search = await admin.request('/api/admin/users?q=victim')
     assert.equal(search.status, 200)
@@ -875,7 +925,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     const audit = await admin.request('/api/admin/audit')
     assert.equal(audit.status, 200)
     const actions = audit.data.entries.map((entry) => entry.action)
-    for (const expected of ['user.block', 'user.unblock', 'user.revoke_sessions', 'model.revoke_link', 'model.delete']) {
+    for (const expected of ['user.block', 'user.unblock', 'user.revoke_sessions', 'model.revoke_link', 'model.delete', 'admin.add', 'admin.remove']) {
       assert.ok(actions.includes(expected), `audit should contain ${expected}`)
     }
     const firstEntry = audit.data.entries[0]

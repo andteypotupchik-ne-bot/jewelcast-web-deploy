@@ -166,9 +166,19 @@ function adminEmails() {
   )
 }
 
+export function envAdminEmails() {
+  return [...adminEmails()]
+}
+
+// Владелец сервиса задаётся через ADMIN_EMAILS и не может быть снят или заблокирован из панели.
+export function isOwnerUser(user) {
+  if (!user) return false
+  return adminEmails().has(String(user.email || '').toLowerCase())
+}
+
 export function isAdminUser(user) {
   if (!user) return false
-  if (adminEmails().has(String(user.email || '').toLowerCase())) return true
+  if (isOwnerUser(user)) return true
   return user.isAdmin === true
 }
 
@@ -185,5 +195,6 @@ export function publicUser(user) {
     createdAt: user.createdAt,
     emailVerified: Boolean(user.emailVerified),
     isAdmin: isAdminUser(user),
+    isOwner: isOwnerUser(user),
   }
 }

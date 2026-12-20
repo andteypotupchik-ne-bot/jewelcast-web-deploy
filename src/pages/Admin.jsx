@@ -10,6 +10,7 @@ const TABS = [
   { id: 'overview', label: 'Обзор' },
   { id: 'analytics', label: 'Аналитика' },
   { id: 'users', label: 'Пользователи' },
+  { id: 'admins', label: 'Админы' },
   { id: 'models', label: 'Модели' },
   { id: 'audit', label: 'Журнал' },
 ]
@@ -26,6 +27,8 @@ const ACTION_LABELS = {
   'user.revoke_sessions': 'Завершение сессий',
   'model.revoke_link': 'Отзыв публичной ссылки',
   'model.delete': 'Удаление модели',
+  'admin.add': 'Назначение администратора',
+  'admin.remove': 'Снятие администратора',
 }
 
 function num(value) {
@@ -265,6 +268,8 @@ export default function Admin() {
   const [overview, setOverview] = useState(null)
   const [analytics, setAnalytics] = useState(null)
   const [usersData, setUsersData] = useState(null)
+  const [adminsData, setAdminsData] = useState(null)
+  const [adminEmailInput, setAdminEmailInput] = useState('')
   const [modelsData, setModelsData] = useState(null)
   const [auditData, setAuditData] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -291,6 +296,8 @@ export default function Admin() {
         setAnalytics(await api.adminAnalytics(days))
       } else if (tab === 'users') {
         setUsersData(await api.adminUsers({ page: usersPage, limit: 25, q: usersQuery }))
+      } else if (tab === 'admins') {
+        setAdminsData(await api.adminAdmins())
       } else if (tab === 'models') {
         setModelsData(await api.adminModels({ page: modelsPage, limit: 25, q: modelsQuery, includeDeleted }))
       } else if (tab === 'audit') {
@@ -345,6 +352,22 @@ export default function Admin() {
     event.preventDefault()
     setModelsPage(1)
     setModelsQuery(modelsQueryInput.trim().slice(0, 100))
+  }
+
+  const addAdminByEmail = (email, source = 'tab') => {
+    const clean = String(email || '').trim().toLowerCase()
+    if (!clean) {
+      setError('Укажите email пользователя')
+      return
+    }
+    if (!window.confirm(`Назначить ${clean} администратором?`)) return
+    runAction(
+      `${source}:add:${clean}`,
+      () => api.adminAddAdmin(clean),
+      `Пользователь ${clean} назначен администратором`,
+    ).then(() => {
+      if (source === 'tab') setAdminEmailInput('')
+    })
   }
 
   const activityLines = useMemo(() => ([
@@ -413,7 +436,7 @@ export default function Admin() {
           <div className="text-xs text-emerald-300 bg-emerald-400/10 border border-emerald-400/25 rounded-xl px-3.5 py-2.5 leading-relaxed">{notice}</div>
         )}
 
-        {loading && !overview && !analytics && !usersData && !modelsData && !auditData && (
+        {loading && !overview && !analytics && !usersData && !adminsData && !modelsData && !auditData && (
           <div className="flex items-center justify-center py-20 text-silver">
             <Spinner className="w-6 h-6" />
           </div>
@@ -632,7 +655,7 @@ export default function Admin() {
                             <div className="min-w-0">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="text-sm text-silver font-semibold truncate max-w-[220px]">{item.name || 'Без имени'}</span>
-                                {item.isAdmin && <Badge tone="silver">админ</Badge>}
+                                {item.isAdmin && <Badge tone="silver">{item.isOwner ? 'владелец' : 'админ'}</Badge>}
                                 {item.blocked && <Badge tone="danger">заблокирован</Badge>}
                                 {item.emailVerified && <Badge tone="green">email ✓</Badge>}
                                 {item.telegramLinked && <Badge tone="gold">Telegram</Badge>}
@@ -648,6 +671,16 @@ export default function Admin() {
                             </div>
                           </div>
                           <div className="flex flex-wrap items-center gap-2">
+                            {!item.isAdmin && (
+                              <button
+                                type="button"
+                                disabled={Boolean(busy) || item.blocked}
+                                onClick={() => addAdminByEmail(item.email, 'user')}
+                                className="h-11 desktop:h-9 px-3 rounded-lg border border-silver/40 bg-silver/10 text-xs desktop:text-[11px] text-silver hover:bg-silver/20 hover:border-silver/70 transition disabled:opacity-40"
+                              >
+                                {busy === `user:add:${item.email}` ? <Spinner className="w-3.5 h-3.5" /> : 'Сделать админом'}
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={Boolean(busy) || locked}
@@ -798,11 +831,108 @@ export default function Admin() {
           </div>
         )}
 
+        {tab === 'admins' && (
+          <div className="space-y-4">
+            <Card
+              title="Администраторы"
+              subtitle="Владелец сервиса задаётся через ADMIN_EMAILS и защищён от снятия и блокировки. Остальных администраторов можно добавлять и снимать; права действуют сразу, без перезахода."
+            >
+              <div className="flex items-start gap-3 rounded-lg border border-silver/20 bg-silver/[0.04] px-3 py-2.5 text-[11px] text-muted leading-relaxed mb-4">
+                <ShieldIcon className="w-4 h-4 text-silver shrink-0 mt-0.5" />
+                <span>
+                  Добавить можно только уже зарегистрированного пользователя. Снять владельца или себя нельзя, последнего администратора — тоже.
+                  {adminsData?.ownerEmails?.length ? ` Владелец: ${adminsData.ownerEmails.join(', ')}.` : ''}
+                </span>
+              </div>
+
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  addAdminByEmail(adminEmailInput, 'tab')
+                }}
+                className="flex flex-col sm:flex-row gap-2 mb-4"
+              >
+                <input
+                  type="email"
+                  value={adminEmailInput}
+                  onChange={(event) => setAdminEmailInput(event.target.value)}
+                  placeholder="email зарегистрированного пользователя"
+                  aria-label="Email нового администратора"
+                  autoComplete="off"
+                  className="flex-1 h-11 desktop:h-10 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
+                />
+                <button
+                  type="submit"
+                  disabled={Boolean(busy) || !adminEmailInput.trim()}
+                  className="h-11 desktop:h-10 px-4 rounded-lg bg-silver text-bg text-xs font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center justify-center gap-1.5 shrink-0"
+                >
+                  {String(busy).startsWith('tab:add:') ? <Spinner className="w-3.5 h-3.5" /> : null}
+                  Назначить админом
+                </button>
+              </form>
+
+              {!adminsData ? (
+                <div className="flex justify-center py-10"><Spinner className="w-5 h-5 text-silver" /></div>
+              ) : adminsData.admins.length === 0 ? (
+                <div className="text-xs text-muted py-6 text-center">Администраторов пока нет.</div>
+              ) : (
+                <div className="space-y-2">
+                  {adminsData.admins.map((item) => (
+                    <div key={item.id} className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-border bg-bg/40 p-3">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <span className={`w-9 h-9 rounded-full border flex items-center justify-center text-xs font-bold uppercase shrink-0 ${
+                          item.isOwner ? 'bg-[#D4AF37]/15 border-[#D4AF37]/40 text-[#E2C275]' : 'bg-panelLight border-border text-silver'
+                        }`}>
+                          {(item.name || item.email || '?').trim().charAt(0)}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-sm text-silver font-semibold truncate max-w-[220px]">{item.name || 'Без имени'}</span>
+                            {item.isOwner && <Badge tone="gold">владелец</Badge>}
+                            {!item.isOwner && <Badge tone="silver">админ</Badge>}
+                            {item.isSelf && <Badge tone="muted">это вы</Badge>}
+                          </div>
+                          <div className="text-[11px] text-muted break-all mt-0.5">{item.email}</div>
+                          <div className="text-[10px] text-muted mt-1">В аккаунте с {formatWhen(item.createdAt)}</div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {item.removable ? (
+                          <button
+                            type="button"
+                            disabled={Boolean(busy)}
+                            onClick={() => {
+                              if (!window.confirm(`Снять ${item.email} с роли администратора?`)) return
+                              runAction(
+                                `admin-remove:${item.id}`,
+                                () => api.adminRemoveAdmin(item.id),
+                                `Пользователь ${item.email} больше не администратор`,
+                              )
+                            }}
+                            className="h-11 desktop:h-9 px-3 rounded-lg border border-danger/40 text-xs desktop:text-[11px] text-danger hover:bg-danger/10 transition disabled:opacity-40 inline-flex items-center gap-1.5"
+                          >
+                            {busy === `admin-remove:${item.id}` ? <Spinner className="w-3.5 h-3.5" /> : <TrashIcon className="w-3.5 h-3.5" />}
+                            Снять
+                          </button>
+                        ) : (
+                          <span className="text-[10px] text-muted px-1">
+                            {item.isOwner ? 'защищён' : 'нельзя снять себя'}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Card>
+          </div>
+        )}
+
         {tab === 'audit' && (
           <div className="space-y-4">
             <Card
               title="Безопасность админки"
-              subtitle="Админ-доступ только для аккаунтов из ADMIN_EMAILS; API закрыт проверкой сессии, CSRF Origin и rate limit. Пароли, токены и ключи хранилищ в админку не передаются."
+              subtitle="Владелец сервиса задаётся через ADMIN_EMAILS и не может быть снят или заблокирован. Остальных администраторов можно добавлять и снимать; API закрыт проверкой сессии, CSRF Origin и rate limit. Пароли, токены и ключи хранилищ в админку не передаются."
             >
               <div className="flex items-start gap-3 rounded-lg border border-silver/20 bg-silver/[0.04] px-3 py-2.5 text-[11px] text-muted leading-relaxed">
                 <ShieldIcon className="w-4 h-4 text-silver shrink-0 mt-0.5" />

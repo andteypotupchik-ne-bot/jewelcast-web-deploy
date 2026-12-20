@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import express from 'express'
-import { db, save, flushRemoteSave, isAdminUser } from './db.js'
+import { db, save, flushRemoteSave, isAdminUser, isOwnerUser, envAdminEmails } from './db.js'
 import { deleteUploadFile, getFileStorageBackend } from './files.js'
 import { pgConfigured, isPgReady } from './pg.js'
 
@@ -63,6 +63,7 @@ function safeUserRow(user, stats = {}, sessionsCount = 0) {
     createdAt: user.createdAt || null,
     emailVerified: Boolean(user.emailVerified),
     isAdmin: isAdminUser(user),
+    isOwner: isOwnerUser(user),
     blocked: Boolean(user.blocked),
     blockedAt: user.blockedAt || null,
     blockedReason: user.blockedReason || null,
@@ -455,6 +456,83 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
       query,
       includeDeleted,
     })
+  })
+
+  router.get('/admins', (req, res) => {
+    const admins = (db.users || [])
+      .filter((user) => isAdminUser(user))
+      .sort((a, b) => dateMs(a.createdAt) - dateMs(b.createdAt))
+      .map((user) => ({
+        id: user.id,
+        name: user.name || '',
+        email: user.email || '',
+        createdAt: user.createdAt || null,
+        isOwner: isOwnerUser(user),
+        isSelf: user.id === req.user.id,
+        removable: !isOwnerUser(user) && user.id !== req.user.id,
+      }))
+    res.json({
+      admins,
+      ownerEmails: envAdminEmails(),
+      total: admins.length,
+    })
+  })
+
+  router.post('/admins', writeLimit, async (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 254)
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'bad_email', message: 'Укажите корректный email' })
+    }
+    const target = (db.users || []).find((user) => String(user.email || '').toLowerCase() === email)
+    if (!target) {
+      return res.status(404).json({
+        error: 'user_not_found',
+        message: 'Пользователь с таким email ещё не зарегистрирован. Попросите его создать аккаунт и повторите.',
+      })
+    }
+    if (isAdminUser(target)) {
+      return res.status(409).json({ error: 'already_admin', message: 'Этот пользователь уже администратор' })
+    }
+    if (target.blocked) {
+      return res.status(400).json({ error: 'user_blocked', message: 'Нельзя назначить администратором заблокированного пользователя' })
+    }
+    target.isAdmin = true
+    addAudit(req, 'admin.add', { type: 'user', id: target.id, label: target.email }, { email: target.email })
+    await persistNow()
+    res.json({
+      ok: true,
+      admin: {
+        id: target.id,
+        name: target.name || '',
+        email: target.email || '',
+        createdAt: target.createdAt || null,
+        isOwner: false,
+        isSelf: target.id === req.user.id,
+        removable: target.id !== req.user.id,
+      },
+    })
+  })
+
+  router.delete('/admins/:id', writeLimit, async (req, res) => {
+    const target = (db.users || []).find((user) => user.id === req.params.id)
+    if (!target) return res.status(404).json({ error: 'not_found', message: 'Пользователь не найден' })
+    if (isOwnerUser(target)) {
+      return res.status(403).json({ error: 'owner_protected', message: 'Владельца сервиса нельзя снять с роли администратора' })
+    }
+    if (target.id === req.user.id) {
+      return res.status(400).json({ error: 'cannot_modify_self', message: 'Нельзя снять с себя права администратора' })
+    }
+    if (!isAdminUser(target)) {
+      return res.status(400).json({ error: 'not_admin', message: 'Пользователь не является администратором' })
+    }
+    const remaining = (db.users || []).filter((user) => user.id !== target.id && isAdminUser(user))
+    if (remaining.length === 0) {
+      return res.status(400).json({ error: 'last_admin', message: 'Нельзя снять последнего администратора' })
+    }
+    delete target.isAdmin
+    addAudit(req, 'admin.remove', { type: 'user', id: target.id, label: target.email }, { email: target.email })
+    await persistNow()
+    res.json({ ok: true })
   })
 
   router.get('/audit', (req, res) => {
