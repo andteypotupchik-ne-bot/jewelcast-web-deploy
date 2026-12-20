@@ -10,7 +10,7 @@
 - **Файлы:** Cloudflare R2, бакет `jewelcast-files`, 10 ГБ free-tier, zero egress, CORS только для домена приложения и localhost; прямая загрузка STL из браузера по presigned PUT проверена на проде.
 - **Стоимость:** $0 в рамках Sandbox-лимитов (нужна карта для верификации); R2 $0 в рамках 10 ГБ.
 - **Render:** веб-сервис Suspended, Postgres оставлен холодным резервом; старый `keepalive.yml` удалён.
-- **Осталось подключить:** `RESEND_API_KEY`/`EMAIL_FROM` для писем, при желании `SENTRY_DSN` и `METRICS_TOKEN`.
+- **Осталось подключить:** свой домен в Resend для писем любым пользователям (сейчас тестовый `onboarding@resend.dev` шлёт только на `andteypotupchik@gmail.com`), при желании `SENTRY_DSN` и `METRICS_TOKEN`.
 
 ## Почему текущий Render Free — временное решение
 
