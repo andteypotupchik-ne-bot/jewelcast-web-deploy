@@ -2168,11 +2168,15 @@ async function shutdown(signal) {
     for (const key of Array.from(map.keys())) closeStreamSet(map, key)
   }
   if (server) server.close()
-  try {
-    save()
-    await flushRemoteSave()
-  } catch (error) {
-    console.error('Финальное сохранение не удалось:', error.message)
+  if (process.env.SKIP_SHUTDOWN_SAVE === '1') {
+    console.log('JewelCast: сохранение при остановке пропущено (SKIP_SHUTDOWN_SAVE=1)')
+  } else {
+    try {
+      save()
+      await flushRemoteSave()
+    } catch (error) {
+      console.error('Финальное сохранение не удалось:', error.message)
+    }
   }
   try {
     await closePool()
