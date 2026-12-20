@@ -501,7 +501,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                 Подтвердить email
               </button>
             ) : (
-              <span className="text-[10px] text-muted">подтверждение почты не настроено</span>
+              <span className="text-[10px] text-muted">почта пока не подключена</span>
             )}
           </div>
           {!user?.emailVerified && emailConfigured && !verifyMessage && !verifyError && (

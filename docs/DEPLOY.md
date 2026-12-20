@@ -7,7 +7,7 @@
 - **Хостинг:** Northflank, проект `default`, сервис `jewelcast-web` (Dockerfile из репозитория, ветка `main`, регион Europe — West / London, план Free Sandbox: `nf-compute-20` 0.2 vCPU / 512 МБ, всегда включён, без сна)
 - **База:** Northflank addon `jewelcast-db` (PostgreSQL 17, 6 ГБ NVMe, приватная сеть, `DATABASE_URL` в переменных сервиса). Настроен недельный snapshot-бэкап (Sun 00:00 UTC, хранение 120 дней).
 - **Файлы STL:** Cloudflare R2, бакет `jewelcast-files`, прямая загрузка из браузера по presigned PUT; CORS разрешает `PUT` с домена приложения и `localhost:5173`; старые файлы из Postgres читаются как fallback.
-- **Почта/Telegram:** Resend подключён (API-ключ «JewelCast 4» с правом Sending access, `EMAIL_FROM=JewelCast <onboarding@resend.dev>`). Это тестовый отправитель Resend: письма доставляются **только на email владельца аккаунта Resend** (`andteypotupchik@gmail.com`). Для отправки писем любым пользователям нужно добавить свой домен в Resend → Domains, подтвердить DNS-записи и заменить `EMAIL_FROM` на адрес этого домена. Telegram-бот `@jewelcast_bot` привязан к новому `APP_URL`, вебхук устанавливается при старте. Секреты не хранятся в репозитории — только в Environment сервиса Northflank.
+- **Почта/Telegram:** почта временно в режиме заглушки (`EMAIL_ENABLED=false` в Northflank): ключ Resend («JewelCast 4», Sending access) и `EMAIL_FROM=JewelCast <onboarding@resend.dev>` сохранены, но письма не отправляются, а `/api/config` отдаёт `email.configured: false` — на странице входа показывается «сервис писем настраивается», восстановление пароля отвечает 503. На неделе: купить домен, добавить его в Resend → Domains, подтвердить DNS-записи (MX, SPF, DKIM), заменить `EMAIL_FROM` на адрес домена и убрать `EMAIL_ENABLED=false`. Telegram-бот `@jewelcast_bot` привязан к `APP_URL`, вебхук устанавливается при старте. Секреты не хранятся в репозитории — только в Environment сервиса Northflank.
 - **Публичный репозиторий деплоя:** https://github.com/andteypotupchik-ne-bot/jewelcast-web-deploy (пуш в `main` автоматически пересобирает сервис в Northflank).
 - **Старый Render:** веб-сервис `jewelcast-web-deploy` переведён в **Suspended**, база Render Postgres оставлена как холодный резерв (не используется приложением). Резервная копия состояния на момент переезда: `backups/render-before-move/` (локально, gitignored) и `s3://jewelcast-files/backups/render-before-move/`.
 
@@ -75,6 +75,7 @@ Northflank. Инструкции ниже по-прежнему актуальн
 - `MAX_COMMENTS_PER_MODEL` — лимит правок у одной модели (по умолчанию `2000`)
 - `JEWELCAST_DATA_DIR` — каталог локального JSON и кэша файлов (по умолчанию `server/data`)
 - `TRUST_PROXY=0` — отключить доверие `X-Forwarded-For` (в production/Render включено по умолчанию)
+- `EMAIL_ENABLED=false` — временно отключает отправку писем (режим заглушки), даже если ключ Resend задан
 - `RESEND_API_KEY` и `EMAIL_FROM` — отправка писем (подтверждение email, сброс пароля) через Resend; без них в production письма не отправляются, а API восстановления отвечает `503`
 - `EMAIL_DEV_MODE=1` — печатать письма в лог сервера (локальная разработка; в production не используйте)
 - `SUPPORT_EMAIL` — контактный email, который показывается на страницах политики и условий
