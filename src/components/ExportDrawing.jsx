@@ -2,7 +2,528 @@ import { useEffect } from 'react'
 import { useThree } from '@react-three/fiber'
 import { useStore } from '../store'
 import * as THREE from 'three'
-import { shrinkFactor, scaledStats, downloadBlob } from '../utils'
+import { calculateWeight, shrinkFactor, scaledStats, downloadBlob } from '../utils'
+
+const SHEET_W = 3508
+const SHEET_H = 2480
+const FRAME = 64
+const HEADER_H = 228
+const FOOTER_H = 96
+const CONTENT_TOP = FRAME + HEADER_H
+const CONTENT_BOTTOM = SHEET_H - FRAME - FOOTER_H
+const SPLIT_X = 1950
+const SPLIT_Y = CONTENT_TOP + Math.round((CONTENT_BOTTOM - CONTENT_TOP) / 2)
+const RIGHT = SHEET_W - FRAME
+
+const FONT = 'Inter, "Segoe UI", Arial, sans-serif'
+const INK = '#17181C'
+const MUTED = '#70757F'
+const SOFT = '#9AA0AA'
+const LINE = '#DDE0E6'
+const ACCENT = '#B3924A'
+
+function setFont(ctx, weight, size) {
+  ctx.font = `${weight} ${Math.max(1, Math.round(size))}px ${FONT}`
+}
+
+function fitFontSize(ctx, text, maxWidth, weight, maxSize, minSize = 18) {
+  let size = maxSize
+  setFont(ctx, weight, size)
+  while (size > minSize && ctx.measureText(text).width > maxWidth) {
+    size -= 2
+    setFont(ctx, weight, size)
+  }
+  return size
+}
+
+function fitText(ctx, text, maxWidth, weight, maxSize, minSize = 18) {
+  let value = String(text ?? '')
+  const size = fitFontSize(ctx, value, maxWidth, weight, maxSize, minSize)
+  setFont(ctx, weight, size)
+  if (ctx.measureText(value).width > maxWidth) {
+    while (value.length > 1 && ctx.measureText(`${value}…`).width > maxWidth) {
+      value = value.slice(0, -1)
+    }
+    value = `${value.trimEnd()}…`
+  }
+  return { text: value, size }
+}
+
+function wrapLines(ctx, text, maxWidth, maxLines, weight, maxSize) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean)
+  if (words.length === 0) return ['Без названия']
+  const size = fitFontSize(ctx, words[0], maxWidth, weight, maxSize, 24)
+  setFont(ctx, weight, size)
+  const lines = []
+  let current = ''
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word
+    if (ctx.measureText(candidate).width <= maxWidth || !current) {
+      current = candidate
+    } else {
+      lines.push(current)
+      current = word
+      if (lines.length === maxLines) break
+    }
+  }
+  if (lines.length < maxLines && current) lines.push(current)
+  const consumed = lines.join(' ').split(/\s+/).length
+  if (consumed < words.length && lines.length > 0) {
+    const last = lines[lines.length - 1]
+    let trimmed = last
+    while (trimmed.length > 1 && ctx.measureText(`${trimmed}…`).width > maxWidth) {
+      trimmed = trimmed.slice(0, -1)
+    }
+    lines[lines.length - 1] = `${trimmed.trimEnd()}…`
+  }
+  return lines.slice(0, maxLines)
+}
+
+function drawSpacedText(ctx, text, x, y, spacing = 2) {
+  let cursor = x
+  for (const char of String(text)) {
+    ctx.fillText(char, cursor, y)
+    cursor += ctx.measureText(char).width + spacing
+  }
+}
+
+function fillRoundRect(ctx, x, y, w, h, r, fill, stroke = null, lineWidth = 2) {
+  const radius = Math.min(r, w / 2, h / 2)
+  ctx.beginPath()
+  ctx.moveTo(x + radius, y)
+  ctx.lineTo(x + w - radius, y)
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius)
+  ctx.lineTo(x + w, y + h - radius)
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h)
+  ctx.lineTo(x + radius, y + h)
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius)
+  ctx.lineTo(x, y + radius)
+  ctx.quadraticCurveTo(x, y, x + radius, y)
+  ctx.closePath()
+  if (fill) {
+    ctx.fillStyle = fill
+    ctx.fill()
+  }
+  if (stroke) {
+    ctx.strokeStyle = stroke
+    ctx.lineWidth = lineWidth
+    ctx.stroke()
+  }
+}
+
+function loadImage(src) {
+  return new Promise((resolve) => {
+    const img = new Image()
+    img.onload = () => resolve(img)
+    img.onerror = () => resolve(null)
+    img.src = src
+  })
+}
+
+function drawLogo(ctx, img, box) {
+  ctx.save()
+  if (img) {
+    try {
+      const off = document.createElement('canvas')
+      off.width = img.naturalWidth || img.width
+      off.height = img.naturalHeight || img.height
+      const octx = off.getContext('2d')
+      octx.drawImage(img, 0, 0)
+      const { data, width, height } = octx.getImageData(0, 0, off.width, off.height)
+      let minX = width
+      let minY = height
+      let maxX = -1
+      let maxY = -1
+      for (let y = 0; y < height; y += 2) {
+        for (let x = 0; x < width; x += 2) {
+          if (data[(y * width + x) * 4 + 3] > 28) {
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
+          }
+        }
+      }
+      if (maxX > minX && maxY > minY) {
+        const sw = maxX - minX + 2
+        const sh = maxY - minY + 2
+        const scale = Math.min(box.w / sw, box.h / sh)
+        const dw = sw * scale
+        const dh = sh * scale
+        ctx.drawImage(img, minX, minY, sw, sh, box.x + box.w - dw, box.y + (box.h - dh) / 2, dw, dh)
+        ctx.restore()
+        return true
+      }
+    } catch {
+      // ниже — текстовая запасная версия
+    }
+  }
+  ctx.fillStyle = '#C0C5CE'
+  ctx.textAlign = 'right'
+  ctx.textBaseline = 'middle'
+  setFont(ctx, 'bold', 42)
+  ctx.fillText('JEWELCAST', box.x + box.w, box.y + box.h / 2)
+  ctx.restore()
+  return false
+}
+
+function drawDimension(ctx, x1, y1, x2, y2, text, isVertical, extStart, extEnd) {
+  if (extStart && extEnd) {
+    const overshoot = 22
+    ctx.strokeStyle = SOFT
+    ctx.lineWidth = 2.5
+    ctx.beginPath()
+    if (isVertical) {
+      ctx.moveTo(extStart, y1)
+      ctx.lineTo(extEnd + overshoot, y1)
+      ctx.moveTo(extStart, y2)
+      ctx.lineTo(extEnd + overshoot, y2)
+    } else {
+      ctx.moveTo(x1, extStart)
+      ctx.lineTo(x1, extEnd + overshoot)
+      ctx.moveTo(x2, extStart)
+      ctx.lineTo(x2, extEnd + overshoot)
+    }
+    ctx.stroke()
+  }
+
+  ctx.strokeStyle = INK
+  ctx.lineWidth = 4
+  ctx.beginPath()
+  ctx.moveTo(x1, y1)
+  ctx.lineTo(x2, y2)
+  ctx.stroke()
+
+  const angle = Math.atan2(y2 - y1, x2 - x1)
+  const arrowSize = 26
+  ctx.fillStyle = INK
+  const drawArrow = (x, y, a) => {
+    ctx.beginPath()
+    ctx.moveTo(x, y)
+    ctx.lineTo(x + arrowSize * Math.cos(a + 0.32), y + arrowSize * Math.sin(a + 0.32))
+    ctx.lineTo(x + arrowSize * Math.cos(a - 0.32), y + arrowSize * Math.sin(a - 0.32))
+    ctx.closePath()
+    ctx.fill()
+  }
+  drawArrow(x1, y1, angle)
+  drawArrow(x2, y2, angle + Math.PI)
+
+  ctx.fillStyle = INK
+  setFont(ctx, 'bold', 36)
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  const midX = (x1 + x2) / 2
+  const midY = (y1 + y2) / 2
+  if (!isVertical) {
+    ctx.fillText(text, midX, midY - 30)
+  } else {
+    ctx.save()
+    ctx.translate(midX - 30, midY)
+    ctx.rotate(-Math.PI / 2)
+    ctx.fillText(text, 0, 0)
+    ctx.restore()
+  }
+}
+
+function drawViewCell(ctx, img, rect, number, label, dimW, dimH, modelSize) {
+  if (!img) return
+  ctx.save()
+  ctx.textBaseline = 'alphabetic'
+  ctx.textAlign = 'left'
+  const pad = 34
+  const boxW = rect.w - pad * 2
+  const boxH = rect.h - pad * 2
+  const scale = Math.min(boxW / 1000, boxH / 1000)
+  const dw = 1000 * scale
+  const dh = 1000 * scale
+  const dx = rect.x + (rect.w - dw) / 2
+  const dy = rect.y + (rect.h - dh) / 2 + 14
+  ctx.drawImage(img, dx, dy, dw, dh)
+
+  if (dimW > 0 && dimH > 0) {
+    const modelRatio = 0.714
+    const modelPxW = (dimW / modelSize) * dw * modelRatio
+    const modelPxH = (dimH / modelSize) * dh * modelRatio
+    const leftX = dx + (dw - modelPxW) / 2
+    const rightX = leftX + modelPxW
+    const topY = dy + (dh - modelPxH) / 2
+    const bottomY = topY + modelPxH
+    drawDimension(
+      ctx,
+      leftX, bottomY + 92, rightX, bottomY + 92,
+      `${dimW.toFixed(1)} мм`, false,
+      bottomY, bottomY + 92,
+    )
+    drawDimension(
+      ctx,
+      rightX + 92, topY, rightX + 92, bottomY,
+      `${dimH.toFixed(1)} мм`, true,
+      rightX, rightX + 92,
+    )
+  }
+
+  // Подпись вида рисуем последней, чтобы белое поле рендера не перекрывало текст.
+  setFont(ctx, 'bold', 27)
+  ctx.fillStyle = ACCENT
+  ctx.fillText(number, rect.x + 56, rect.y + 72)
+  setFont(ctx, 'bold', 30)
+  ctx.fillStyle = INK
+  drawSpacedText(ctx, label, rect.x + 106, rect.y + 72, 1.8)
+  ctx.fillStyle = ACCENT
+  ctx.fillRect(rect.x + 56, rect.y + 90, 42, 3)
+  ctx.restore()
+}
+
+function drawMetricTile(ctx, x, y, w, h, { label, value, unit, sub, maxValueSize = 58 }) {
+  fillRoundRect(ctx, x, y, w, h, 20, '#FFFFFF', '#E1E4EA', 2)
+  ctx.save()
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'alphabetic'
+  setFont(ctx, 'bold', 22)
+  ctx.fillStyle = MUTED
+  drawSpacedText(ctx, label, x + 24, y + 46, 1.4)
+
+  const innerW = w - 48
+  let unitW = 0
+  if (unit) {
+    setFont(ctx, 'bold', Math.round(maxValueSize * 0.48))
+    unitW = ctx.measureText(unit).width + 10
+  }
+  const fitted = fitText(ctx, value, innerW - unitW, 'bold', maxValueSize, 24)
+  setFont(ctx, 'bold', fitted.size)
+  ctx.fillStyle = INK
+  ctx.fillText(fitted.text, x + 24, y + 132)
+  if (unit) {
+    const valueWidth = ctx.measureText(fitted.text).width
+    setFont(ctx, 'bold', Math.round(maxValueSize * 0.48))
+    ctx.fillStyle = MUTED
+    ctx.fillText(unit, x + 24 + valueWidth + 8, y + 132)
+  }
+  if (sub) {
+    const subFit = fitText(ctx, sub, innerW, 'normal', 23, 16)
+    setFont(ctx, 'normal', subFit.size)
+    ctx.fillStyle = MUTED
+    ctx.fillText(subFit.text, x + 24, y + h - 26)
+  }
+  ctx.restore()
+}
+
+function drawPassportCell(ctx, cell, data) {
+  const { stats, weight, material, meshCheck, partsCount, fileName, ownerName, dateStr } = data
+  const x0 = cell.x + 56
+  const x1 = cell.x + cell.w - 56
+  const innerW = x1 - x0
+  const y0 = cell.y
+
+  ctx.save()
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'alphabetic'
+  setFont(ctx, 'bold', 29)
+  ctx.fillStyle = INK
+  drawSpacedText(ctx, 'ПАСПОРТ ИЗДЕЛИЯ', x0, y0 + 78, 1.6)
+
+  const tileTop = y0 + 104
+  const tileH = 204
+  const gap = 16
+  const tileW = (innerW - gap * 2) / 3
+  const bbox = stats.bbox || { x: 0, y: 0, z: 0 }
+  drawMetricTile(ctx, x0, tileTop, tileW, tileH, {
+    label: 'ВЕС',
+    value: weight.toFixed(2),
+    unit: 'г',
+    sub: material?.name || '—',
+    maxValueSize: 64,
+  })
+  drawMetricTile(ctx, x0 + tileW + gap, tileTop, tileW, tileH, {
+    label: 'ГАБАРИТЫ, ММ',
+    value: `${bbox.x.toFixed(1)} × ${bbox.y.toFixed(1)} × ${bbox.z.toFixed(1)}`,
+    unit: '',
+    sub: 'Д × Ш × В',
+    maxValueSize: 36,
+  })
+  drawMetricTile(ctx, x0 + (tileW + gap) * 2, tileTop, tileW, tileH, {
+    label: 'ОБЪЁМ',
+    value: stats.volume.toFixed(1),
+    unit: 'мм³',
+    sub: 'по геометрии STL',
+    maxValueSize: 56,
+  })
+
+  const meshKnown = Boolean(meshCheck && typeof meshCheck.isWatertight === 'boolean')
+  const meshOk = Boolean(meshCheck?.isWatertight)
+  const meshText = meshKnown ? (meshOk ? 'герметична' : `${Number(meshCheck.openEdges) || 0} дыр`) : '—'
+  const rows = [
+    { label: 'МАТЕРИАЛ', value: material?.name || '—', dot: material?.color || null },
+    { label: 'ПЛОТНОСТЬ', value: `${material?.density ?? '—'} г/см³` },
+    { label: 'УСАДКА', value: material?.shrinkage != null ? `≈ ${Number(material.shrinkage).toFixed(1)} %` : '—' },
+    { label: 'ПОЛИГОНЫ', value: Number(stats.polygons || 0).toLocaleString('ru-RU') },
+    { label: 'СЕТКА', value: meshText, color: meshKnown ? (meshOk ? '#1F7A4D' : '#C0392B') : INK },
+    { label: 'ДЕТАЛЕЙ', value: String(Number.isFinite(Number(partsCount)) ? Number(partsCount) : 0) },
+    { label: 'ФАЙЛ', value: fileName || '—' },
+    { label: 'ДИЗАЙНЕР', value: ownerName || '—' },
+    { label: 'ДАТА', value: dateStr },
+  ]
+
+  const tableTop = tileTop + tileH + 24
+  const tableBottom = cell.y + cell.h - 36
+  const rowH = (tableBottom - tableTop) / rows.length
+  ctx.strokeStyle = LINE
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.moveTo(x0, tableTop)
+  ctx.lineTo(x1, tableTop)
+  ctx.stroke()
+
+  rows.forEach((row, index) => {
+    const top = tableTop + index * rowH
+    const cy = top + rowH / 2
+    if (index > 0) {
+      ctx.strokeStyle = LINE
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.moveTo(x0, top)
+      ctx.lineTo(x1, top)
+      ctx.stroke()
+    }
+    ctx.textBaseline = 'middle'
+    ctx.textAlign = 'left'
+    setFont(ctx, 'bold', 22)
+    ctx.fillStyle = MUTED
+    drawSpacedText(ctx, row.label, x0, cy, 1.1)
+
+    const dotPad = row.dot ? 28 : 0
+    const fitted = fitText(ctx, row.value, innerW * 0.64 - dotPad, '600', 27, 18)
+    setFont(ctx, '600', fitted.size)
+    ctx.fillStyle = row.color || INK
+    ctx.textAlign = 'right'
+    ctx.fillText(fitted.text, x1, cy)
+    if (row.dot) {
+      const valueWidth = ctx.measureText(fitted.text).width
+      ctx.fillStyle = row.dot
+      ctx.beginPath()
+      ctx.arc(x1 - valueWidth - 18, cy, 8.5, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.strokeStyle = 'rgba(0,0,0,0.18)'
+      ctx.lineWidth = 2
+      ctx.stroke()
+    }
+  })
+  ctx.restore()
+}
+
+function drawSheet(ctx, data) {
+  const { topImg, frontImg, isoImg, logoImg, stats } = data
+  const bbox = stats.bbox || { x: 0, y: 0, z: 0 }
+  const modelSize = Math.max(bbox.x, bbox.y, bbox.z) || 20
+
+  ctx.fillStyle = '#FFFFFF'
+  ctx.fillRect(0, 0, SHEET_W, SHEET_H)
+
+  // Фон паспорта изделия
+  ctx.fillStyle = '#F7F8FA'
+  ctx.fillRect(SPLIT_X, SPLIT_Y, RIGHT - SPLIT_X, CONTENT_BOTTOM - SPLIT_Y)
+
+  // Тёмная шапка
+  ctx.fillStyle = INK
+  ctx.fillRect(FRAME, FRAME, RIGHT - FRAME, HEADER_H)
+
+  // Сетка листа
+  ctx.strokeStyle = LINE
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.moveTo(SPLIT_X, CONTENT_TOP)
+  ctx.lineTo(SPLIT_X, CONTENT_BOTTOM)
+  ctx.moveTo(FRAME, SPLIT_Y)
+  ctx.lineTo(RIGHT, SPLIT_Y)
+  ctx.moveTo(FRAME, CONTENT_BOTTOM)
+  ctx.lineTo(RIGHT, CONTENT_BOTTOM)
+  ctx.stroke()
+
+  // Шапка: бренд и заголовок
+  ctx.save()
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'alphabetic'
+  ctx.fillStyle = '#B8BDC7'
+  setFont(ctx, 'bold', 26)
+  drawSpacedText(ctx, 'JEWELCAST', FRAME + 56, FRAME + 80, 5)
+  ctx.fillStyle = '#FFFFFF'
+  setFont(ctx, 'bold', 64)
+  ctx.fillText('ТЕХНИЧЕСКАЯ КАРТА', FRAME + 56, FRAME + 166)
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.18)'
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.moveTo(860, FRAME + 50)
+  ctx.lineTo(860, FRAME + HEADER_H - 50)
+  ctx.stroke()
+
+  const modelLines = wrapLines(ctx, data.modelTitle, 1900, 2, 'bold', 44)
+  const lineH = 52
+  const firstBaseline = modelLines.length > 1 ? FRAME + 86 : FRAME + 102
+  ctx.fillStyle = '#FFFFFF'
+  ctx.textBaseline = 'alphabetic'
+  modelLines.forEach((line, index) => {
+    setFont(ctx, 'bold', 44)
+    ctx.fillStyle = '#FFFFFF'
+    ctx.fillText(line, 902, firstBaseline + index * lineH)
+  })
+  const dateBaseline = firstBaseline + (modelLines.length - 1) * lineH + 54
+  setFont(ctx, 'normal', 26)
+  ctx.fillStyle = '#A8ADB7'
+  ctx.fillText(`Дата: ${data.dateStr}`, 902, dateBaseline)
+
+  drawLogo(ctx, logoImg, { x: RIGHT - 56 - 300, y: FRAME + 40, w: 300, h: 150 })
+  ctx.restore()
+
+  // Три вида
+  drawViewCell(
+    ctx,
+    topImg,
+    { x: FRAME, y: CONTENT_TOP, w: SPLIT_X - FRAME, h: SPLIT_Y - CONTENT_TOP },
+    '01', 'ВИД СВЕРХУ', bbox.x, bbox.z, modelSize,
+  )
+  drawViewCell(
+    ctx,
+    frontImg,
+    { x: FRAME, y: SPLIT_Y, w: SPLIT_X - FRAME, h: CONTENT_BOTTOM - SPLIT_Y },
+    '02', 'ВИД СПЕРЕДИ', bbox.x, bbox.y, modelSize,
+  )
+  drawViewCell(
+    ctx,
+    isoImg,
+    { x: SPLIT_X, y: CONTENT_TOP, w: RIGHT - SPLIT_X, h: SPLIT_Y - CONTENT_TOP },
+    '03', 'ИЗОМЕТРИЯ', 0, 0, modelSize,
+  )
+
+  drawPassportCell(ctx, {
+    x: SPLIT_X,
+    y: SPLIT_Y,
+    w: RIGHT - SPLIT_X,
+    h: CONTENT_BOTTOM - SPLIT_Y,
+  }, data)
+
+  // Рамка листа
+  ctx.strokeStyle = INK
+  ctx.lineWidth = 4
+  ctx.strokeRect(FRAME, FRAME, RIGHT - FRAME, CONTENT_BOTTOM - FRAME)
+
+  // Подвал
+  ctx.save()
+  ctx.textBaseline = 'middle'
+  ctx.textAlign = 'left'
+  setFont(ctx, 'normal', 23)
+  ctx.fillStyle = MUTED
+  ctx.fillText(
+    'Расчёты справочные: вес = объём × плотность; усадка по формуле 1/(1 − s/100). Перед производством проверьте допуски.',
+    FRAME + 56,
+    CONTENT_BOTTOM + FOOTER_H / 2,
+  )
+  ctx.textAlign = 'right'
+  setFont(ctx, 'bold', 24)
+  ctx.fillStyle = INK
+  ctx.fillText('JewelCast · 1 / 1', RIGHT - 56, CONTENT_BOTTOM + FOOTER_H / 2)
+  ctx.restore()
+}
 
 export default function ExportDrawing({ geometry }) {
   const { gl, invalidate } = useThree()
@@ -13,15 +534,22 @@ export default function ExportDrawing({ geometry }) {
 
   const rawStats = useStore((s) => s.modelStats)
   const modelName = useStore((s) => s.modelName)
-  const material = useStore((s) => s.materials.find(m => m.id === s.activeMaterialId))
+  const modelFileName = useStore((s) => s.modelFileName)
+  const modelOwnerName = useStore((s) => s.modelOwnerName)
+  const partsCount = useStore((s) => s.modelPartsCount)
+  const meshCheck = useStore((s) => s.meshCheck)
+  const material = useStore((s) => s.materials.find((m) => m.id === s.activeMaterialId))
 
   useEffect(() => {
-    if (!isExporting || !geometry || !rawStats) return
+    if (!isExporting || !geometry || !rawStats) return undefined
+    let cancelled = false
 
     const factor = shrinkFactor(exportShrink)
     const stats = scaledStats(rawStats, factor)
+    const activeMaterial = material || { name: 'Серебро 925', density: 10.4, shrinkage: 4, color: '#C0C5CE' }
+    const weight = calculateWeight(stats.volume, activeMaterial.density || 10.4)
 
-    // 1. Настройка сцены
+    // 1. Рендерим три ортографических вида в offscreen-размер WebGL-канваса
     const drawScene = new THREE.Scene()
     drawScene.background = new THREE.Color('#ffffff')
 
@@ -29,7 +557,7 @@ export default function ExportDrawing({ geometry }) {
     if (factor !== 1) drawGeometry.scale(factor, factor, factor)
 
     const fillMaterial = new THREE.MeshBasicMaterial({
-      color: '#e7e7e7',
+      color: '#e8e8e8',
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: 2,
@@ -56,14 +584,12 @@ export default function ExportDrawing({ geometry }) {
 
     drawGeometry.computeBoundingBox()
     const bb = drawGeometry.boundingBox
-    group.position.set(-(bb.min.x + bb.max.x)/2, -(bb.min.y + bb.max.y)/2, -(bb.min.z + bb.max.z)/2)
+    group.position.set(-(bb.min.x + bb.max.x) / 2, -(bb.min.y + bb.max.y) / 2, -(bb.min.z + bb.max.z) / 2)
 
-    const renderSize = 1000;
+    const renderSize = 1000
     const drawCamera = new THREE.OrthographicCamera(-40, 40, 40, -40, 0.1, 2000)
-
     const modelSize = Math.max(bb.max.x - bb.min.x, bb.max.y - bb.min.y, bb.max.z - bb.min.z) || 20
-    const frameSize = modelSize * 0.7;
-
+    const frameSize = modelSize * 0.7
     drawCamera.left = -frameSize
     drawCamera.right = frameSize
     drawCamera.top = frameSize
@@ -74,8 +600,7 @@ export default function ExportDrawing({ geometry }) {
     gl.getSize(oldSize)
     gl.setSize(renderSize, renderSize)
     gl.setScissorTest(false)
-
-    const cameraDist = frameSize * 5;
+    const cameraDist = frameSize * 5
 
     drawCamera.position.set(0, cameraDist, 0.1)
     drawCamera.up.set(0, 0, -1)
@@ -98,150 +623,58 @@ export default function ExportDrawing({ geometry }) {
     gl.setSize(oldSize.x, oldSize.y)
     invalidate()
 
-    const canvas = document.createElement('canvas')
-    canvas.width = 3508
-    canvas.height = 2480
-    const ctx = canvas.getContext('2d')
-
-    ctx.fillStyle = '#ffffff'
-    ctx.fillRect(0, 0, canvas.width, canvas.height)
-
-    ctx.strokeStyle = '#e0e0e0'
-    ctx.lineWidth = 2
-    ctx.beginPath()
-    ctx.moveTo(canvas.width / 2, 0)
-    ctx.lineTo(canvas.width / 2, canvas.height)
-    ctx.moveTo(0, canvas.height / 2)
-    ctx.lineTo(canvas.width, canvas.height / 2)
-    ctx.stroke()
-
-       const drawDimension = (x1, y1, x2, y2, text, isVertical, extStart, extEnd) => {
-      // 1. Выносные линии: от контура модели до размерной линии и чуть дальше
-      if (extStart && extEnd) {
-        const overshoot = 24
-        ctx.strokeStyle = '#8a8a8a'
-        ctx.lineWidth = 2
-        ctx.beginPath()
-        if (isVertical) {
-          ctx.moveTo(extStart, y1); ctx.lineTo(extEnd + overshoot, y1)
-          ctx.moveTo(extStart, y2); ctx.lineTo(extEnd + overshoot, y2)
-        } else {
-          ctx.moveTo(x1, extStart); ctx.lineTo(x1, extEnd + overshoot)
-          ctx.moveTo(x2, extStart); ctx.lineTo(x2, extEnd + overshoot)
-        }
-        ctx.stroke()
-      }
-
-      // 2. Размерная линия
-      ctx.strokeStyle = '#000000'
-      ctx.lineWidth = 4
-      ctx.beginPath()
-      ctx.moveTo(x1, y1)
-      ctx.lineTo(x2, y2)
-      ctx.stroke()
-
-      // Стрелки на концах, направлены наружу
-      const angle = Math.atan2(y2 - y1, x2 - x1)
-      const arrowSize = 28
-      ctx.fillStyle = '#000000'
-      const drawArrow = (x, y, a) => {
-        ctx.beginPath()
-        ctx.moveTo(x, y)
-        ctx.lineTo(x + arrowSize * Math.cos(a + 0.32), y + arrowSize * Math.sin(a + 0.32))
-        ctx.lineTo(x + arrowSize * Math.cos(a - 0.32), y + arrowSize * Math.sin(a - 0.32))
-        ctx.closePath()
-        ctx.fill()
-      }
-      drawArrow(x1, y1, angle)
-      drawArrow(x2, y2, angle + Math.PI)
-
-      // 3. Текст
-      ctx.fillStyle = '#000000'
-      ctx.font = 'bold 40px Inter, sans-serif'
-      ctx.textAlign = 'center'
-      ctx.textBaseline = 'middle'
-
-      const midX = (x1 + x2) / 2
-      const midY = (y1 + y2) / 2
-
-      if (!isVertical) {
-        ctx.fillText(text, midX, midY - 30)
-      } else {
-        ctx.save()
-        ctx.translate(midX - 30, midY)
-        ctx.rotate(-Math.PI / 2)
-        ctx.fillText(text, 0, 0)
-        ctx.restore()
-      }
+    const run = async () => {
+      const [topImg, frontImg, isoImg, logoImg] = await Promise.all([
+        loadImage(urlTop),
+        loadImage(urlFront),
+        loadImage(urlIso),
+        loadImage('/jewelcast-logo-dark.png'),
+      ])
+      if (cancelled) return
+      const canvas = document.createElement('canvas')
+      canvas.width = SHEET_W
+      canvas.height = SHEET_H
+      const ctx = canvas.getContext('2d')
+      drawSheet(ctx, {
+        topImg,
+        frontImg,
+        isoImg,
+        logoImg,
+        stats,
+        weight,
+        material: activeMaterial,
+        modelTitle: modelName || 'Без названия',
+        fileName: modelFileName || modelName || 'model.stl',
+        ownerName: modelOwnerName || '—',
+        dateStr: new Date().toLocaleDateString('ru-RU'),
+        meshCheck,
+        partsCount,
+      })
+      downloadCanvas(canvas, setIsExporting, modelName, exportFormat)
     }
+    run().catch((error) => {
+      console.error('Не удалось сформировать техкарту:', error)
+      if (!cancelled) setIsExporting(false)
+    })
 
-    const drawImageWithDims = (imgUrl, x, y, w, h, label, dimW, dimH) => {
-      const img = new Image()
-      img.onload = () => {
-        const pad = 100
-        const cellW = w - pad * 2
-        const cellH = h - pad * 2
-        const scale = Math.min(cellW / 1000, cellH / 1000)
-        const dw = 1000 * scale
-        const dh = 1000 * scale
-        const dx = x + (w - dw) / 2
-        const dy = y + (h - dh) / 2
-
-        ctx.drawImage(img, dx, dy, dw, dh)
-
-        ctx.fillStyle = '#7A7D85'
-        ctx.font = 'bold 38px Inter, sans-serif'
-        ctx.textAlign = 'center'
-        ctx.fillText(label, x + w / 2, y + h - 70)
-        if (dimW > 0 && dimH > 0) {
-          const modelRatio = 0.71;
-
-          const modelPxW = (dimW / modelSize) * dw * modelRatio
-          const modelPxH = (dimH / modelSize) * dh * modelRatio
-
-          const leftX = dx + (dw - modelPxW) / 2
-          const rightX = leftX + modelPxW
-          const topY = dy + (dh - modelPxH) / 2
-          const bottomY = topY + modelPxH
-
-          // Для горизонтальной линии (снизу):
-          // Выносные идут от modelBottom до линии (modelBottom + 100)
-          drawDimension(
-            leftX, bottomY + 100, rightX, bottomY + 100,
-            `${dimW.toFixed(1)} мм`, false,
-            bottomY, bottomY + 100 // extStart, extEnd
-          )
-
-          // Для вертикальной линии (справа):
-          // Выносные идут от rightX до линии (rightX + 100)
-          drawDimension(
-            rightX + 100, topY, rightX + 100, bottomY,
-            `${dimH.toFixed(1)} мм`, true,
-            rightX, rightX + 100 // extStart, extEnd
-          )
-        }
-
-        if (label === 'ИЗОМЕТРИЯ') {
-          finalizeCanvas(ctx, canvas, stats, material, modelName, setIsExporting, exportFormat)
-        }
-      }
-      img.src = imgUrl
+    return () => {
+      cancelled = true
+      drawGeometry.dispose()
+      edges.dispose()
+      fillMaterial.dispose()
+      outlineMaterial.dispose()
+      line.material.dispose()
     }
-
-    const halfW = canvas.width / 2
-    const halfH = canvas.height / 2
-
-    drawImageWithDims(urlTop, 0, 0, halfW, halfH, 'ВИД СВЕРХУ', stats.bbox.x, stats.bbox.z)
-    drawImageWithDims(urlFront, 0, halfH, halfW, halfH, 'ВИД СПЕРЕДИ', stats.bbox.x, stats.bbox.y)
-    drawImageWithDims(urlIso, halfW, 0, halfW, halfH, 'ИЗОМЕТРИЯ', 0, 0)
-
-  }, [isExporting, geometry, gl, rawStats, material, modelName, setIsExporting, exportShrink, exportFormat, invalidate])
+  }, [
+    isExporting, geometry, gl, rawStats, material, modelName, modelFileName, modelOwnerName,
+    partsCount, meshCheck, setIsExporting, exportShrink, exportFormat, invalidate,
+  ])
 
   return null
 }
 
 function canvasToPdfBlob(canvas) {
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.92)
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.94)
   const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
   const binary = atob(base64)
   const jpeg = new Uint8Array(binary.length)
@@ -281,42 +714,6 @@ function canvasToPdfBlob(canvas) {
   return new Blob(chunks, { type: 'application/pdf' })
 }
 
-function finalizeCanvas(ctx, canvas, stats, material, modelName, setIsExporting, exportFormat = 'png') {
-  const startX = canvas.width / 2 + 100
-  const startY = canvas.height / 2 + 100
-
-  ctx.fillStyle = '#1A1A1E'
-  ctx.font = 'bold 60px Inter, sans-serif'
-  ctx.textAlign = 'left'
-  ctx.fillText('ТЕХНИЧЕСКАЯ КАРТА', startX, startY)
-
-  ctx.font = '40px Inter, sans-serif'
-  ctx.fillStyle = '#000000'
-  let lineY = startY + 80
-
-  // Дата генерации
-  const dateStr = new Date().toLocaleDateString('ru-RU');
-  ctx.fillText(`Файл: ${modelName || 'Без названия'}`, startX, lineY); lineY += 50
-  ctx.fillText(`Дата: ${dateStr}`, startX, lineY); lineY += 60
-
-  ctx.fillText(`Вес: ${(stats.volume * material.density / 1000).toFixed(2)} г`, startX, lineY); lineY += 50
-  ctx.fillText(`Объем: ${stats.volume.toFixed(2)} мм³`, startX, lineY); lineY += 50
-  ctx.fillText(`Габариты: ${stats.bbox.x.toFixed(1)} x ${stats.bbox.y.toFixed(1)} x ${stats.bbox.z.toFixed(1)} мм`, startX, lineY); lineY += 50
-  ctx.fillText(`Материал: ${material.name} (${material.density} г/см³)`, startX, lineY)
-
-  const logo = new Image()
-  logo.onload = () => {
-    const logoW = 350
-    const logoH = 120
-    const pad = 40
-    ctx.drawImage(logo, canvas.width - logoW - pad, canvas.height - logoH - pad, logoW, logoH)
-    downloadCanvas(canvas, setIsExporting, modelName, exportFormat)
-  }
-
-  logo.onerror = () => downloadCanvas(canvas, setIsExporting, modelName, exportFormat)
-  logo.src = '/jewelcast-logo-dark.png'
-}
-
 function downloadCanvas(canvas, setIsExporting, modelName, exportFormat = 'png') {
   const safeName = String(modelName || 'model').replace(/[\\/:*?"<>|«»]/g, '').trim().replace(/\s+/g, '_') || 'model'
   if (exportFormat === 'pdf') {
@@ -325,9 +722,9 @@ function downloadCanvas(canvas, setIsExporting, modelName, exportFormat = 'png')
     return
   }
   const finalUrl = canvas.toDataURL('image/png')
-  const a = document.createElement('a')
-  a.href = finalUrl
-  a.download = `JewelCast_${safeName}.png`
-  a.click()
+  const link = document.createElement('a')
+  link.href = finalUrl
+  link.download = `JewelCast_${safeName}.png`
+  link.click()
   setIsExporting(false)
 }

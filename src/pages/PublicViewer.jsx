@@ -253,6 +253,11 @@ export default function PublicViewer() {
           part ? `${model.name} · ${part.name}` : model.name,
           part?.stats || model.stats,
           part?.meshCheck || model.meshCheck,
+          {
+            fileName: part?.fileName || model.fileName || model.name,
+            ownerName: model.ownerName || '',
+            partsCount: (model.parts || []).length,
+          },
         )
       } catch {
         if (!cancelled) setError('Не удалось загрузить файл модели')

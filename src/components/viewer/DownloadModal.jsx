@@ -24,7 +24,7 @@ export default function DownloadModal({ open, onClose, onConfirm, material, stat
       open={open}
       onClose={busy ? undefined : onClose}
       title={isCard ? 'Техническая карта' : 'Скачать модель'}
-      subtitle={isCard ? 'A4 · виды, размеры, вес' : 'STL для печати или фрезеровки'}
+      subtitle={isCard ? 'A4 · виды, размеры и паспорт изделия' : 'STL для печати или фрезеровки'}
       footer={
         <div className="flex gap-2">
           <button

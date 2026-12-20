@@ -5,13 +5,34 @@ export const useStore = create((set) => ({
   modelName: null,
   modelStats: null,
   meshCheck: null,
+  modelFileName: null,
+  modelOwnerName: '',
+  modelPartsCount: 0,
   // Для линейки
   measureStart: null,
   setMeasureStart: (p) => set({ measureStart: p }),
-  setModel: (url, name, stats, meshCheck) =>
-    set({ modelUrl: url, modelName: name, modelStats: stats, meshCheck, measurements: [], measureStart: null }),
+  setModel: (url, name, stats, meshCheck, meta = {}) =>
+    set({
+      modelUrl: url,
+      modelName: name,
+      modelStats: stats,
+      meshCheck,
+      modelFileName: meta.fileName || name,
+      modelOwnerName: meta.ownerName || '',
+      modelPartsCount: Number.isFinite(Number(meta.partsCount)) ? Number(meta.partsCount) : 0,
+      measurements: [],
+      measureStart: null,
+    }),
   clearModel: () =>
-    set({ modelUrl: null, modelName: null, modelStats: null, meshCheck: null }),
+    set({
+      modelUrl: null,
+      modelName: null,
+      modelStats: null,
+      meshCheck: null,
+      modelFileName: null,
+      modelOwnerName: '',
+      modelPartsCount: 0,
+    }),
 
   materials: [
     { id: 'ag925', name: 'Серебро 925', density: 10.4, shrinkage: 4.0, color: '#D9DDE3', roughness: 0.18, envMapIntensity: 1.55 },

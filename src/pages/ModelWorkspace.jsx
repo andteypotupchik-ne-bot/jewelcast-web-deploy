@@ -178,6 +178,11 @@ export default function ModelWorkspace() {
       part ? `${model.name} · ${part.name}` : model.name,
       part?.stats || model.stats,
       part?.meshCheck || model.meshCheck,
+      {
+        fileName: part?.fileName || model.fileName || model.name,
+        ownerName: model.ownerName || '',
+        partsCount: (model.parts || []).length,
+      },
     )
     return () => {
       clearModel()

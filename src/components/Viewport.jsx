@@ -202,7 +202,7 @@ export default function Viewport({
         const stats = analyzeGeometry(geometry)
         const meshCheck = checkMesh(geometry)
         const url = URL.createObjectURL(file)
-        setModel(url, file.name, stats, meshCheck)
+        setModel(url, file.name, stats, meshCheck, { fileName: file.name })
       } catch {
         alert('Ошибка при чтении файла')
       }
