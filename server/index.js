@@ -320,6 +320,12 @@ function sessionTtlMs(session) {
   return session?.adminSession ? ADMIN_SESSION_TTL : SESSION_TTL
 }
 
+function sessionExpiresAt(session) {
+  const created = session?.createdAt ? new Date(session.createdAt).getTime() : NaN
+  if (!Number.isFinite(created)) return 0
+  return created + sessionTtlMs(session)
+}
+
 function pruneSessions() {
   const now = Date.now()
   let removed = 0
@@ -335,7 +341,7 @@ function pruneSessions() {
 }
 
 function attachStream(map, key, req, res, options = {}) {
-  const { maxTotal = 200, maxPerIp = 0, userId = '', sessionToken = '' } = options
+  const { maxTotal = 200, maxPerIp = 0, userId = '', sessionToken = '', expiresAt = 0 } = options
   const existing = map.get(key)
   if (existing && existing.size >= maxTotal) return false
   const ip = String(req.ip || '')
@@ -373,14 +379,35 @@ function attachStream(map, key, req, res, options = {}) {
     }
   }, 25_000)
   let cleaned = false
+  let expiryTimer = null
   const cleanup = () => {
     if (cleaned) return
     cleaned = true
     clearInterval(heartbeat)
+    if (expiryTimer) clearTimeout(expiryTimer)
     set.delete(client)
     if (set.size === 0 && map.get(key) === set) map.delete(key)
   }
   client.cleanup = cleanup
+  const expiryMs = Number(expiresAt)
+  if (Number.isFinite(expiryMs) && expiryMs > 0) {
+    const scheduleExpiry = () => {
+      const remaining = expiryMs - Date.now()
+      if (remaining <= 0) {
+        try {
+          res.end()
+        } catch {
+          // соединение уже закрыто
+        }
+        cleanup()
+        return
+      }
+      // setTimeout не поддерживает задержки больше 2^31-1 мс (~24.8 дня), а обычная сессия живёт 30 дней
+      expiryTimer = setTimeout(scheduleExpiry, Math.min(remaining, 2_000_000_000))
+      expiryTimer.unref?.()
+    }
+    scheduleExpiry()
+  }
   req.on('close', cleanup)
   req.on('aborted', cleanup)
   return true
@@ -583,6 +610,7 @@ function currentSession(req) {
   if (!Number.isFinite(created) || Date.now() - created > sessionTtlMs(session)) {
     delete db.sessions[token]
     saveSoon()
+    closeUserAuthStreams(session.userId, token)
     return null
   }
   return { token, ...session }
@@ -595,6 +623,7 @@ function currentUser(req) {
   if (user?.blocked) {
     delete db.sessions[session.token]
     saveSoon()
+    closeUserAuthStreams(user.id, session.token)
     return null
   }
   return user
@@ -1900,7 +1929,11 @@ app.delete('/api/me', requireUser, async (req, res) => {
 })
 
 app.get('/api/stream', requireUser, (req, res) => {
-  if (!subscribeUser(req.user.id, req, res, { userId: req.user.id, sessionToken: req.sessionToken })) {
+  if (!subscribeUser(req.user.id, req, res, {
+    userId: req.user.id,
+    sessionToken: req.sessionToken,
+    expiresAt: sessionExpiresAt(req.session),
+  })) {
     return res.status(429).json({ error: 'too_many_streams', message: 'Слишком много открытых подключений. Закройте лишние вкладки.' })
   }
 })
@@ -2350,6 +2383,7 @@ app.get('/api/models/:id/stream', requireUser, (req, res) => {
     maxTotal: 20,
     userId: req.user.id,
     sessionToken: req.sessionToken,
+    expiresAt: sessionExpiresAt(req.session),
   })) {
     return res.status(429).json({ error: 'too_many_streams', message: 'Слишком много открытых подключений. Закройте лишние вкладки.' })
   }
