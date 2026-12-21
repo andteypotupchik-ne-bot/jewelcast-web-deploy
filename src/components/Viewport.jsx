@@ -13,6 +13,81 @@ const smoothedCache = new Map()
 const SMOOTHED_CACHE_LIMIT = 8
 const SYNC_SMOOTH_TRI_LIMIT = 4000
 
+let gemEnvironmentTexture = null
+const gemEnvironmentListeners = new Set()
+
+function setGemEnvironmentTexture(texture) {
+  gemEnvironmentTexture = texture
+  for (const listener of gemEnvironmentListeners) listener(texture)
+}
+
+function useGemEnvironmentTexture() {
+  const [texture, setTexture] = useState(gemEnvironmentTexture)
+  useEffect(() => {
+    const listener = (next) => setTexture(next)
+    gemEnvironmentListeners.add(listener)
+    setTexture(gemEnvironmentTexture)
+    return () => {
+      gemEnvironmentListeners.delete(listener)
+    }
+  }, [])
+  return texture
+}
+
+function createGemEnvironmentScene() {
+  const scene = new THREE.Scene()
+  scene.background = new THREE.Color(0x03050c)
+  const materials = []
+  const geometries = []
+  const addPanel = (position, size, color, intensity = 1) => {
+    const geometry = new THREE.BoxGeometry(size[0], size[1], 0.08)
+    const hex = typeof color === 'string' ? color.replace('#', '') : color
+    const material = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(`#${hex}`).multiplyScalar(intensity),
+      toneMapped: false,
+    })
+    const mesh = new THREE.Mesh(geometry, material)
+    mesh.position.set(position[0], position[1], position[2])
+    mesh.lookAt(0, 0, 0)
+    scene.add(mesh)
+    geometries.push(geometry)
+    materials.push(material)
+  }
+  const addPoint = (position, color, intensity = 1) => {
+    const geometry = new THREE.SphereGeometry(0.28, 10, 8)
+    const material = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(color).multiplyScalar(intensity),
+      toneMapped: false,
+    })
+    const mesh = new THREE.Mesh(geometry, material)
+    mesh.position.set(position[0], position[1], position[2])
+    scene.add(mesh)
+    geometries.push(geometry)
+    materials.push(material)
+  }
+
+  // Контрастная «фотостудия»: тёмный фон и разноцветные панели/блики,
+  // чтобы грани бриллианта давали выразительные блики и игру цвета даже
+  // при взгляде строго сверху, когда стол камня обращён к камере.
+  addPanel([5.6, 2.4, 2.6], [3.4, 5.4], '#ffffff', 4.2)
+  addPanel([-5.4, 3.2, 3.4], [2.8, 4.2], '#7fe2ff', 4.0)
+  addPanel([1.4, 4.8, -6.2], [3.0, 3.6], '#ffe9c4', 3.6)
+  addPanel([-5.8, -0.6, -3.4], [2.4, 4.6], '#b79cff', 3.2)
+  addPanel([1.8, -3.8, 6.2], [4.2, 2.2], '#59b6ff', 3.0)
+  addPanel([6.4, -2.2, -3.2], [2.2, 3.4], '#ffd1e8', 2.6)
+  addPanel([-3.2, 5.6, -1.8], [2.0, 2.6], '#dff6ff', 3.4)
+  addPanel([3.6, 5.9, 1.4], [1.6, 2.2], '#ffffff', 5.0)
+  for (const [x, y, z, color, intensity] of [
+    [5.8, 4.6, -0.6, '#ffffff', 7],
+    [-4.8, 5.2, 2.2, '#9fe8ff', 6],
+    [0.6, 6.4, 4.6, '#ffffff', 8],
+    [-6.0, 3.8, -2.8, '#ffd7a8', 6],
+    [4.2, 3.8, -5.2, '#bfe9ff', 7],
+    [-2.4, 4.8, -5.8, '#e3ccff', 5],
+  ]) addPoint([x, y, z], color, intensity)
+  return { scene, dispose: () => { geometries.forEach((g) => g.dispose()); materials.forEach((m) => m.dispose()) } }
+}
+
 function cacheSmoothed(key, geometry) {
   if (!key) return geometry
   smoothedCache.set(key, geometry)
@@ -147,10 +222,16 @@ function StudioEnvironment() {
     const envScene = new RoomEnvironment()
     const renderTarget = pmrem.fromScene(envScene, 0.04)
     scene.environment = renderTarget.texture
+    const gemEnvironment = createGemEnvironmentScene()
+    const gemRenderTarget = pmrem.fromScene(gemEnvironment.scene, 0.015)
+    setGemEnvironmentTexture(gemRenderTarget.texture)
     invalidate()
     return () => {
       scene.environment = null
+      setGemEnvironmentTexture(null)
       renderTarget.dispose()
+      gemRenderTarget.dispose()
+      gemEnvironment.dispose()
       pmrem.dispose()
       envScene.traverse((object) => {
         object.geometry?.dispose?.()
@@ -591,6 +672,7 @@ function ModelViewer({
 
 function StonesModel({ url, center, viewMode, clippingEnabled, clipPlane }) {
   const source = useLoader(STLLoader, url)
+  const gemEnvMap = useGemEnvironmentTexture()
   const geometry = useMemo(() => {
     if (!source?.attributes?.position?.count) return null
     const g = source.index ? source.toNonIndexed() : source.clone()
@@ -603,10 +685,22 @@ function StonesModel({ url, center, viewMode, clippingEnabled, clipPlane }) {
     return g
   }, [source, center])
 
+  const edges = useMemo(() => {
+    if (!geometry) return null
+    // На очень плотных STL (сотни тысяч треугольников) контуры не строим — это дорого для CPU
+    if ((geometry.attributes.position?.count || 0) / 3 > 120_000) return null
+    const e = new THREE.EdgesGeometry(geometry, 18)
+    e.computeBoundingBox()
+    e.computeBoundingSphere()
+    return e
+  }, [geometry])
+
   useEffect(() => () => geometry?.dispose?.(), [geometry])
+  useEffect(() => () => edges?.dispose?.(), [edges])
 
   if (!geometry) return null
   const clipProps = clippingEnabled ? { clippingPlanes: [clipPlane], clipShadows: true } : {}
+  const edgeClipProps = clippingEnabled ? { clippingPlanes: [clipPlane] } : {}
 
   if (viewMode === 'wireframe') {
     return (
@@ -634,26 +728,45 @@ function StonesModel({ url, center, viewMode, clippingEnabled, clipPlane }) {
     )
   }
   return (
-    <mesh geometry={geometry} renderOrder={3}>
-      <meshPhysicalMaterial
-        color="#ffffff"
-        metalness={0}
-        roughness={0}
-        ior={2.42}
-        specularIntensity={1}
-        clearcoat={1}
-        clearcoatRoughness={0}
-        envMapIntensity={3.4}
-        transmission={1}
-        thickness={1.6}
-        dispersion={4}
-        attenuationColor="#d3ecff"
-        attenuationDistance={3}
-        flatShading
-        side={THREE.DoubleSide}
-        {...clipProps}
-      />
-    </mesh>
+    <>
+      <mesh geometry={geometry} renderOrder={3}>
+        <meshPhysicalMaterial
+          color="#e8f6ff"
+          metalness={0}
+          roughness={0.02}
+          ior={2.42}
+          specularIntensity={1}
+          specularColor="#dcf2ff"
+          clearcoat={1}
+          clearcoatRoughness={0}
+          envMap={gemEnvMap || undefined}
+          envMapIntensity={2.6}
+          transmission={0.88}
+          thickness={2.1}
+          dispersion={7}
+          attenuationColor="#6fb7ff"
+          attenuationDistance={1.1}
+          iridescence={0.38}
+          iridescenceIOR={1.6}
+          iridescenceThicknessRange={[120, 420]}
+          flatShading
+          side={THREE.DoubleSide}
+          {...clipProps}
+        />
+      </mesh>
+      {edges && (
+        <lineSegments geometry={edges} renderOrder={4}>
+          <lineBasicMaterial
+            color="#e8f7ff"
+            transparent
+            opacity={0.34}
+            depthWrite={false}
+            toneMapped={false}
+            {...edgeClipProps}
+          />
+        </lineSegments>
+      )}
+    </>
   )
 }
 
