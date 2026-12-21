@@ -36,7 +36,7 @@ function useGemEnvironmentTexture() {
 
 function createGemEnvironmentScene() {
   const scene = new THREE.Scene()
-  scene.background = new THREE.Color(0x03050c)
+  scene.background = new THREE.Color(0x050506)
   const materials = []
   const geometries = []
   const addPanel = (position, size, color, intensity = 1) => {
@@ -66,24 +66,24 @@ function createGemEnvironmentScene() {
     materials.push(material)
   }
 
-  // Контрастная «фотостудия»: тёмный фон и разноцветные панели/блики,
-  // чтобы грани бриллианта давали выразительные блики и игру цвета даже
-  // при взгляде строго сверху, когда стол камня обращён к камере.
-  addPanel([5.6, 2.4, 2.6], [3.4, 5.4], '#ffffff', 4.2)
-  addPanel([-5.4, 3.2, 3.4], [2.8, 4.2], '#7fe2ff', 4.0)
-  addPanel([1.4, 4.8, -6.2], [3.0, 3.6], '#ffe9c4', 3.6)
-  addPanel([-5.8, -0.6, -3.4], [2.4, 4.6], '#b79cff', 3.2)
-  addPanel([1.8, -3.8, 6.2], [4.2, 2.2], '#59b6ff', 3.0)
-  addPanel([6.4, -2.2, -3.2], [2.2, 3.4], '#ffd1e8', 2.6)
-  addPanel([-3.2, 5.6, -1.8], [2.0, 2.6], '#dff6ff', 3.4)
-  addPanel([3.6, 5.9, 1.4], [1.6, 2.2], '#ffffff', 5.0)
+  // Контрастная «фотостудия»: тёмный фон и почти белые панели с лёгкими
+  // тёплыми/холодными оттенками, чтобы грани бриллианта давали выразительные
+  // блики и игру света без сильного голубого окрашивания камня.
+  addPanel([5.6, 2.4, 2.6], [3.4, 5.4], '#ffffff', 4.4)
+  addPanel([-5.4, 3.2, 3.4], [2.8, 4.2], '#f3f7fa', 4.0)
+  addPanel([1.4, 4.8, -6.2], [3.0, 3.6], '#fff5e8', 3.6)
+  addPanel([-5.8, -0.6, -3.4], [2.4, 4.6], '#f1edff', 3.0)
+  addPanel([1.8, -3.8, 6.2], [4.2, 2.2], '#eef2f5', 3.2)
+  addPanel([6.4, -2.2, -3.2], [2.2, 3.4], '#fff0f6', 2.6)
+  addPanel([-3.2, 5.6, -1.8], [2.0, 2.6], '#ffffff', 3.6)
+  addPanel([3.6, 5.9, 1.4], [1.6, 2.2], '#ffffff', 5.2)
   for (const [x, y, z, color, intensity] of [
     [5.8, 4.6, -0.6, '#ffffff', 7],
-    [-4.8, 5.2, 2.2, '#9fe8ff', 6],
+    [-4.8, 5.2, 2.2, '#f4f8fb', 6],
     [0.6, 6.4, 4.6, '#ffffff', 8],
-    [-6.0, 3.8, -2.8, '#ffd7a8', 6],
-    [4.2, 3.8, -5.2, '#bfe9ff', 7],
-    [-2.4, 4.8, -5.8, '#e3ccff', 5],
+    [-6.0, 3.8, -2.8, '#fff7ec', 6],
+    [4.2, 3.8, -5.2, '#f7fbff', 7],
+    [-2.4, 4.8, -5.8, '#fbf8ff', 5],
   ]) addPoint([x, y, z], color, intensity)
   return { scene, dispose: () => { geometries.forEach((g) => g.dispose()); materials.forEach((m) => m.dispose()) } }
 }
@@ -705,7 +705,7 @@ function StonesModel({ url, center, viewMode, clippingEnabled, clipPlane }) {
   if (viewMode === 'wireframe') {
     return (
       <mesh geometry={geometry} renderOrder={3}>
-        <meshBasicMaterial color="#d8f1ff" wireframe {...clipProps} />
+        <meshBasicMaterial color="#f2f7fa" wireframe {...clipProps} />
       </mesh>
     )
   }
@@ -713,7 +713,7 @@ function StonesModel({ url, center, viewMode, clippingEnabled, clipPlane }) {
     return (
       <mesh geometry={geometry} renderOrder={3}>
         <meshPhysicalMaterial
-          color="#e4f7ff"
+          color="#f0f5f8"
           transparent
           opacity={0.36}
           metalness={0}
@@ -731,22 +731,22 @@ function StonesModel({ url, center, viewMode, clippingEnabled, clipPlane }) {
     <>
       <mesh geometry={geometry} renderOrder={3}>
         <meshPhysicalMaterial
-          color="#e8f6ff"
+          color="#ffffff"
           metalness={0}
           roughness={0.02}
           ior={2.42}
           specularIntensity={1}
-          specularColor="#dcf2ff"
+          specularColor="#ffffff"
           clearcoat={1}
           clearcoatRoughness={0}
           envMap={gemEnvMap || undefined}
-          envMapIntensity={2.6}
-          transmission={0.88}
+          envMapIntensity={2.4}
+          transmission={0.9}
           thickness={2.1}
-          dispersion={7}
-          attenuationColor="#6fb7ff"
-          attenuationDistance={1.1}
-          iridescence={0.38}
+          dispersion={6}
+          attenuationColor="#f2f7fa"
+          attenuationDistance={3.6}
+          iridescence={0.22}
           iridescenceIOR={1.6}
           iridescenceThicknessRange={[120, 420]}
           flatShading
@@ -757,9 +757,9 @@ function StonesModel({ url, center, viewMode, clippingEnabled, clipPlane }) {
       {edges && (
         <lineSegments geometry={edges} renderOrder={4}>
           <lineBasicMaterial
-            color="#e8f7ff"
+            color="#f5fbff"
             transparent
-            opacity={0.34}
+            opacity={0.24}
             depthWrite={false}
             toneMapped={false}
             {...edgeClipProps}
