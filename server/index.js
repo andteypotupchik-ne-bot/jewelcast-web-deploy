@@ -24,8 +24,16 @@ import {
   sendTestTelegram,
   escapeHtml,
 } from './telegram.js'
-import { seedDemo } from './seed.js'
+import { seedDemo, migrateSecurityState } from './seed.js'
 import { canDeliverEmail, sendEmail } from './email.js'
+import {
+  createTwoFactorSecret,
+  buildOtpAuthUrl,
+  verifyTotp,
+  verifyUserTwoFactor,
+  generateRecoveryCodes,
+  hashRecoveryCodes,
+} from './twofactor.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(__dirname, '..')
@@ -55,6 +63,16 @@ const MAX_PENDING_UPLOAD_BYTES = Math.floor(envNumber('MAX_PENDING_UPLOAD_MB', 2
 const MAX_PENDING_UPLOADS = Math.floor(envNumber('MAX_PENDING_UPLOADS', 64))
 const MAX_SESSIONS_PER_USER = Math.max(1, Math.floor(envNumber('MAX_SESSIONS_PER_USER', 50)))
 const MAX_STONES_BYTES = Math.floor(envNumber('MAX_STONES_MB', 100) * 1024 * 1024)
+const ADMIN_SESSION_TTL = Math.min(
+  7 * 24 * 60 * 60 * 1000,
+  Math.max(60 * 60 * 1000, Math.floor(envNumber('ADMIN_SESSION_TTL_HOURS', 12) * 60 * 60 * 1000)),
+)
+const ADMIN_2FA_REQUIRED = process.env.ADMIN_2FA_REQUIRED === '1' || process.env.ADMIN_2FA_REQUIRED === 'true'
+  ? true
+  : (process.env.ADMIN_2FA_REQUIRED === '0' || process.env.ADMIN_2FA_REQUIRED === 'false' ? false : isProductionLike)
+const TWO_FACTOR_CHALLENGE_TTL_MS = 5 * 60 * 1000
+const TWO_FACTOR_SETUP_TTL_MS = 10 * 60 * 1000
+const TWO_FACTOR_MAX_ATTEMPTS = 5
 
 const app = express()
 app.disable('x-powered-by')
@@ -243,6 +261,7 @@ const rateBuckets = new Map()
 const pendingUploads = new Map()
 const uploadLocks = new Set()
 const stonesLocks = new Set()
+const twoFactorChallenges = new Map()
 const DUMMY_PASSWORD_SALT = '00000000000000000000000000000000'
 const DUMMY_PASSWORD_HASH = crypto.scryptSync('dummy-password', DUMMY_PASSWORD_SALT, 64).toString('hex')
 
@@ -297,13 +316,17 @@ function sessionKey(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex')
 }
 
+function sessionTtlMs(session) {
+  return session?.adminSession ? ADMIN_SESSION_TTL : SESSION_TTL
+}
+
 function pruneSessions() {
   const now = Date.now()
   let removed = 0
   for (const [key, session] of Object.entries(db.sessions)) {
     const created = session?.createdAt ? new Date(session.createdAt).getTime() : NaN
     // Удаляем истёкшие, повреждённые и устаревшие сессии в старом формате (без хеша токена)
-    if (!/^[0-9a-f]{64}$/.test(key) || !Number.isFinite(created) || now - created > SESSION_TTL) {
+    if (!/^[0-9a-f]{64}$/.test(key) || !Number.isFinite(created) || now - created > sessionTtlMs(session)) {
       delete db.sessions[key]
       removed += 1
     }
@@ -465,7 +488,10 @@ async function checkPublicAccess(req, res, model) {
   if (preview) {
     const session = currentSession(req)
     const viewer = session ? db.users.find((user) => user.id === session.userId) : null
-    if (!model || !viewer || viewer.blocked || !isAdminUser(viewer) || viewer.id !== preview.adminId || model.id !== preview.modelId) {
+    const twoFactorOk = !ADMIN_2FA_REQUIRED || Boolean(
+      session?.twoFactorAt && viewer?.twoFactorEnabledAt && viewer?.twoFactorSecret,
+    )
+    if (!model || !viewer || viewer.blocked || !isAdminUser(viewer) || !twoFactorOk || viewer.id !== preview.adminId || model.id !== preview.modelId) {
       res.status(403).json({ error: 'admin_preview_forbidden', message: 'Предпросмотр доступен только администратору' })
       return false
     }
@@ -530,7 +556,7 @@ function parseCookies(header = '') {
   return out
 }
 
-function createSession(userId) {
+function createSession(userId, options = {}) {
   const token = crypto.randomBytes(32).toString('hex')
   pruneSessions()
   const owned = Object.entries(db.sessions).filter(([, session]) => session?.userId === userId)
@@ -538,7 +564,11 @@ function createSession(userId) {
     owned.sort((a, b) => new Date(a[1].createdAt).getTime() - new Date(b[1].createdAt).getTime())
     for (const [key] of owned.slice(0, owned.length - MAX_SESSIONS_PER_USER + 1)) delete db.sessions[key]
   }
-  db.sessions[sessionKey(token)] = { userId, createdAt: new Date().toISOString() }
+  const user = db.users.find((item) => item.id === userId)
+  const session = { userId, createdAt: new Date().toISOString() }
+  if (user && isAdminUser(user)) session.adminSession = true
+  if (options.twoFactor) session.twoFactorAt = new Date().toISOString()
+  db.sessions[sessionKey(token)] = session
   saveSoon()
   return token
 }
@@ -550,7 +580,7 @@ function currentSession(req) {
   const session = db.sessions[token]
   if (!session) return null
   const created = new Date(session.createdAt).getTime()
-  if (!Number.isFinite(created) || Date.now() - created > SESSION_TTL) {
+  if (!Number.isFinite(created) || Date.now() - created > sessionTtlMs(session)) {
     delete db.sessions[token]
     saveSoon()
     return null
@@ -574,7 +604,9 @@ function requireUser(req, res, next) {
   const user = currentUser(req)
   if (!user) return res.status(401).json({ error: 'unauthorized', message: 'Нужно войти в аккаунт' })
   req.user = user
-  req.sessionToken = currentSession(req)?.token || ''
+  const session = currentSession(req)
+  req.session = session
+  req.sessionToken = session?.token || ''
   next()
 }
 
@@ -582,7 +614,67 @@ function requireAdmin(req, res, next) {
   if (!req.user || !isAdminUser(req.user)) {
     return res.status(403).json({ error: 'admin_required', message: 'Недостаточно прав' })
   }
+  if (ADMIN_2FA_REQUIRED) {
+    if (!req.user.twoFactorEnabledAt || !req.user.twoFactorSecret) {
+      return res.status(403).json({
+        error: 'two_factor_setup_required',
+        message: 'Для доступа к админ-панели включите двухфакторную аутентификацию в профиле.',
+      })
+    }
+    if (!req.session?.twoFactorAt) {
+      return res.status(403).json({
+        error: 'two_factor_required',
+        message: 'Подтвердите вход кодом двухфакторной аутентификации.',
+      })
+    }
+  }
   next()
+}
+
+function pruneTwoFactorChallenges(now = Date.now()) {
+  for (const [key, challenge] of twoFactorChallenges) {
+    if (!challenge || challenge.expiresAt <= now) twoFactorChallenges.delete(key)
+  }
+  while (twoFactorChallenges.size >= 10_000) {
+    const oldest = twoFactorChallenges.keys().next().value
+    if (oldest === undefined) break
+    twoFactorChallenges.delete(oldest)
+  }
+}
+
+function createTwoFactorChallenge(userId) {
+  pruneTwoFactorChallenges()
+  const token = crypto.randomBytes(32).toString('hex')
+  const now = Date.now()
+  twoFactorChallenges.set(hashToken(token), {
+    userId,
+    createdAt: now,
+    expiresAt: now + TWO_FACTOR_CHALLENGE_TTL_MS,
+    attempts: 0,
+  })
+  return token
+}
+
+function twoFactorEnabled(user) {
+  return Boolean(user?.twoFactorEnabledAt && user?.twoFactorSecret)
+}
+
+function publicTwoFactorStatus(user) {
+  return {
+    enabled: twoFactorEnabled(user),
+    recoveryCodesLeft: Array.isArray(user?.twoFactorRecoveryHashes) ? user.twoFactorRecoveryHashes.length : 0,
+  }
+}
+
+function markAdminSessions(userId) {
+  let changed = false
+  for (const session of Object.values(db.sessions || {})) {
+    if (session?.userId === userId && session.adminSession !== true) {
+      session.adminSession = true
+      changed = true
+    }
+  }
+  return changed
 }
 
 function cookieSecureFlag() {
@@ -837,11 +929,29 @@ function directKeyPrefix(userId) {
   return String(userId || '').replace(/[^A-Za-z0-9_-]/g, '_')
 }
 
-function forgetPendingUpload(key) {
+const DIRECT_KEY_ANY_PATTERN = /^[A-Za-z0-9_-]+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.stl$/
+
+function persistedPendingUploads() {
+  if (!db.pendingUploads || typeof db.pendingUploads !== 'object' || Array.isArray(db.pendingUploads)) {
+    db.pendingUploads = {}
+  }
+  return db.pendingUploads
+}
+
+function forgetPendingUpload(key, options = {}) {
   const item = pendingUploads.get(key)
-  if (!item) return
-  if (item.timer) clearTimeout(item.timer)
-  pendingUploads.delete(key)
+  let changed = false
+  if (item) {
+    if (item.timer) clearTimeout(item.timer)
+    pendingUploads.delete(key)
+    changed = true
+  }
+  const state = persistedPendingUploads()
+  if (Object.prototype.hasOwnProperty.call(state, key)) {
+    delete state[key]
+    changed = true
+  }
+  if (changed && options.persist !== false) saveSoon()
 }
 
 async function discardPendingUpload(key) {
@@ -869,14 +979,48 @@ function pendingUploadStats(userId) {
   return { bytes, count }
 }
 
-function trackPendingUpload(userId, key, size) {
-  forgetPendingUpload(key)
+function trackPendingUpload(userId, key, size, options = {}) {
+  const createdAt = Number.isFinite(Number(options.createdAt)) ? Number(options.createdAt) : Date.now()
+  const safeSize = Math.max(0, Number(size) || 0)
+  forgetPendingUpload(key, { persist: false })
+  const expiresIn = Math.max(1000, createdAt + DIRECT_UPLOAD_TTL_MS + 1000 - Date.now())
   const timer = setTimeout(() => {
     const item = pendingUploads.get(key)
     if (item && item.userId === userId) void discardPendingUpload(key)
-  }, DIRECT_UPLOAD_TTL_MS + 1000)
+  }, expiresIn)
   timer.unref?.()
-  pendingUploads.set(key, { userId, size: Math.max(0, Number(size) || 0), createdAt: Date.now(), timer })
+  pendingUploads.set(key, { userId, size: safeSize, createdAt, timer })
+  persistedPendingUploads()[key] = { userId, size: safeSize, createdAt }
+  if (options.persist !== false) saveSoon()
+}
+
+// Восстанавливает незавершённые presigned-загрузки после рестарта пода и удаляет
+// просроченные объекты (их таймеры в памяти были потеряны при остановке процесса).
+async function hydratePendingUploads() {
+  const state = persistedPendingUploads()
+  const now = Date.now()
+  let changed = false
+  for (const [key, item] of Object.entries(state)) {
+    const createdAt = Number(item?.createdAt)
+    const userId = String(item?.userId || '')
+    const valid = DIRECT_KEY_ANY_PATTERN.test(key)
+      && userId
+      && key.startsWith(`${directKeyPrefix(userId)}-`)
+      && Number.isFinite(createdAt)
+      && createdAt > 0
+    if (!valid) {
+      delete state[key]
+      changed = true
+      continue
+    }
+    if (now - createdAt > DIRECT_UPLOAD_TTL_MS) {
+      await discardPendingUpload(key)
+      changed = true
+      continue
+    }
+    trackPendingUpload(userId, key, Number(item?.size) || 0, { createdAt, persist: false })
+  }
+  if (changed) saveSoon()
 }
 
 function modelReferencesDirectKey(key) {
@@ -1268,10 +1412,64 @@ app.post('/api/auth/login', async (req, res) => {
   if (user.blocked) {
     return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором' })
   }
+  if (twoFactorEnabled(user)) {
+    const challengeToken = createTwoFactorChallenge(user.id)
+    return res.json({
+      twoFactorRequired: true,
+      challengeToken,
+      expiresIn: Math.floor(TWO_FACTOR_CHALLENGE_TTL_MS / 1000),
+    })
+  }
   const token = createSession(user.id)
   setSessionCookie(res, token)
   save()
   res.json({ user: publicUser(user) })
+})
+
+app.post('/api/auth/2fa', async (req, res) => {
+  if (!checkRateLimit(`twofactor-ip:${req.ip}`, 40, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  const rawToken = String(req.body?.challengeToken || '').trim()
+  const key = /^[a-f0-9]{64}$/.test(rawToken) ? hashToken(rawToken) : ''
+  const challenge = key ? twoFactorChallenges.get(key) : null
+  if (!challenge || challenge.expiresAt <= Date.now()) {
+    if (key) twoFactorChallenges.delete(key)
+    return res.status(401).json({ error: 'challenge_expired', message: 'Сессия входа истекла. Войдите заново.' })
+  }
+  const user = db.users.find((item) => item.id === challenge.userId)
+  if (!user || user.blocked || !twoFactorEnabled(user)) {
+    twoFactorChallenges.delete(key)
+    return res.status(401).json({ error: 'challenge_expired', message: 'Сессия входа истекла. Войдите заново.' })
+  }
+  const userRateKey = `twofactor-user:${user.id}`
+  if (isRateLimited(userRateKey, 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток ввода кода. Попробуйте позже.' })
+  }
+  const code = String(req.body?.code || '').trim()
+  if (!code) return res.status(400).json({ error: 'bad_two_factor_code', message: 'Введите код подтверждения' })
+  const result = verifyUserTwoFactor(user, code)
+  if (!result.ok) {
+    recordRateLimitFailure(userRateKey, 10 * 60 * 1000)
+    challenge.attempts += 1
+    if (challenge.attempts >= TWO_FACTOR_MAX_ATTEMPTS) {
+      twoFactorChallenges.delete(key)
+      return res.status(429).json({ error: 'too_many_attempts', message: 'Слишком много попыток. Войдите заново.' })
+    }
+    return res.status(401).json({ error: 'bad_two_factor_code', message: 'Неверный код подтверждения' })
+  }
+  twoFactorChallenges.delete(key)
+  if (result.kind === 'recovery') {
+    user.twoFactorRecoveryHashes = (user.twoFactorRecoveryHashes || []).filter((hash) => hash !== result.recoveryHash)
+  }
+  const token = createSession(user.id, { twoFactor: true })
+  setSessionCookie(res, token)
+  save()
+  res.json({
+    user: publicUser(user),
+    recoveryCodeUsed: result.kind === 'recovery',
+    recoveryCodesLeft: Array.isArray(user.twoFactorRecoveryHashes) ? user.twoFactorRecoveryHashes.length : 0,
+  })
 })
 
 app.post('/api/auth/logout', (req, res) => {
@@ -1381,6 +1579,9 @@ app.post('/api/auth/verify-email', (req, res) => {
   user.emailVerified = true
   delete user.verifyTokenHash
   delete user.verifyTokenExpiresAt
+  // Если подтверждённый email совпал с ADMIN_EMAILS, пользователь становится владельцем:
+  // его существующие сессии сразу получают короткий админский TTL.
+  if (isAdminUser(user)) markAdminSessions(user.id)
   save()
   res.json({ ok: true })
 })
@@ -1468,8 +1669,9 @@ app.post('/api/me/password', requireUser, async (req, res) => {
     if (session.userId === req.user.id) delete db.sessions[token]
   }
   // Старые сессии завершены — закрываем и их открытые приватные SSE-подписки
+  const keepTwoFactor = Boolean(req.session?.twoFactorAt)
   closeUserAuthStreams(req.user.id)
-  const token = createSession(req.user.id)
+  const token = createSession(req.user.id, { twoFactor: keepTwoFactor })
   setSessionCookie(res, token)
   save()
   res.json({ ok: true })
@@ -1489,6 +1691,95 @@ app.post('/api/me/verify-email/resend', requireUser, async (req, res) => {
   save()
   await sendVerificationEmail(req.user, verify.raw)
   res.json({ ok: true })
+})
+
+app.get('/api/me/2fa', requireUser, (req, res) => {
+  res.json(publicTwoFactorStatus(req.user))
+})
+
+app.post('/api/me/2fa/setup', requireUser, async (req, res) => {
+  if (!checkRateLimit(`2fa-setup:${req.user.id}`, 10, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  if (twoFactorEnabled(req.user)) {
+    return res.status(409).json({ error: 'already_enabled', message: 'Двухфакторная аутентификация уже включена' })
+  }
+  const password = String(req.body?.password || '')
+  if (!password || password.length > 200 || !(await checkPassword(password, req.user))) {
+    return res.status(400).json({ error: 'bad_password', message: 'Неверный пароль' })
+  }
+  const secret = createTwoFactorSecret()
+  const expiresAt = new Date(Date.now() + TWO_FACTOR_SETUP_TTL_MS).toISOString()
+  req.user.twoFactorPendingSecret = secret
+  req.user.twoFactorPendingExpiresAt = expiresAt
+  save()
+  res.json({
+    secret,
+    otpauthUrl: buildOtpAuthUrl({ secret, email: req.user.email }),
+    expiresAt,
+  })
+})
+
+app.post('/api/me/2fa/enable', requireUser, (req, res) => {
+  if (!checkRateLimit(`2fa-enable:${req.user.id}`, 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  if (twoFactorEnabled(req.user)) {
+    return res.status(409).json({ error: 'already_enabled', message: 'Двухфакторная аутентификация уже включена' })
+  }
+  const pendingSecret = req.user.twoFactorPendingSecret
+  const pendingExpires = new Date(req.user.twoFactorPendingExpiresAt || 0).getTime()
+  if (!pendingSecret || !Number.isFinite(pendingExpires) || pendingExpires <= Date.now()) {
+    delete req.user.twoFactorPendingSecret
+    delete req.user.twoFactorPendingExpiresAt
+    save()
+    return res.status(400).json({ error: 'setup_expired', message: 'Настройка истекла — начните заново' })
+  }
+  const code = String(req.body?.code || '')
+  if (!verifyTotp(pendingSecret, code)) {
+    return res.status(400).json({ error: 'bad_two_factor_code', message: 'Неверный код из приложения-аутентификатора' })
+  }
+  const recoveryCodes = generateRecoveryCodes(10)
+  req.user.twoFactorSecret = pendingSecret
+  req.user.twoFactorEnabledAt = new Date().toISOString()
+  req.user.twoFactorRecoveryHashes = hashRecoveryCodes(recoveryCodes)
+  delete req.user.twoFactorPendingSecret
+  delete req.user.twoFactorPendingExpiresAt
+  // Пользователь только что подтвердил владение вторым фактором — текущая сессия становится verified.
+  const session = db.sessions[req.sessionToken]
+  if (session) {
+    session.twoFactorAt = new Date().toISOString()
+    if (isAdminUser(req.user)) session.adminSession = true
+  }
+  save()
+  res.json({ ok: true, recoveryCodes, user: publicUser(req.user) })
+})
+
+app.post('/api/me/2fa/disable', requireUser, async (req, res) => {
+  if (!checkRateLimit(`2fa-disable:${req.user.id}`, 10, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  if (!twoFactorEnabled(req.user)) {
+    return res.status(400).json({ error: 'not_enabled', message: 'Двухфакторная аутентификация не включена' })
+  }
+  const password = String(req.body?.password || '')
+  if (!password || password.length > 200 || !(await checkPassword(password, req.user))) {
+    return res.status(400).json({ error: 'bad_password', message: 'Неверный пароль' })
+  }
+  const result = verifyUserTwoFactor(req.user, req.body?.code)
+  if (!result.ok) {
+    return res.status(400).json({ error: 'bad_two_factor_code', message: 'Неверный код подтверждения' })
+  }
+  delete req.user.twoFactorSecret
+  delete req.user.twoFactorEnabledAt
+  delete req.user.twoFactorRecoveryHashes
+  delete req.user.twoFactorPendingSecret
+  delete req.user.twoFactorPendingExpiresAt
+  for (const session of Object.values(db.sessions)) {
+    if (session?.userId === req.user.id) delete session.twoFactorAt
+  }
+  save()
+  res.json({ ok: true, user: publicUser(req.user) })
 })
 
 app.get('/api/me/export', requireUser, (req, res) => {
@@ -1559,6 +1850,7 @@ app.get('/api/me/export', requireUser, (req, res) => {
     service: 'JewelCast',
     user: publicUser(req.user),
     telegramLinked: Boolean(req.user.telegramChatId),
+    twoFactorEnabled: twoFactorEnabled(req.user),
     models,
   }
   res.setHeader('Content-Disposition', contentDisposition('jewelcast-data-export.json', false))
@@ -1575,7 +1867,10 @@ app.delete('/api/me', requireUser, async (req, res) => {
   }
   const userId = req.user.id
   const owned = db.models.filter((m) => m.ownerId === userId)
-  const files = owned.flatMap((m) => modelStoredFiles(m))
+  const storedFiles = owned.flatMap((m) => modelStoredFiles(m))
+  const pendingKeys = Array.from(pendingUploads.entries())
+    .filter(([, item]) => item.userId === userId)
+    .map(([key]) => key)
   db.models = db.models.filter((m) => m.ownerId !== userId)
   db.users = db.users.filter((u) => u.id !== userId)
   for (const [token, session] of Object.entries(db.sessions)) {
@@ -1588,10 +1883,14 @@ app.delete('/api/me', requireUser, async (req, res) => {
     closeStreamSet(ownerModelStreams, model.id)
   }
   closeStreamSet(userStreams, userId)
-  const results = await Promise.allSettled(files.map((name) => deleteUploadFile(name)))
+  const results = await Promise.allSettled([
+    ...storedFiles.map((name) => deleteUploadFile(name)),
+    ...pendingKeys.map((key) => discardPendingUpload(key)),
+  ])
   for (const result of results) {
     if (result.status === 'rejected') console.error('Не удалось удалить файл при удалении аккаунта:', result.reason?.message || result.reason)
   }
+  save()
   try {
     await flushRemoteSave()
   } catch (error) {
@@ -2844,7 +3143,10 @@ app.use('/api/admin', (req, res, next) => {
   if (!checkRateLimit(`admin-api:${user.id}`, 120, 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
+  const session = currentSession(req)
   req.user = user
+  req.session = session
+  req.sessionToken = session?.token || ''
   next()
 })
 
@@ -2930,8 +3232,10 @@ await initMonitoring()
 await initStorage()
 await hydrateFromPostgres()
 if (pruneSessions()) save()
+migrateSecurityState()
 await seedDemo()
 await purgeExpiredDeletedModels()
+await hydratePendingUploads()
 await flushRemoteSave()
 const purgeTimer = setInterval(() => {
   void purgeExpiredDeletedModels().catch((error) => console.error('Очистка удалённых моделей не удалась:', error.message))

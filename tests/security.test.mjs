@@ -112,6 +112,15 @@ test('strict base64 decoder enforces format and size', () => {
 })
 
 import { canDeliverEmail } from '../server/email.js'
+import {
+  generateTotp,
+  verifyTotp,
+  buildOtpAuthUrl,
+  generateRecoveryCodes,
+  hashRecoveryCodes,
+  findRecoveryCodeHash,
+  verifyUserTwoFactor,
+} from '../server/twofactor.js'
 
 test('email dev logging is disabled in production even with EMAIL_DEV_MODE', () => {
   const previous = {
@@ -136,6 +145,37 @@ test('email dev logging is disabled in production even with EMAIL_DEV_MODE', () 
       else process.env[key] = value
     }
   }
+})
+
+test('TOTP follows RFC 6238 test vectors; recovery codes are one-way and normalized', () => {
+  const rfcSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
+  const vectors = [
+    [59, '287082'],
+    [1111111109, '081804'],
+    [1234567890, '005924'],
+    [2000000000, '279037'],
+    [20000000000, '353130'],
+  ]
+  for (const [seconds, expected] of vectors) {
+    assert.equal(generateTotp(rfcSecret, { timestamp: seconds * 1000 }), expected)
+    assert.equal(verifyTotp(rfcSecret, expected, { timestamp: seconds * 1000 }), true)
+  }
+  assert.equal(verifyTotp(rfcSecret, '287082', { timestamp: 59 * 1000 + 30 * 1000 }), true)
+  assert.equal(verifyTotp(rfcSecret, '287082', { timestamp: 59 * 1000 + 90 * 1000 }), false)
+  assert.equal(verifyTotp(rfcSecret, '000000', { timestamp: 59 * 1000 }), false)
+  assert.equal(verifyTotp(rfcSecret, 'abc', { timestamp: 59 * 1000 }), false)
+  assert.match(buildOtpAuthUrl({ secret: rfcSecret, email: 'designer@example.test' }), /^otpauth:\/\/totp\/JewelCast%3Adesigner%40example\.test\?secret=/)
+
+  const codes = generateRecoveryCodes(10)
+  assert.equal(codes.length, 10)
+  assert.equal(new Set(codes).size, 10)
+  const user = { twoFactorRecoveryHashes: hashRecoveryCodes(codes) }
+  assert.ok(findRecoveryCodeHash(user, codes[0].toLowerCase()))
+  assert.equal(findRecoveryCodeHash(user, 'AAAA-BBBB'), null)
+  assert.equal(findRecoveryCodeHash({ twoFactorRecoveryHashes: [] }, codes[0]), null)
+  assert.equal(verifyUserTwoFactor({ twoFactorSecret: rfcSecret }, generateTotp(rfcSecret)).kind, 'totp')
+  assert.equal(verifyUserTwoFactor(user, codes[1]).kind, 'recovery')
+  assert.equal(verifyUserTwoFactor(user, 'nope').ok, false)
 })
 
 test('STL detection accepts binary and ASCII, rejects arbitrary payload', () => {

@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '../api'
+import { useAuth } from '../AuthContext'
 import Logo from '../components/ui/Logo'
 import { Spinner } from '../components/ui/Bits'
 
 export default function VerifyEmail() {
+  const { refresh } = useAuth()
   const [params] = useSearchParams()
   const token = (params.get('token') || '').trim()
   const navigate = useNavigate()
@@ -17,7 +19,8 @@ export default function VerifyEmail() {
     started.current = true
     let alive = true
     api.verifyEmail(token)
-      .then(() => {
+      .then(async () => {
+        await refresh()
         if (alive) setState('done')
       })
       .catch((err) => {
@@ -28,7 +31,7 @@ export default function VerifyEmail() {
     return () => {
       alive = false
     }
-  }, [token])
+  }, [token, refresh])
 
   return (
     <div className="brand-bg min-h-screen bg-bg text-text relative overflow-hidden flex flex-col">

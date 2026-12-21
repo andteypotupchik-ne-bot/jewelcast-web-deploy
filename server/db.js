@@ -11,7 +11,7 @@ export const DATA_DIR = process.env.JEWELCAST_DATA_DIR
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads')
 const DB_FILE = path.join(DATA_DIR, 'db.json')
 
-const EMPTY_DB = { users: [], sessions: {}, models: [], auditLog: [] }
+const EMPTY_DB = { users: [], sessions: {}, models: [], auditLog: [], pendingUploads: {}, securityMigration: {} }
 
 function ensureDirs() {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true })
@@ -27,6 +27,8 @@ function load() {
       sessions: parsed.sessions || {},
       models: parsed.models || [],
       auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : [],
+      pendingUploads: parsed.pendingUploads && typeof parsed.pendingUploads === 'object' ? parsed.pendingUploads : {},
+      securityMigration: parsed.securityMigration && typeof parsed.securityMigration === 'object' ? parsed.securityMigration : {},
     }
   } catch (error) {
     console.error('Не удалось прочитать базу, создаю новую:', error.message)
@@ -47,6 +49,8 @@ function applyState(state) {
   db.sessions = state.sessions && typeof state.sessions === 'object' ? state.sessions : {}
   db.models = Array.isArray(state.models) ? state.models : []
   db.auditLog = Array.isArray(state.auditLog) ? state.auditLog : []
+  db.pendingUploads = state.pendingUploads && typeof state.pendingUploads === 'object' ? state.pendingUploads : {}
+  db.securityMigration = state.securityMigration && typeof state.securityMigration === 'object' ? state.securityMigration : {}
   return true
 }
 
@@ -183,10 +187,13 @@ export function isDemoUser(user) {
   return user.id === DEMO_USER_ID || String(user.email || '').trim().toLowerCase() === DEMO_USER_EMAIL
 }
 
-// Владелец сервиса задаётся через ADMIN_EMAILS и не может быть снят или заблокирован из панели.
+// Владелец сервиса задаётся через ADMIN_EMAILS. Автоповышение по одному email
+// работает только для аккаунта с подтверждённым email — иначе злоумышленник мог бы
+// зарегистрировать чужой адрес до владельца и получить админку без доступа к почте.
 export function isOwnerUser(user) {
   if (!user) return false
-  return adminEmails().has(String(user.email || '').toLowerCase())
+  if (user.emailVerified !== true) return false
+  return adminEmails().has(String(user.email || '').trim().toLowerCase())
 }
 
 export function isAdminUser(user) {
@@ -236,6 +243,7 @@ export function publicUser(user) {
     notifyEmail: user.notifyEmail !== false,
     createdAt: user.createdAt,
     emailVerified: Boolean(user.emailVerified),
+    twoFactorEnabled: Boolean(user.twoFactorEnabledAt && user.twoFactorSecret),
     isAdmin: isAdminUser(user),
     isOwner: isOwnerUser(user),
     isDemo: isDemoUser(user),

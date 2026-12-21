@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import QRCode from 'qrcode'
 import { useAuth } from '../AuthContext'
 import { api } from '../api'
 import Modal from './ui/Modal'
@@ -52,7 +53,7 @@ function resizeAvatar(file) {
 }
 
 export default function ProfileModal({ open, onClose, autoConnectTelegram = false }) {
-  const { user, updateProfile, logout } = useAuth()
+  const { user, updateProfile, logout, refresh } = useAuth()
   const [name, setName] = useState('')
   const [avatar, setAvatar] = useState(null)
   const [portfolio, setPortfolio] = useState('')
@@ -81,6 +82,17 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   const [deletePassword, setDeletePassword] = useState('')
   const [deleteBusy, setDeleteBusy] = useState(false)
   const [deleteError, setDeleteError] = useState('')
+  const [twoFactorStatus, setTwoFactorStatus] = useState({ enabled: false, recoveryCodesLeft: 0 })
+  const [twoFactorSetup, setTwoFactorSetup] = useState(null)
+  const [twoFactorSetupPassword, setTwoFactorSetupPassword] = useState('')
+  const [twoFactorCode, setTwoFactorCode] = useState('')
+  const [twoFactorRecoveryCodes, setTwoFactorRecoveryCodes] = useState([])
+  const [twoFactorDisableOpen, setTwoFactorDisableOpen] = useState(false)
+  const [twoFactorDisablePassword, setTwoFactorDisablePassword] = useState('')
+  const [twoFactorDisableCode, setTwoFactorDisableCode] = useState('')
+  const [twoFactorBusy, setTwoFactorBusy] = useState(false)
+  const [twoFactorMessage, setTwoFactorMessage] = useState('')
+  const [twoFactorError, setTwoFactorError] = useState('')
   const [section, setSection] = useState('profile')
   const [closeConfirm, setCloseConfirm] = useState(false)
   const fileRef = useRef(null)
@@ -155,8 +167,27 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     setDeletePassword('')
     setDeleteBusy(false)
     setDeleteError('')
+    setTwoFactorStatus({ enabled: Boolean(user?.twoFactorEnabled), recoveryCodesLeft: 0 })
+    setTwoFactorSetup(null)
+    setTwoFactorSetupPassword('')
+    setTwoFactorCode('')
+    setTwoFactorDisableOpen(false)
+    setTwoFactorDisablePassword('')
+    setTwoFactorDisableCode('')
+    setTwoFactorBusy(false)
+    setTwoFactorMessage('')
+    setTwoFactorError('')
     setSection('profile')
     setCloseConfirm(false)
+    api.getTwoFactorStatus()
+      .then((status) => {
+        if (!alive || !status) return
+        setTwoFactorStatus({
+          enabled: Boolean(status.enabled),
+          recoveryCodesLeft: Number(status.recoveryCodesLeft) || 0,
+        })
+      })
+      .catch(() => {})
     api.getConfig()
       .then((data) => {
         if (alive) setEmailConfigured(Boolean(data?.email?.configured))
@@ -184,7 +215,10 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     return () => {
       alive = false
     }
-  }, [open, user, autoConnectTelegram])
+    // Сбрасываем форму только при открытии/смене пользователя: refresh() после включения 2FA
+    // обновляет объект user и не должен стирать показанные резервные коды и выбранную вкладку.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, user?.id, autoConnectTelegram])
 
   const pickAvatar = async (event) => {
     const file = event.target.files?.[0]
@@ -276,6 +310,90 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       setPwError(err.message || 'Не удалось изменить пароль')
     } finally {
       setPwBusy(false)
+    }
+  }
+
+  const startTwoFactorSetup = async () => {
+    if (!twoFactorSetupPassword) {
+      setTwoFactorError('Введите текущий пароль, чтобы начать настройку 2FA')
+      return
+    }
+    setTwoFactorBusy(true)
+    setTwoFactorError('')
+    setTwoFactorMessage('')
+    try {
+      const data = await api.setupTwoFactor(twoFactorSetupPassword)
+      let qr = ''
+      try {
+        qr = await QRCode.toDataURL(data.otpauthUrl, {
+          width: 220,
+          margin: 1,
+          errorCorrectionLevel: 'M',
+          color: { dark: '#0E0E11', light: '#FFFFFF' },
+        })
+      } catch {
+        qr = ''
+      }
+      setTwoFactorSetup({ ...data, qr })
+      setTwoFactorSetupPassword('')
+      setTwoFactorCode('')
+    } catch (err) {
+      setTwoFactorError(err.message || 'Не удалось начать настройку 2FA')
+    } finally {
+      setTwoFactorBusy(false)
+    }
+  }
+
+  const enableTwoFactor = async () => {
+    if (!twoFactorSetup) return
+    const code = twoFactorCode.trim()
+    if (!code) {
+      setTwoFactorError('Введите 6-значный код из приложения-аутентификатора')
+      return
+    }
+    setTwoFactorBusy(true)
+    setTwoFactorError('')
+    setTwoFactorMessage('')
+    try {
+      const data = await api.enableTwoFactor(code)
+      const codes = Array.isArray(data?.recoveryCodes) ? data.recoveryCodes : []
+      setTwoFactorRecoveryCodes(codes)
+      setTwoFactorStatus({ enabled: true, recoveryCodesLeft: codes.length })
+      setTwoFactorSetup(null)
+      setTwoFactorCode('')
+      setTwoFactorMessage('Двухфакторная аутентификация включена. Сохраните резервные коды — они показываются один раз.')
+      await refresh()
+    } catch (err) {
+      setTwoFactorError(err.message || 'Не удалось включить 2FA')
+    } finally {
+      setTwoFactorBusy(false)
+    }
+  }
+
+  const disableTwoFactor = async () => {
+    if (!twoFactorDisablePassword || !twoFactorDisableCode.trim()) {
+      setTwoFactorError('Укажите пароль и текущий код подтверждения')
+      return
+    }
+    setTwoFactorBusy(true)
+    setTwoFactorError('')
+    setTwoFactorMessage('')
+    try {
+      await api.disableTwoFactor({
+        password: twoFactorDisablePassword,
+        code: twoFactorDisableCode.trim(),
+      })
+      setTwoFactorStatus({ enabled: false, recoveryCodesLeft: 0 })
+      setTwoFactorDisableOpen(false)
+      setTwoFactorDisablePassword('')
+      setTwoFactorDisableCode('')
+      setTwoFactorRecoveryCodes([])
+      setTwoFactorMessage('Двухфакторная аутентификация отключена')
+      await refresh()
+    } catch (err) {
+      setTwoFactorError(err.message || 'Не удалось отключить 2FA')
+    } finally {
+      setTwoFactorBusy(false)
     }
   }
 
@@ -859,6 +977,192 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
           </button>
           {pwError && <div className="text-xs text-danger" role="alert">{pwError}</div>}
           {pwMessage && <div className="text-xs text-emerald-300">{pwMessage}</div>}
+        </div>
+
+        <div className="border-t border-border pt-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-[11px] uppercase tracking-wider text-muted">Двухфакторная аутентификация</div>
+              <div className="text-[10px] text-muted mt-1 leading-relaxed">
+                {user?.isAdmin
+                  ? 'Обязательна для доступа к админ-панели. Коды из приложения-аутентификатора (TOTP).'
+                  : 'Дополнительная защита входа кодом из приложения-аутентификатора (TOTP).'}
+              </div>
+            </div>
+            <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-full border text-[10px] ${
+              twoFactorStatus.enabled
+                ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
+                : 'border-border bg-bg/50 text-muted'
+            }`}>
+              <span className={`w-1.5 h-1.5 rounded-full ${twoFactorStatus.enabled ? 'bg-emerald-400' : 'bg-muted'}`} />
+              {twoFactorStatus.enabled ? 'Включена' : 'Выключена'}
+            </span>
+          </div>
+
+          {twoFactorRecoveryCodes.length > 0 && (
+            <div className="rounded-xl border border-amber-400/40 bg-amber-400/10 p-3 space-y-2.5">
+              <div className="text-xs font-semibold text-amber-100">Резервные коды (показываются один раз)</div>
+              <div className="text-[11px] text-amber-100/80 leading-relaxed">
+                Сохраните их в надёжном месте. Каждый код можно использовать один раз, если нет доступа к приложению.
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 font-mono text-xs text-amber-50">
+                {twoFactorRecoveryCodes.map((code) => (
+                  <span key={code} className="rounded-md border border-amber-300/25 bg-bg/40 px-2 py-1.5 text-center tracking-wider select-all">
+                    {code}
+                  </span>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setTwoFactorRecoveryCodes([])}
+                className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition"
+              >
+                Я сохранил коды
+              </button>
+            </div>
+          )}
+
+          {!twoFactorStatus.enabled && !twoFactorSetup && (
+            <div className="rounded-xl border border-border bg-bg/40 p-3 space-y-2.5">
+              <label className="block">
+                <span className="block text-[10px] text-muted mb-1">Текущий пароль для настройки 2FA</span>
+                <input
+                  type="password"
+                  value={twoFactorSetupPassword}
+                  onChange={(event) => { setTwoFactorSetupPassword(event.target.value); setTwoFactorError('') }}
+                  placeholder="Текущий пароль"
+                  autoComplete="current-password"
+                  className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={startTwoFactorSetup}
+                disabled={twoFactorBusy || !twoFactorSetupPassword || demoReadOnly}
+                className="h-11 desktop:h-9 px-3.5 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-2"
+              >
+                {twoFactorBusy && <Spinner className="w-3.5 h-3.5" />}
+                Настроить 2FA
+              </button>
+            </div>
+          )}
+
+          {!twoFactorStatus.enabled && twoFactorSetup && (
+            <div className="rounded-xl border border-border bg-bg/40 p-3 space-y-3">
+              <div className="text-xs text-text/90 leading-relaxed">
+                Отсканируйте QR-код в приложении-аутентификаторе (Google Authenticator, 1Password, Aegis и др.)
+                или введите секрет вручную, затем подтвердите 6-значный код.
+              </div>
+              <div className="flex flex-col sm:flex-row gap-3 sm:items-center">
+                {twoFactorSetup.qr && (
+                  <div className="w-40 h-40 rounded-xl bg-white p-2 shrink-0 self-center sm:self-start">
+                    <img src={twoFactorSetup.qr} alt="QR-код для настройки 2FA" className="w-full h-full object-contain" />
+                  </div>
+                )}
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div className="text-[10px] uppercase tracking-wider text-muted">Секрет для ручного ввода</div>
+                  <div className="rounded-lg border border-border bg-bg px-3 py-2 font-mono text-xs text-silver break-all select-all">
+                    {twoFactorSetup.secret}
+                  </div>
+                  <label className="block">
+                    <span className="block text-[10px] text-muted mb-1">Код из приложения</span>
+                    <input
+                      value={twoFactorCode}
+                      onChange={(event) => { setTwoFactorCode(event.target.value); setTwoFactorError('') }}
+                      placeholder="6 цифр"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/50 outline-none focus:border-silver/60 transition tracking-[0.16em]"
+                    />
+                  </label>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={enableTwoFactor}
+                  disabled={twoFactorBusy || !twoFactorCode.trim()}
+                  className="h-11 desktop:h-9 px-3.5 rounded-lg bg-silver text-bg text-xs desktop:text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center gap-2"
+                >
+                  {twoFactorBusy && <Spinner className="w-3.5 h-3.5" />}
+                  Включить 2FA
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setTwoFactorSetup(null); setTwoFactorCode(''); setTwoFactorError('') }}
+                  disabled={twoFactorBusy}
+                  className="h-11 desktop:h-9 px-3.5 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40"
+                >
+                  Отмена
+                </button>
+              </div>
+            </div>
+          )}
+
+          {twoFactorStatus.enabled && (
+            <div className="space-y-2.5">
+              <div className="text-[11px] text-muted">
+                Резервных кодов осталось: <span className="text-silver font-medium">{twoFactorStatus.recoveryCodesLeft}</span>
+              </div>
+              {!twoFactorDisableOpen ? (
+                <button
+                  type="button"
+                  onClick={() => { setTwoFactorDisableOpen(true); setTwoFactorError(''); setTwoFactorMessage('') }}
+                  disabled={twoFactorBusy || demoReadOnly}
+                  className="h-11 desktop:h-9 px-3.5 rounded-lg border border-danger/35 text-xs desktop:text-[11px] text-danger hover:bg-danger/10 transition disabled:opacity-40"
+                >
+                  Отключить 2FA
+                </button>
+              ) : (
+                <div className="rounded-xl border border-danger/30 bg-danger/[0.06] p-3 space-y-2.5">
+                  <div className="text-[11px] text-muted leading-relaxed">
+                    Для отключения подтвердите пароль и текущий код из приложения (или резервный код).
+                  </div>
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <input
+                      type="password"
+                      value={twoFactorDisablePassword}
+                      onChange={(event) => setTwoFactorDisablePassword(event.target.value)}
+                      placeholder="Текущий пароль"
+                      autoComplete="current-password"
+                      className="h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-danger/60 transition"
+                    />
+                    <input
+                      value={twoFactorDisableCode}
+                      onChange={(event) => setTwoFactorDisableCode(event.target.value)}
+                      placeholder="Код 2FA или резервный"
+                      autoComplete="one-time-code"
+                      maxLength={32}
+                      className="h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-danger/60 transition"
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={disableTwoFactor}
+                      disabled={twoFactorBusy || !twoFactorDisablePassword || !twoFactorDisableCode.trim()}
+                      className="h-11 desktop:h-9 px-3.5 rounded-lg bg-danger text-white text-xs desktop:text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center gap-2"
+                    >
+                      {twoFactorBusy && <Spinner className="w-3.5 h-3.5" />}
+                      Отключить 2FA
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setTwoFactorDisableOpen(false); setTwoFactorDisablePassword(''); setTwoFactorDisableCode(''); setTwoFactorError('') }}
+                      disabled={twoFactorBusy}
+                      className="h-11 desktop:h-9 px-3.5 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40"
+                    >
+                      Отмена
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {twoFactorError && <div className="text-xs text-danger" role="alert">{twoFactorError}</div>}
+          {twoFactorMessage && <div className="text-xs text-emerald-300">{twoFactorMessage}</div>}
         </div>
           </div>
         )}

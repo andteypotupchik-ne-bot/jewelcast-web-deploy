@@ -188,6 +188,18 @@ export default function Library() {
   }, [liveToast])
 
   useEffect(() => {
+    try {
+      const notice = sessionStorage.getItem('jc_notice')
+      if (notice) {
+        sessionStorage.removeItem('jc_notice')
+        setLiveToast(notice)
+      }
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  useEffect(() => {
     const source = new EventSource('/api/stream')
     let refreshTimer = null
     const scheduleLoad = () => {

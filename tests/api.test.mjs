@@ -5,6 +5,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
+import crypto from 'node:crypto'
+import { generateTotp } from '../server/twofactor.js'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -35,9 +37,9 @@ async function waitForHealth(base, child, source) {
   throw new Error(`Сервер не ответил на /api/health:\n${source()}`)
 }
 
-async function startServer(extraEnv = {}) {
+async function startServer(extraEnv = {}, existingDataDir = null) {
   const port = await freePort()
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jewelcast-test-'))
+  const dataDir = existingDataDir || fs.mkdtempSync(path.join(os.tmpdir(), 'jewelcast-test-'))
   const env = {
     ...process.env,
     PORT: String(port),
@@ -201,6 +203,16 @@ async function waitForEmailToken(srv, email, kind, timeoutMs = 3000) {
     await new Promise((resolve) => setTimeout(resolve, 30))
   }
   return null
+}
+
+async function verifyEmailFor(srv, client, email) {
+  const token = await waitForEmailToken(srv, email, 'verify-email')
+  assert.ok(token, `verification token for ${email}`)
+  const verified = await client.request('/api/auth/verify-email', {
+    method: 'POST',
+    json: { token },
+  })
+  assert.equal(verified.status, 200)
 }
 
 test('backend API: auth, security, SSE and public link flow', async (t) => {
@@ -1077,7 +1089,11 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
       json: { email: 'admin@example.test', name: 'Администратор', password: 'admin-pass-123' },
     })
     assert.equal(adminRegister.status, 200)
-    assert.equal(adminRegister.data.user.isAdmin, true)
+    // Неподтверждённый email из ADMIN_EMAILS не даёт прав владельца
+    assert.equal(adminRegister.data.user.isAdmin, false)
+    assert.equal((await admin.request('/api/admin/overview')).status, 403)
+    await verifyEmailFor(server, admin, 'admin@example.test')
+    assert.equal((await admin.request('/api/me')).data.user.isAdmin, true)
 
     const victim = createClient(base)
     const victimRegister = await victim.request('/api/auth/register', {
@@ -1452,11 +1468,186 @@ test('owner streams close on logout and password rotation; PATCH validation is a
     json: { email: 'admin@example.test', name: 'Admin Tester', password: 'admin-pass-123' },
   })
   assert.equal(adminRegister.status, 200)
-  assert.equal(adminRegister.data.user.isAdmin, true)
+  assert.equal(adminRegister.data.user.isAdmin, false)
+  await verifyEmailFor(server, admin, 'admin@example.test')
   const blockDemo = await admin.request('/api/admin/users/demo-designer/block', {
     method: 'POST',
     json: { blocked: true },
   })
   assert.equal(blockDemo.status, 400)
   assert.equal(blockDemo.data.error, 'demo_protected')
+})
+
+test('admin 2FA: setup, login challenge, recovery codes, disable and admin gate', async (t) => {
+  const server = await startServer({ ADMIN_EMAILS: 'owner2fa@example.test', ADMIN_2FA_REQUIRED: '1' })
+  t.after(() => server.stop())
+  const { base } = server
+  const email = 'owner2fa@example.test'
+  const password = 'owner-2fa-pass-123'
+  const owner = createClient(base)
+
+  const register = await owner.request('/api/auth/register', {
+    method: 'POST',
+    json: { email, name: 'Owner 2FA', password },
+  })
+  assert.equal(register.status, 200)
+  assert.equal(register.data.user.isAdmin, false)
+  await verifyEmailFor(server, owner, email)
+  assert.equal((await owner.request('/api/me')).data.user.isAdmin, true)
+
+  // Без включённой 2FA админка недоступна
+  const beforeSetup = await owner.request('/api/admin/overview')
+  assert.equal(beforeSetup.status, 403)
+  assert.equal(beforeSetup.data.error, 'two_factor_setup_required')
+
+  const badSetup = await owner.request('/api/me/2fa/setup', { method: 'POST', json: { password: 'wrong-password' } })
+  assert.equal(badSetup.status, 400)
+  assert.equal(badSetup.data.error, 'bad_password')
+  const setup = await owner.request('/api/me/2fa/setup', { method: 'POST', json: { password } })
+  assert.equal(setup.status, 200)
+  assert.match(setup.data.secret, /^[A-Z2-7]{32}$/)
+  assert.match(setup.data.otpauthUrl, /^otpauth:\/\/totp\//)
+
+  const badEnable = await owner.request('/api/me/2fa/enable', { method: 'POST', json: { code: '000000' } })
+  assert.equal(badEnable.status, 400)
+  assert.equal(badEnable.data.error, 'bad_two_factor_code')
+
+  const enable = await owner.request('/api/me/2fa/enable', {
+    method: 'POST',
+    json: { code: generateTotp(setup.data.secret) },
+  })
+  assert.equal(enable.status, 200)
+  assert.equal(enable.data.recoveryCodes.length, 10)
+  assert.equal(enable.data.user.twoFactorEnabled, true)
+  assert.equal((await owner.request('/api/admin/overview')).status, 200)
+
+  // Предпросмотр модели тоже требует 2FA-подтверждённую админскую сессию
+  const modelCreate = await owner.request('/api/models', {
+    method: 'POST',
+    json: { name: '2FA Preview Model', fileName: 'twofa.stl', dataBase64: tinyBinaryStl().toString('base64') },
+  })
+  assert.equal(modelCreate.status, 200)
+  const preview = await owner.request(`/api/admin/models/${modelCreate.data.model.id}/preview`, { method: 'POST' })
+  assert.equal(preview.status, 200)
+  assert.equal((await owner.request(`/api/public/${preview.data.token}`)).status, 200)
+
+  const status = await owner.request('/api/me/2fa')
+  assert.equal(status.data.enabled, true)
+  assert.equal(status.data.recoveryCodesLeft, 10)
+  assert.equal(JSON.stringify(status.data).includes(setup.data.secret), false)
+
+  assert.equal((await owner.request('/api/auth/logout', { method: 'POST' })).status, 200)
+
+  // Вход с включённой 2FA не создаёт сессию до подтверждения кода
+  const login = await owner.request('/api/auth/login', { method: 'POST', json: { email, password } })
+  assert.equal(login.status, 200)
+  assert.equal(login.data.twoFactorRequired, true)
+  assert.match(login.data.challengeToken, /^[a-f0-9]{64}$/)
+  assert.equal((await owner.request('/api/me')).data.user, null)
+
+  const wrongCode = await owner.request('/api/auth/2fa', {
+    method: 'POST',
+    json: { challengeToken: login.data.challengeToken, code: '000000' },
+  })
+  assert.equal(wrongCode.status, 401)
+  assert.equal(wrongCode.data.error, 'bad_two_factor_code')
+
+  const verified = await owner.request('/api/auth/2fa', {
+    method: 'POST',
+    json: { challengeToken: login.data.challengeToken, code: generateTotp(setup.data.secret) },
+  })
+  assert.equal(verified.status, 200)
+  assert.equal(verified.data.user.email, email)
+  assert.equal((await owner.request('/api/admin/overview')).status, 200)
+  assert.equal((await owner.request('/api/auth/logout', { method: 'POST' })).status, 200)
+
+  // Вход по резервному коду; повторно тот же код не срабатывает
+  const loginRecovery = await owner.request('/api/auth/login', { method: 'POST', json: { email, password } })
+  const recoveryLogin = await owner.request('/api/auth/2fa', {
+    method: 'POST',
+    json: { challengeToken: loginRecovery.data.challengeToken, code: enable.data.recoveryCodes[0] },
+  })
+  assert.equal(recoveryLogin.status, 200)
+  assert.equal(recoveryLogin.data.recoveryCodeUsed, true)
+  assert.equal(recoveryLogin.data.recoveryCodesLeft, 9)
+  assert.deepEqual(await owner.request('/api/me/2fa').then((r) => r.data), { enabled: true, recoveryCodesLeft: 9 })
+  assert.equal((await owner.request('/api/auth/logout', { method: 'POST' })).status, 200)
+
+  const loginReuse = await owner.request('/api/auth/login', { method: 'POST', json: { email, password } })
+  const reuse = await owner.request('/api/auth/2fa', {
+    method: 'POST',
+    json: { challengeToken: loginReuse.data.challengeToken, code: enable.data.recoveryCodes[0] },
+  })
+  assert.equal(reuse.status, 401)
+  const secondRecovery = await owner.request('/api/auth/2fa', {
+    method: 'POST',
+    json: { challengeToken: loginReuse.data.challengeToken, code: enable.data.recoveryCodes[1] },
+  })
+  assert.equal(secondRecovery.status, 200)
+
+  // Отключение требует пароль и действующий код
+  const badDisable = await owner.request('/api/me/2fa/disable', {
+    method: 'POST',
+    json: { password: 'wrong-password', code: generateTotp(setup.data.secret) },
+  })
+  assert.equal(badDisable.status, 400)
+  assert.equal(badDisable.data.error, 'bad_password')
+  const disable = await owner.request('/api/me/2fa/disable', {
+    method: 'POST',
+    json: { password, code: generateTotp(setup.data.secret) },
+  })
+  assert.equal(disable.status, 200)
+  assert.equal(disable.data.user.twoFactorEnabled, false)
+  const afterDisable = await owner.request('/api/admin/overview')
+  assert.equal(afterDisable.status, 403)
+  assert.equal(afterDisable.data.error, 'two_factor_setup_required')
+  const previewAfterDisable = await owner.request(`/api/public/${preview.data.token}`)
+  assert.equal(previewAfterDisable.status, 403)
+  assert.equal(previewAfterDisable.data.error, 'admin_preview_forbidden')
+
+  assert.equal((await owner.request('/api/auth/logout', { method: 'POST' })).status, 200)
+  const simpleLogin = await owner.request('/api/auth/login', { method: 'POST', json: { email, password } })
+  assert.equal(simpleLogin.status, 200)
+  assert.equal(simpleLogin.data.user.email, email)
+  assert.equal(simpleLogin.data.twoFactorRequired, undefined)
+})
+
+test('existing unverified owner account is approved once by startup migration', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jewelcast-owner-migration-'))
+  fs.mkdirSync(path.join(dataDir, 'uploads'), { recursive: true })
+  const email = 'legacy-owner@example.test'
+  const password = 'legacy-owner-pass-123'
+  const salt = '0123456789abcdef0123456789abcdef'
+  const passwordHash = crypto.scryptSync(password, salt, 64).toString('hex')
+  fs.writeFileSync(path.join(dataDir, 'db.json'), JSON.stringify({
+    users: [{
+      id: 'legacy-owner-id',
+      email,
+      name: 'Legacy Owner',
+      salt,
+      passwordHash,
+      emailVerified: false,
+      createdAt: new Date().toISOString(),
+    }],
+    sessions: {},
+    models: [],
+    auditLog: [],
+  }, null, 2))
+
+  const server = await startServer({ ADMIN_EMAILS: email }, dataDir)
+  t.after(() => server.stop())
+  const client = createClient(server.base)
+  const login = await client.request('/api/auth/login', {
+    method: 'POST',
+    json: { email, password },
+  })
+  assert.equal(login.status, 200)
+  assert.equal(login.data.user.isOwner, true)
+  assert.equal(login.data.user.isAdmin, true)
+  assert.equal(login.data.user.emailVerified, true)
+  assert.equal((await client.request('/api/admin/overview')).status, 200)
+
+  // Флаг миграции сохраняется, чтобы при следующих запусках не подтверждать новых владельцев автоматически
+  const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'db.json'), 'utf8'))
+  assert.equal(state.securityMigration?.ownerVerificationDone, true)
 })

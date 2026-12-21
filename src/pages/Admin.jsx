@@ -417,6 +417,39 @@ export default function Admin() {
     { key: 'models', label: 'Новые модели', color: '#7CC4E8' },
   ]), [])
 
+  if (user && !user.twoFactorEnabled) {
+    return (
+      <div className="brand-bg min-h-screen bg-bg text-text relative flex flex-col">
+        <header className="safe-top relative z-30 border-b border-border bg-bg/90 backdrop-blur">
+          <div className="max-w-6xl mx-auto px-4 md:px-6 py-3 flex items-center justify-between gap-3">
+            <Link to="/library" className="min-h-11 desktop:min-h-6 inline-flex items-center rounded-lg text-xs text-muted hover:text-silver transition-colors">
+              ← Кабинет
+            </Link>
+            <Logo compact />
+          </div>
+        </header>
+        <main className="flex-1 flex items-center justify-center px-4 py-10">
+          <div className="max-w-md w-full bg-panel border border-border rounded-2xl p-5 desktop:p-6 text-center space-y-3">
+            <div className="w-12 h-12 mx-auto rounded-full bg-panelLight border border-border text-silver flex items-center justify-center">
+              <ShieldIcon className="w-5 h-5" />
+            </div>
+            <h1 className="text-lg font-bold text-white">Нужна двухфакторная аутентификация</h1>
+            <p className="text-sm text-muted leading-relaxed">
+              Для доступа к админ-панели включите 2FA в профиле: откройте кабинет, нажмите на профиль
+              и перейдите в раздел «Безопасность». Понадобится приложение-аутентификатор (TOTP).
+            </p>
+            <Link
+              to="/library"
+              className="inline-flex h-11 px-4 items-center justify-center rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+            >
+              Открыть кабинет и профиль
+            </Link>
+          </div>
+        </main>
+      </div>
+    )
+  }
+
   return (
     <div className="brand-bg min-h-screen bg-bg text-text relative">
       <div className="pointer-events-none absolute inset-0 opacity-50 [background:radial-gradient(ellipse_at_15%_0%,rgba(192,197,206,0.12),transparent_50%)]" />

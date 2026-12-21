@@ -71,6 +71,7 @@ function safeUserRow(user, stats = {}, sessionsCount = 0) {
     blockedAt: user.blockedAt || null,
     blockedReason: user.blockedReason || null,
     telegramLinked: Boolean(user.telegramChatId),
+    twoFactorEnabled: Boolean(user.twoFactorEnabledAt && user.twoFactorSecret),
     modelsCount: stats.models || 0,
     storageBytes: stats.storageBytes || 0,
     views: stats.views || 0,
@@ -503,6 +504,9 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
       return res.status(400).json({ error: 'user_blocked', message: 'Нельзя назначить администратором заблокированного пользователя' })
     }
     target.isAdmin = true
+    for (const session of Object.values(db.sessions || {})) {
+      if (session?.userId === target.id) session.adminSession = true
+    }
     addAudit(req, 'admin.add', { type: 'user', id: target.id, label: target.email }, { email: target.email })
     await persistNow()
     res.json({
@@ -536,6 +540,9 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
       return res.status(400).json({ error: 'last_admin', message: 'Нельзя снять последнего администратора' })
     }
     delete target.isAdmin
+    for (const session of Object.values(db.sessions || {})) {
+      if (session?.userId === target.id) delete session.adminSession
+    }
     addAudit(req, 'admin.remove', { type: 'user', id: target.id, label: target.email }, { email: target.email })
     await persistNow()
     res.json({ ok: true })

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { db, save, isDemoUser, DEMO_USER_ID, DEMO_USER_EMAIL } from './db.js'
+import { db, save, isDemoUser, envAdminEmails, DEMO_USER_ID, DEMO_USER_EMAIL } from './db.js'
 import { saveUploadFile } from './files.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -62,6 +62,11 @@ function ensureDemoUser() {
     delete user.blocked
     delete user.blockedAt
     delete user.blockedReason
+    delete user.twoFactorSecret
+    delete user.twoFactorEnabledAt
+    delete user.twoFactorRecoveryHashes
+    delete user.twoFactorPendingSecret
+    delete user.twoFactorPendingExpiresAt
     user.telegramChatId = null
     user.telegramLinkCode = null
     user.telegramLinkCodeExpiresAt = null
@@ -106,6 +111,29 @@ function newDemoModel(user, buffer) {
     deletedFor: {},
     deletedAt: null,
   }
+}
+
+// Однократная миграция: владельцы, которые уже были зарегистрированы до введения
+// требования подтверждённого email, сохраняют доступ. Новые аккаунты с email из
+// ADMIN_EMAILS получают права только после подтверждения почты.
+export function migrateSecurityState() {
+  if (db.securityMigration?.ownerVerificationDone) return false
+  const ownerEmails = new Set(envAdminEmails())
+  for (const user of db.users) {
+    if (!ownerEmails.has(String(user.email || '').trim().toLowerCase())) continue
+    if (isDemoUser(user)) continue
+    if (!user.emailVerified) user.emailVerified = true
+    for (const session of Object.values(db.sessions || {})) {
+      if (session?.userId === user.id) session.adminSession = true
+    }
+  }
+  db.securityMigration = {
+    ...db.securityMigration,
+    ownerVerificationDone: true,
+    ownerVerificationAt: new Date().toISOString(),
+  }
+  save()
+  return true
 }
 
 export async function seedDemo() {
