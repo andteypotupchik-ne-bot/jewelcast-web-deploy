@@ -1,5 +1,12 @@
 const VISITOR_KEY = 'jewelcast_visitor_id'
+const VISITOR_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{7,99}$/
+const RESERVED_VISITOR_IDS = new Set(['__proto__', 'prototype', 'constructor'])
+let memoryVisitorId = ''
 let linkPassword = ''
+
+function isValidVisitorId(value) {
+  return typeof value === 'string' && VISITOR_ID_PATTERN.test(value) && !RESERVED_VISITOR_IDS.has(value)
+}
 
 export function setLinkPassword(value) {
   linkPassword = value ? String(value) : ''
@@ -16,10 +23,21 @@ function randomId() {
 }
 
 export function getVisitorId() {
-  let id = localStorage.getItem(VISITOR_KEY)
-  if (!id) {
-    id = randomId()
+  try {
+    const stored = localStorage.getItem(VISITOR_KEY)
+    if (isValidVisitorId(stored)) return stored
+  } catch {
+    if (isValidVisitorId(memoryVisitorId)) return memoryVisitorId
+  }
+  let id = randomId()
+  if (!isValidVisitorId(id)) {
+    id = `visitor-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+  }
+  memoryVisitorId = id
+  try {
     localStorage.setItem(VISITOR_KEY, id)
+  } catch {
+    // localStorage недоступен (приватный режим/запрет) — работаем с id в памяти вкладки
   }
   return id
 }

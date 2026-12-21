@@ -1356,3 +1356,107 @@ test('public demo account is read-only in protected mode', async (t) => {
   const logout = await client.request('/api/auth/logout', { method: 'POST' })
   assert.equal(logout.status, 200)
 })
+
+test('owner streams close on logout and password rotation; PATCH validation is atomic; demo cannot be blocked', async (t) => {
+  const server = await startServer({ ADMIN_EMAILS: 'admin@example.test' })
+  t.after(() => server.stop())
+  const { base } = server
+
+  const client = createClient(base)
+  const email = 'streams@example.test'
+  const register = await client.request('/api/auth/register', {
+    method: 'POST',
+    json: { email, name: 'Streams Tester', password: 'streams-pass-123' },
+  })
+  assert.equal(register.status, 200)
+  const upload = await client.request('/api/models', {
+    method: 'POST',
+    json: { name: 'Streams Model', fileName: 'streams.stl', dataBase64: tinyBinaryStl().toString('base64') },
+  })
+  assert.equal(upload.status, 200)
+  const modelId = upload.data.model.id
+  const share = await client.request(`/api/models/${modelId}/share`, { method: 'POST' })
+  assert.equal(share.status, 200)
+
+  // PATCH модели: невалидная таблица камней не должна применять новое имя
+  const badModelPatch = await client.request(`/api/models/${modelId}`, {
+    method: 'PATCH',
+    json: { name: 'SHOULD NOT APPLY', stonesTable: 'bad' },
+  })
+  assert.equal(badModelPatch.status, 400)
+  assert.equal(badModelPatch.data.error, 'bad_stones_table')
+  const afterBadModelPatch = await client.request(`/api/models/${modelId}`)
+  assert.equal(afterBadModelPatch.data.model.name, 'Streams Model')
+
+  // PATCH ссылки: короткий пароль не должен применять новый срок
+  const futureIso = new Date(Date.now() + 60 * 60 * 1000).toISOString()
+  const badSharePatch = await client.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { expiresAt: futureIso, password: 'x' },
+  })
+  assert.equal(badSharePatch.status, 400)
+  const afterBadSharePatch = await client.request(`/api/models/${modelId}`)
+  assert.equal(afterBadSharePatch.data.model.shareExpiresAt, null)
+  assert.equal(afterBadSharePatch.data.model.shareHasPassword, false)
+
+  const openOwnerStreams = async () => {
+    const userStream = await openSSE(`${base}/api/stream`, { Cookie: client.cookie })
+    assert.equal(userStream.response.status, 200)
+    assert.ok(await userStream.waitFor((frame) => frame.kind === 'connected'))
+    const modelStream = await openSSE(`${base}/api/models/${modelId}/stream`, { Cookie: client.cookie })
+    assert.equal(modelStream.response.status, 200)
+    assert.ok(await modelStream.waitFor((frame) => frame.kind === 'connected'))
+    return { userStream, modelStream }
+  }
+
+  // Выход закрывает SSE только текущей сессии
+  const afterLoginStreams = await openOwnerStreams()
+  assert.equal((await client.request('/api/auth/logout', { method: 'POST' })).status, 200)
+  assert.equal(await afterLoginStreams.userStream.waitClosed(), true)
+  assert.equal(await afterLoginStreams.modelStream.waitClosed(), true)
+
+  // Смена пароля завершает все сессии и закрывает их SSE
+  assert.equal((await client.request('/api/auth/login', {
+    method: 'POST',
+    json: { email, password: 'streams-pass-123' },
+  })).status, 200)
+  const afterChangeStreams = await openOwnerStreams()
+  const changePassword = await client.request('/api/me/password', {
+    method: 'POST',
+    json: { currentPassword: 'streams-pass-123', newPassword: 'streams-pass-456' },
+  })
+  assert.equal(changePassword.status, 200)
+  assert.equal(await afterChangeStreams.userStream.waitClosed(), true)
+  assert.equal(await afterChangeStreams.modelStream.waitClosed(), true)
+
+  // Сброс пароля по почте тоже закрывает старые SSE
+  const afterResetStreams = await openOwnerStreams()
+  assert.equal((await client.request('/api/auth/forgot-password', {
+    method: 'POST',
+    json: { email },
+  })).status, 200)
+  const resetToken = await waitForEmailToken(server, email, 'reset-password')
+  assert.ok(resetToken)
+  const reset = await client.request('/api/auth/reset-password', {
+    method: 'POST',
+    json: { token: resetToken, password: 'streams-pass-789' },
+  })
+  assert.equal(reset.status, 200)
+  assert.equal(await afterResetStreams.userStream.waitClosed(), true)
+  assert.equal(await afterResetStreams.modelStream.waitClosed(), true)
+
+  // Демо-аккаунт нельзя заблокировать из админки
+  const admin = createClient(base)
+  const adminRegister = await admin.request('/api/auth/register', {
+    method: 'POST',
+    json: { email: 'admin@example.test', name: 'Admin Tester', password: 'admin-pass-123' },
+  })
+  assert.equal(adminRegister.status, 200)
+  assert.equal(adminRegister.data.user.isAdmin, true)
+  const blockDemo = await admin.request('/api/admin/users/demo-designer/block', {
+    method: 'POST',
+    json: { blocked: true },
+  })
+  assert.equal(blockDemo.status, 400)
+  assert.equal(blockDemo.data.error, 'demo_protected')
+})

@@ -59,6 +59,9 @@ function ensureDemoUser() {
     user.salt = access.salt
     user.passwordHash = access.passwordHash
     delete user.isAdmin
+    delete user.blocked
+    delete user.blockedAt
+    delete user.blockedReason
     user.telegramChatId = null
     user.telegramLinkCode = null
     user.telegramLinkCodeExpiresAt = null

@@ -389,4 +389,18 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
   assert.equal(restoreResult.status, 0, restoreResult.stderr || restoreResult.stdout)
   assert.equal(fs.existsSync(path.join(restoreTarget, 'db.json')), true)
   assert.equal(fs.existsSync(path.join(restoreTarget, 'uploads', 'demo-model.stl')), true)
+
+  // Параллельные presign не обходят лимит незавершённых загрузок и подписывают Content-Length
+  const concurrentPresigns = await Promise.all(Array.from({ length: 5 }, () => (
+    client.request('/api/uploads/presign', { method: 'POST', json: { fileName: 'parallel.stl', size: stl.length } })
+  )))
+  const accepted = concurrentPresigns.filter((result) => result.status === 200)
+  const rejected = concurrentPresigns.filter((result) => result.status === 429)
+  assert.equal(accepted.length, 2)
+  assert.equal(rejected.length, 3)
+  for (const acceptedPresign of accepted) {
+    const signedHeaders = new URL(acceptedPresign.data.uploadUrl).searchParams.get('X-Amz-SignedHeaders') || ''
+    assert.match(signedHeaders, /content-length/)
+    assert.match(signedHeaders, /content-type/)
+  }
 })

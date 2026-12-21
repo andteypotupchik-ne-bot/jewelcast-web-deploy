@@ -574,6 +574,9 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
     if (target.id === req.user.id) return res.status(400).json({ error: 'cannot_modify_self', message: 'Нельзя заблокировать себя' })
     if (isAdminUser(target)) return res.status(403).json({ error: 'cannot_modify_admin', message: 'Нельзя заблокировать администратора' })
     const blocked = req.body.blocked
+    if (blocked && isDemoUser(target)) {
+      return res.status(400).json({ error: 'demo_protected', message: 'Демо-аккаунт нельзя заблокировать' })
+    }
     let revokedSessions = 0
     if (blocked) {
       target.blocked = true

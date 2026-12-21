@@ -21,6 +21,33 @@ test('visitor id rejects prototype-pollution keys and invalid formats', () => {
   assert.equal(sanitizeVisitorId('guest-abc_12345'), 'guest-abc_12345')
 })
 
+test('client visitor id recovers from corrupt or unavailable localStorage', async () => {
+  const previous = globalThis.localStorage
+  try {
+    const store = new Map([['jewelcast_visitor_id', 'bad id with spaces']])
+    globalThis.localStorage = {
+      getItem: (key) => (store.has(key) ? store.get(key) : null),
+      setItem: (key, value) => { store.set(key, String(value)) },
+    }
+    const { getVisitorId } = await import('../src/api.js')
+    const first = getVisitorId()
+    assert.match(first, /^[A-Za-z0-9][A-Za-z0-9_-]{7,99}$/)
+    assert.equal(store.get('jewelcast_visitor_id'), first)
+    assert.equal(getVisitorId(), first)
+
+    globalThis.localStorage = {
+      getItem: () => { throw new Error('storage disabled') },
+      setItem: () => { throw new Error('storage disabled') },
+    }
+    const fallback = getVisitorId()
+    assert.match(fallback, /^[A-Za-z0-9][A-Za-z0-9_-]{7,99}$/)
+    assert.equal(getVisitorId(), fallback)
+  } finally {
+    if (previous === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = previous
+  }
+})
+
 test('image data URL allows only raster base64 formats', () => {
   assert.ok(sanitizeImageDataUrl('data:image/png;base64,iVBORw0KGgo='))
   assert.ok(sanitizeImageDataUrl('data:image/jpeg;base64,/9j/4AAQ'))

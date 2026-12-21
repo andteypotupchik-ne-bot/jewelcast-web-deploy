@@ -242,6 +242,7 @@ const userStreams = new Map()
 const rateBuckets = new Map()
 const pendingUploads = new Map()
 const uploadLocks = new Set()
+const stonesLocks = new Set()
 const DUMMY_PASSWORD_SALT = '00000000000000000000000000000000'
 const DUMMY_PASSWORD_HASH = crypto.scryptSync('dummy-password', DUMMY_PASSWORD_SALT, 64).toString('hex')
 
@@ -311,7 +312,7 @@ function pruneSessions() {
 }
 
 function attachStream(map, key, req, res, options = {}) {
-  const { maxTotal = 200, maxPerIp = 0 } = options
+  const { maxTotal = 200, maxPerIp = 0, userId = '', sessionToken = '' } = options
   const existing = map.get(key)
   if (existing && existing.size >= maxTotal) return false
   const ip = String(req.ip || '')
@@ -333,7 +334,13 @@ function attachStream(map, key, req, res, options = {}) {
     set = new Set()
     map.set(key, set)
   }
-  const client = { res, ip }
+  const client = {
+    res,
+    ip,
+    userId: String(userId || ''),
+    sessionToken: String(sessionToken || ''),
+    cleanup: null,
+  }
   set.add(client)
   const heartbeat = setInterval(() => {
     try {
@@ -350,6 +357,7 @@ function attachStream(map, key, req, res, options = {}) {
     set.delete(client)
     if (set.size === 0 && map.get(key) === set) map.delete(key)
   }
+  client.cleanup = cleanup
   req.on('close', cleanup)
   req.on('aborted', cleanup)
   return true
@@ -373,18 +381,42 @@ function broadcast(map, key, payload) {
   if (set.size === 0 && map.get(key) === set) map.delete(key)
 }
 
-function closeStreamSet(map, key) {
-  const set = map.get(key)
+function closeStreamClients(set, predicate) {
   if (!set) return
-  for (const client of set) {
+  for (const client of Array.from(set)) {
+    if (predicate && !predicate(client)) continue
     try {
       client.res.end()
     } catch {
       // уже закрыто
     }
+    try {
+      client.cleanup?.()
+    } catch {
+      // уже очищено
+    }
   }
+}
+
+function closeStreamSet(map, key) {
+  const set = map.get(key)
+  if (!set) return
+  closeStreamClients(set)
   set.clear()
   map.delete(key)
+}
+
+// Закрывает приватные SSE-потоки пользователя: все сессии или только одну (при выходе).
+function closeUserAuthStreams(userId, sessionToken = '') {
+  if (!userId) return
+  const matches = (client) => (
+    client.userId === userId && (!sessionToken || client.sessionToken === sessionToken)
+  )
+  const userSet = userStreams.get(userId)
+  if (userSet) closeStreamClients(userSet, matches)
+  for (const set of Array.from(ownerModelStreams.values())) {
+    closeStreamClients(set, matches)
+  }
 }
 
 function closeModelStreams(modelId) {
@@ -408,8 +440,8 @@ function broadcastModel(model, payload, options = {}) {
   if (model.ownerId) broadcast(userStreams, model.ownerId, data)
 }
 
-function subscribeUser(userId, req, res) {
-  return attachStream(userStreams, userId, req, res, { maxTotal: 20 })
+function subscribeUser(userId, req, res, options = {}) {
+  return attachStream(userStreams, userId, req, res, { maxTotal: 20, ...options })
 }
 
 /* --------------------------- public link access ------------------------- */
@@ -542,6 +574,7 @@ function requireUser(req, res, next) {
   const user = currentUser(req)
   if (!user) return res.status(401).json({ error: 'unauthorized', message: 'Нужно войти в аккаунт' })
   req.user = user
+  req.sessionToken = currentSession(req)?.token || ''
   next()
 }
 
@@ -1066,18 +1099,21 @@ function sanitizePoint(point) {
   return { x, y, z }
 }
 
+function finiteNumber(value, fallback = 0) {
+  const number = Number(value)
+  return Number.isFinite(number) ? number : fallback
+}
+
 function sanitizeStats(stats) {
   const s = stats || {}
-  const volume = Number(s.volume)
-  const polygons = Number(s.polygons)
   const bbox = s.bbox || {}
   return {
-    volume: Number.isFinite(volume) ? volume : 0,
-    polygons: Number.isFinite(polygons) ? polygons : 0,
+    volume: finiteNumber(s.volume),
+    polygons: finiteNumber(s.polygons),
     bbox: {
-      x: Number(bbox.x) || 0,
-      y: Number(bbox.y) || 0,
-      z: Number(bbox.z) || 0,
+      x: finiteNumber(bbox.x),
+      y: finiteNumber(bbox.y),
+      z: finiteNumber(bbox.z),
     },
   }
 }
@@ -1243,6 +1279,7 @@ app.post('/api/auth/logout', (req, res) => {
   if (session) {
     delete db.sessions[session.token]
     saveSoon()
+    closeUserAuthStreams(session.userId, session.token)
   }
   clearSessionCookie(res)
   res.json({ ok: true })
@@ -1286,7 +1323,8 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     user.resetTokenHash = reset.hash
     user.resetTokenExpiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString()
     save()
-    await sendPasswordResetEmail(user, reset.raw)
+    // Отправляем письмо в фоне, чтобы время ответа не зависело от наличия аккаунта и Resend
+    void sendPasswordResetEmail(user, reset.raw)
   }
   res.json(generic)
 })
@@ -1324,6 +1362,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
   for (const [token, session] of Object.entries(db.sessions)) {
     if (session.userId === user.id) delete db.sessions[token]
   }
+  closeUserAuthStreams(user.id)
   const token = createSession(user.id)
   setSessionCookie(res, token)
   save()
@@ -1428,6 +1467,8 @@ app.post('/api/me/password', requireUser, async (req, res) => {
   for (const [token, session] of Object.entries(db.sessions)) {
     if (session.userId === req.user.id) delete db.sessions[token]
   }
+  // Старые сессии завершены — закрываем и их открытые приватные SSE-подписки
+  closeUserAuthStreams(req.user.id)
   const token = createSession(req.user.id)
   setSessionCookie(res, token)
   save()
@@ -1560,7 +1601,7 @@ app.delete('/api/me', requireUser, async (req, res) => {
 })
 
 app.get('/api/stream', requireUser, (req, res) => {
-  if (!subscribeUser(req.user.id, req, res)) {
+  if (!subscribeUser(req.user.id, req, res, { userId: req.user.id, sessionToken: req.sessionToken })) {
     return res.status(429).json({ error: 'too_many_streams', message: 'Слишком много открытых подключений. Закройте лишние вкладки.' })
   }
 })
@@ -1672,7 +1713,7 @@ app.post('/api/uploads/presign', requireUser, async (req, res) => {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок. Попробуйте позже.' })
   }
   const size = Number(req.body?.size)
-  if (!Number.isFinite(size) || size <= 0) {
+  if (!Number.isInteger(size) || size <= 0) {
     return res.status(400).json({ error: 'bad_file', message: 'Некорректный размер файла' })
   }
   if (size > 150 * 1024 * 1024) {
@@ -1695,10 +1736,11 @@ app.post('/api/uploads/presign', requireUser, async (req, res) => {
   if (usedBytes + pending.bytes + size > MAX_USER_STORAGE_BYTES) {
     return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище. Удалите старые модели.' })
   }
+  // Резервируем место в pending до await: параллельные presign-запросы не обойдут лимит
   const key = `${directKeyPrefix(req.user.id)}-${crypto.randomUUID()}.stl`
+  trackPendingUpload(req.user.id, key, size)
   try {
-    const uploadUrl = await presignS3Put(key, 300)
-    trackPendingUpload(req.user.id, key, size)
+    const uploadUrl = await presignS3Put(key, 300, size)
     res.json({
       key,
       uploadUrl,
@@ -1707,6 +1749,7 @@ app.post('/api/uploads/presign', requireUser, async (req, res) => {
       expiresIn: 300,
     })
   } catch (error) {
+    forgetPendingUpload(key)
     console.error('Не удалось подготовить presigned URL:', error.message)
     res.status(502).json({ error: 'storage_unavailable', message: 'Не удалось подготовить загрузку в хранилище' })
   }
@@ -1901,8 +1944,8 @@ async function createModel(req, res) {
       stats: sanitizeStats(part.stats),
       meshCheck: {
         isWatertight: Boolean(part.meshCheck?.isWatertight),
-        openEdges: Number(part.meshCheck?.openEdges) || 0,
-        totalEdges: Number(part.meshCheck?.totalEdges) || 0,
+        openEdges: finiteNumber(part.meshCheck?.openEdges),
+        totalEdges: finiteNumber(part.meshCheck?.totalEdges),
       },
     })
   }
@@ -1918,8 +1961,8 @@ async function createModel(req, res) {
     stats: sanitizeStats(stats),
     meshCheck: {
       isWatertight: Boolean(meshCheck?.isWatertight),
-      openEdges: Number(meshCheck?.openEdges) || 0,
-      totalEdges: Number(meshCheck?.totalEdges) || 0,
+      openEdges: finiteNumber(meshCheck?.openEdges),
+      totalEdges: finiteNumber(meshCheck?.totalEdges),
     },
     smoothing: smoothing !== false,
     parts: savedParts,
@@ -1978,20 +2021,23 @@ app.get('/api/models/:id', requireUser, (req, res) => {
 app.patch('/api/models/:id', requireUser, (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
-  const name = String(req.body?.name || '').trim()
-  if (name) model.name = name.slice(0, 160)
-  if (typeof req.body?.smoothing === 'boolean') model.smoothing = req.body.smoothing
-  if (typeof req.body?.portfolioVisible === 'boolean') {
-    model.portfolioVisible = req.body.portfolioVisible
-    if (model.portfolioVisible && !model.portfolioToken) model.portfolioToken = crypto.randomBytes(20).toString('hex')
-  }
-  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'stonesTable')) {
-    const rawTable = req.body.stonesTable
-    if (rawTable !== null && !Array.isArray(rawTable)) {
+  const body = req.body || {}
+  let nextStonesTable = null
+  const hasStonesTable = Object.prototype.hasOwnProperty.call(body, 'stonesTable')
+  if (hasStonesTable) {
+    if (body.stonesTable !== null && !Array.isArray(body.stonesTable)) {
       return res.status(400).json({ error: 'bad_stones_table', message: 'Таблица камней должна быть списком строк' })
     }
-    model.stonesTable = sanitizeStonesTable(rawTable || [])
+    nextStonesTable = sanitizeStonesTable(body.stonesTable || [])
   }
+  const name = String(body.name || '').trim()
+  if (name) model.name = name.slice(0, 160)
+  if (typeof body.smoothing === 'boolean') model.smoothing = body.smoothing
+  if (typeof body.portfolioVisible === 'boolean') {
+    model.portfolioVisible = body.portfolioVisible
+    if (model.portfolioVisible && !model.portfolioToken) model.portfolioToken = crypto.randomBytes(20).toString('hex')
+  }
+  if (hasStonesTable) model.stonesTable = nextStonesTable
   model.updatedAt = new Date().toISOString()
   save()
   broadcastModel(model, { kind: 'model-updated' })
@@ -2001,7 +2047,11 @@ app.patch('/api/models/:id', requireUser, (req, res) => {
 app.get('/api/models/:id/stream', requireUser, (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
-  if (!attachStream(ownerModelStreams, model.id, req, res, { maxTotal: 20 })) {
+  if (!attachStream(ownerModelStreams, model.id, req, res, {
+    maxTotal: 20,
+    userId: req.user.id,
+    sessionToken: req.sessionToken,
+  })) {
     return res.status(429).json({ error: 'too_many_streams', message: 'Слишком много открытых подключений. Закройте лишние вкладки.' })
   }
 })
@@ -2055,7 +2105,7 @@ app.post('/api/models/:id/stones/presign', requireUser, async (req, res) => {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок. Попробуйте позже.' })
   }
   const size = Number(req.body?.size)
-  if (!Number.isFinite(size) || size <= 0) {
+  if (!Number.isInteger(size) || size <= 0) {
     return res.status(400).json({ error: 'bad_file', message: 'Некорректный размер файла' })
   }
   if (size > MAX_STONES_BYTES) {
@@ -2077,9 +2127,9 @@ app.post('/api/models/:id/stones/presign', requireUser, async (req, res) => {
     return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище. Удалите старые модели.' })
   }
   const key = `${directKeyPrefix(req.user.id)}-${crypto.randomUUID()}.stl`
+  trackPendingUpload(req.user.id, key, size)
   try {
-    const uploadUrl = await presignS3Put(key, 300)
-    trackPendingUpload(req.user.id, key, size)
+    const uploadUrl = await presignS3Put(key, 300, size)
     res.json({
       key,
       uploadUrl,
@@ -2088,6 +2138,7 @@ app.post('/api/models/:id/stones/presign', requireUser, async (req, res) => {
       expiresIn: 300,
     })
   } catch (error) {
+    forgetPendingUpload(key)
     console.error('Не удалось подготовить presigned URL для камней:', error.message)
     res.status(502).json({ error: 'storage_unavailable', message: 'Не удалось подготовить загрузку в хранилище' })
   }
@@ -2118,6 +2169,10 @@ app.post('/api/models/:id/stones', requireUser, jsonStones, async (req, res) => 
       }
     }
   }
+  if (stonesLocks.has(model.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения операции с камнями' })
+  }
+  stonesLocks.add(model.id)
   try {
     if (directMode) {
       if (!isS3Configured()) {
@@ -2191,26 +2246,36 @@ app.post('/api/models/:id/stones', requireUser, jsonStones, async (req, res) => 
     console.error('Не удалось сохранить камни:', error.message)
     if (!committed) await cleanupNew()
     if (!res.headersSent) res.status(500).json({ error: 'server_error', message: 'Не удалось сохранить файл камней' })
+  } finally {
+    stonesLocks.delete(model.id)
   }
 })
 
 app.delete('/api/models/:id/stones', requireUser, async (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
-  if (!model.stones) return res.status(404).json({ error: 'no_stones', message: 'Камни не загружены' })
-  const storedName = model.stones.storedName
-  model.stones = null
-  model.updatedAt = new Date().toISOString()
-  save()
-  broadcastModel(model, { kind: 'model-updated' })
-  if (storedName) {
-    try {
-      await deleteUploadFile(storedName)
-    } catch (error) {
-      console.error('Не удалось удалить файл камней:', error.message)
-    }
+  if (stonesLocks.has(model.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения операции с камнями' })
   }
-  res.json({ ok: true, model: publicModel(model, req.user) })
+  stonesLocks.add(model.id)
+  try {
+    if (!model.stones) return res.status(404).json({ error: 'no_stones', message: 'Камни не загружены' })
+    const storedName = model.stones.storedName
+    model.stones = null
+    model.updatedAt = new Date().toISOString()
+    save()
+    broadcastModel(model, { kind: 'model-updated' })
+    if (storedName) {
+      try {
+        await deleteUploadFile(storedName)
+      } catch (error) {
+        console.error('Не удалось удалить файл камней:', error.message)
+      }
+    }
+    res.json({ ok: true, model: publicModel(model, req.user) })
+  } finally {
+    stonesLocks.delete(model.id)
+  }
 })
 
 app.post('/api/models/:id/share', requireUser, (req, res) => {
@@ -2231,21 +2296,27 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
   if (!model.shareToken) return res.status(400).json({ error: 'no_link', message: 'Сначала создайте ссылку' })
-  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'expiresAt')) {
-    const raw = req.body.expiresAt
+  const body = req.body || {}
+  const hasExpires = Object.prototype.hasOwnProperty.call(body, 'expiresAt')
+  const hasPassword = Object.prototype.hasOwnProperty.call(body, 'password')
+  let nextExpiresAt = model.shareExpiresAt || null
+  if (hasExpires) {
+    const raw = body.expiresAt
     if (!raw) {
-      model.shareExpiresAt = null
+      nextExpiresAt = null
     } else {
       const time = new Date(raw).getTime()
       if (!Number.isFinite(time)) return res.status(400).json({ error: 'bad_expires', message: 'Некорректная дата окончания' })
-      model.shareExpiresAt = new Date(time).toISOString()
+      nextExpiresAt = new Date(time).toISOString()
     }
   }
-  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'password')) {
-    const raw = req.body.password
+  let nextPasswordSalt = model.sharePasswordSalt || null
+  let nextPasswordHash = model.sharePasswordHash || null
+  if (hasPassword) {
+    const raw = body.password
     if (raw === null || raw === '') {
-      model.sharePasswordSalt = null
-      model.sharePasswordHash = null
+      nextPasswordSalt = null
+      nextPasswordHash = null
     } else {
       const password = String(raw)
       if (password.length < 4) return res.status(400).json({ error: 'bad_password', message: 'Пароль на ссылку минимум 4 символа' })
@@ -2254,17 +2325,20 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
         return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто меняете пароль ссылки. Попробуйте позже.' })
       }
       const { salt, hash } = await hashPassword(password)
-      model.sharePasswordSalt = salt
-      model.sharePasswordHash = hash
+      nextPasswordSalt = salt
+      nextPasswordHash = hash
     }
+  }
+  // Применяем изменения только после успешной валидации обоих полей
+  if (hasExpires) model.shareExpiresAt = nextExpiresAt
+  if (hasPassword) {
+    model.sharePasswordSalt = nextPasswordSalt
+    model.sharePasswordHash = nextPasswordHash
   }
   model.updatedAt = new Date().toISOString()
   save()
   // Меняем условия доступа — старые публичные SSE-подключения должны переподключиться и провериться заново
-  if (
-    Object.prototype.hasOwnProperty.call(req.body || {}, 'password')
-    || Object.prototype.hasOwnProperty.call(req.body || {}, 'expiresAt')
-  ) {
+  if (hasPassword || hasExpires) {
     closeModelStreams(model.id)
   }
   res.json({
@@ -2515,6 +2589,9 @@ app.post('/api/public/:token/events', async (req, res) => {
   }
   const visitorId = sanitizeVisitorId(req.body?.visitorId || req.headers['x-visitor-id'])
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
+    return res.status(410).json({ error: 'deleted_for_visitor' })
+  }
   const type = String(req.body?.type || '')
   if (!['download-model', 'download-card', 'measure', 'view', 'no-edits'].includes(type)) {
     return res.status(400).json({ error: 'bad_type' })

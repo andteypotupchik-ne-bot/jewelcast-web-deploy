@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { HashRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { HashRouter, Navigate, Route, Routes, useParams } from 'react-router-dom'
 import { AuthProvider, useAuth } from './AuthContext'
 import Landing from './pages/Landing'
 import Library from './pages/Library'
@@ -49,6 +49,18 @@ function RequireAdmin({ children }) {
   return children
 }
 
+// Смена id/токена в hash-маршруте перемонтирует страницу: сбрасываются пароль ссылки,
+// выбранная деталь, модалки и SSE-подписки предыдущей модели.
+function KeyedModelWorkspace() {
+  const { id } = useParams()
+  return <ModelWorkspace key={id} />
+}
+
+function KeyedPublicViewer() {
+  const { token } = useParams()
+  return <PublicViewer key={token} />
+}
+
 function GlobalShortcuts() {
   useEffect(() => {
     const handleKeyDown = (event) => {
@@ -75,8 +87,8 @@ export default function App() {
         <Routes>
           <Route path="/" element={<RootRoute />} />
           <Route path="/library" element={<RequireAuth><Library /></RequireAuth>} />
-          <Route path="/model/:id" element={<RequireAuth><ModelWorkspace /></RequireAuth>} />
-          <Route path="/v/:token" element={<PublicViewer />} />
+          <Route path="/model/:id" element={<RequireAuth><KeyedModelWorkspace /></RequireAuth>} />
+          <Route path="/v/:token" element={<KeyedPublicViewer />} />
           <Route path="/p/:userId" element={<Portfolio />} />
           <Route path="/reset-password" element={<ResetPassword />} />
           <Route path="/verify-email" element={<VerifyEmail />} />

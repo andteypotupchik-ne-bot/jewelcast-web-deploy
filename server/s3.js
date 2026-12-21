@@ -95,10 +95,13 @@ export async function getS3FileRange(name, start, end) {
   return Buffer.from(await result.Body.transformToByteArray())
 }
 
-export async function presignS3Put(name, expiresIn = 300) {
-  return getSignedUrl(
-    getClient(),
-    new PutObjectCommand({ Bucket: bucket, Key: objectKey(name), ContentType: 'model/stl' }),
-    { expiresIn },
-  )
+export async function presignS3Put(name, expiresIn = 300, contentLength = null) {
+  const input = { Bucket: bucket, Key: objectKey(name), ContentType: 'model/stl' }
+  const options = { expiresIn }
+  if (Number.isInteger(contentLength) && contentLength > 0) {
+    // Подписываем Content-Length: загрузка по URL возможна только с заявленным размером
+    input.ContentLength = contentLength
+    options.signableHeaders = new Set(['content-length', 'content-type'])
+  }
+  return getSignedUrl(getClient(), new PutObjectCommand(input), options)
 }
