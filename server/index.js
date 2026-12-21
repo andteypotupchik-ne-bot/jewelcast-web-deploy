@@ -3008,8 +3008,10 @@ app.post('/api/models/:id/comments', requireUser, (req, res) => {
     resolved: false,
   }
   model.comments.push(comment)
+  model.updatedAt = comment.createdAt
   addEvent(model, null, 'comment', { kind: 'designer' })
   save()
+  broadcastModel(model, { kind: 'comment-added', commentId: comment.id, authorType: 'designer' })
   res.json({ comment: publicComment(comment) })
 })
 
@@ -3028,6 +3030,7 @@ app.patch('/api/models/:id/comments/:commentId', requireUser, (req, res) => {
     comment.reply = raw || null
     comment.repliedAt = raw ? new Date().toISOString() : null
   }
+  model.updatedAt = new Date().toISOString()
   save()
   broadcastModel(model, { kind: 'comment-updated', commentId: comment.id, authorType: 'designer' })
   res.json({ comment: publicComment(comment) })
@@ -3309,8 +3312,10 @@ app.post('/api/public/:token/comments', async (req, res) => {
     repliedAt: null,
   }
   model.comments.push(comment)
+  model.updatedAt = comment.createdAt
   addEvent(model, visitorId, 'comment', { kind: 'client' })
   save()
+  broadcastModel(model, { kind: 'comment-added', commentId: comment.id, authorType: 'client' })
   const owner = db.users.find((item) => item.id === model.ownerId)
   void notifyNewComment({ model, comment, owner, visitorLabel: visitor?.label }).catch((error) => {
     console.error('Comment notification failed:', error.message)

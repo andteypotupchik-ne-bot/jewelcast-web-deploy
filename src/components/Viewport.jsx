@@ -244,6 +244,20 @@ function StudioEnvironment() {
   return null
 }
 
+function RenderSettings({ coarse }) {
+  const gl = useThree((s) => s.gl)
+  useEffect(() => {
+    // Преломление камней (transmission) рендерит сцену в отдельную текстуру каждый кадр;
+    // на телефоне снижаем её разрешение, чтобы вращение и правки не лагали.
+    const previous = gl.transmissionResolutionScale
+    gl.transmissionResolutionScale = coarse ? 0.5 : 0.75
+    return () => {
+      gl.transmissionResolutionScale = previous
+    }
+  }, [gl, coarse])
+  return null
+}
+
 export default function Viewport({
   allowDrop = false,
   annotations = [],
@@ -262,8 +276,12 @@ export default function Viewport({
   const clippingEnabled = useStore((s) => s.clippingEnabled)
   const clippingHeight = useStore((s) => s.clippingHeight)
   const clippingAxis = useStore((s) => s.clippingAxis)
+  const modelStats = useStore((s) => s.modelStats)
   const setModel = useStore((s) => s.setModel)
   const coarse = useCoarsePointer()
+  const polygonCount = Number(modelStats?.polygons) || 0
+  const heavyModel = polygonCount > 60_000 || (Boolean(stonesUrl) && polygonCount > 30_000)
+  const maxDpr = heavyModel ? (coarse ? 1.25 : 1.5) : 2
 
   const [isDragging, setIsDragging] = useState(false)
 
@@ -342,7 +360,8 @@ export default function Viewport({
         camera={{ position: [50, 40, 50], fov: 45 }}
         // Сглаживание краёв (MSAA) включено и на телефоне: без него на металле и тонких
         // элементах видны «лесенки». Рендер demand, поэтому цена MSAA платится только при движении.
-        dpr={[1, 2]}
+        // На тяжёлых моделях (и с камнями) ограничиваем DPR, чтобы не просаживать кадры.
+        dpr={[1, maxDpr]}
         frameloop="demand"
         gl={{
           localClippingEnabled: true,
@@ -359,6 +378,7 @@ export default function Viewport({
         <directionalLight position={[-10, -10, -5]} intensity={1} />
         <directionalLight position={[0, 18, 0]} intensity={0.55} />
         <StudioEnvironment />
+        <RenderSettings coarse={coarse} />
 
         <Center>
           {modelUrl ? (

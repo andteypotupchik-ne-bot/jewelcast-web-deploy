@@ -149,7 +149,14 @@ export default function ModelWorkspace() {
         return
       }
       if (!payload || payload.kind === 'connected') return
-      scheduleRefresh()
+      // Свои действия с правками уже применены локально — не перечитываем тяжёлую
+      // модель целиком из-за эха SSE; чужие изменения и опрос раз в 20 с подстрахуют.
+      const ownCommentChange = (
+        payload.kind === 'comment-added'
+        || payload.kind === 'comment-updated'
+        || payload.kind === 'comment-deleted'
+      ) && payload.authorType === 'designer'
+      if (!ownCommentChange) scheduleRefresh()
       if (payload.kind === 'event' && payload.event) {
         const ev = payload.event
         if (ev.meta?.kind === 'designer') return
@@ -253,15 +260,36 @@ export default function ModelWorkspace() {
     setActiveTool('comment')
   }
 
+  const updateComments = (updater) => {
+    setData((prev) => {
+      if (!prev?.model) return prev
+      const nextComments = updater(prev.model.comments || [])
+      return {
+        ...prev,
+        model: {
+          ...prev.model,
+          comments: nextComments,
+          counts: {
+            ...prev.model.counts,
+            comments: nextComments.filter((comment) => !comment.hidden).length,
+          },
+        },
+      }
+    })
+  }
+
   const saveComment = async ({ text, sketch, point }) => {
     setSavingComment(true)
     try {
       const result = await api.addDesignerComment(model.id, { text, sketch, point, partId: selectedPart })
+      const comment = result?.comment
+      if (comment) {
+        updateComments((comments) => [...comments, comment])
+        setSelectedComment(comment)
+      }
       setCommentOpen(false)
       setCommentPoint(null)
       setActiveTool('select')
-      await load()
-      if (result?.comment) setSelectedComment(result.comment)
       setTab('comments')
       setPanelOpen(true)
       setToast('Правка добавлена — метка стоит на модели')
@@ -275,8 +303,11 @@ export default function ModelWorkspace() {
   const resolveComment = async (comment) => {
     setBusyCommentId(comment.id)
     try {
-      await api.resolveComment(model.id, comment.id, !comment.resolved)
-      await load()
+      const result = await api.resolveComment(model.id, comment.id, !comment.resolved)
+      if (result?.comment) {
+        updateComments((comments) => comments.map((item) => (item.id === comment.id ? result.comment : item)))
+        if (selectedComment?.id === comment.id) setSelectedComment(result.comment)
+      }
       setToast(comment.resolved ? 'Правка возвращена в работу' : 'Правка отмечена решённой')
     } catch (err) {
       setError(err.message || 'Не удалось обновить правку')
@@ -288,8 +319,11 @@ export default function ModelWorkspace() {
   const replyComment = async (comment, reply) => {
     setBusyCommentId(comment.id)
     try {
-      await api.updateComment(model.id, comment.id, { reply })
-      await load()
+      const result = await api.updateComment(model.id, comment.id, { reply })
+      if (result?.comment) {
+        updateComments((comments) => comments.map((item) => (item.id === comment.id ? result.comment : item)))
+        if (selectedComment?.id === comment.id) setSelectedComment(result.comment)
+      }
       setToast(reply ? 'Ответ сохранён' : 'Ответ удалён')
     } catch (err) {
       setError(err.message || 'Не удалось сохранить ответ')
@@ -302,9 +336,11 @@ export default function ModelWorkspace() {
     setBusyCommentId(comment.id)
     try {
       const nextHidden = !comment.hidden
-      await api.updateComment(model.id, comment.id, { hidden: nextHidden })
+      const result = await api.updateComment(model.id, comment.id, { hidden: nextHidden })
+      if (result?.comment) {
+        updateComments((comments) => comments.map((item) => (item.id === comment.id ? result.comment : item)))
+      }
       if (selectedComment?.id === comment.id) setSelectedComment(null)
-      await load()
       setToast(nextHidden ? 'Правка скрыта от клиента' : 'Правка снова видна клиенту')
     } catch (err) {
       setError(err.message || 'Не удалось изменить видимость правки')
@@ -330,9 +366,9 @@ export default function ModelWorkspace() {
     setBusyCommentId(target.id)
     try {
       await api.deleteComment(model.id, target.id)
+      updateComments((comments) => comments.filter((item) => item.id !== target.id))
       if (selectedComment?.id === target.id) setSelectedComment(null)
       setCommentToDelete(null)
-      await load()
       setToast('Правка удалена')
     } catch (err) {
       setError(err.message || 'Не удалось удалить правку')

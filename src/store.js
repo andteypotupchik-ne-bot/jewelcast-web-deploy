@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { MATERIALS, DEFAULT_MATERIAL_ID } from './materials'
 
 export const useStore = create((set) => ({
   modelUrl: null,
@@ -41,17 +42,9 @@ export const useStore = create((set) => ({
       stonesTable: [],
     }),
 
-  materials: [
-    { id: 'ag925', name: 'Серебро 925', density: 10.4, shrinkage: 4.0, color: '#D9DDE3', roughness: 0.18, envMapIntensity: 1.55 },
-    { id: 'au585', name: 'Золото 585', density: 13.5, shrinkage: 3.5, color: '#D4AF37', roughness: 0.2, envMapIntensity: 1.5 },
-    { id: 'au750', name: 'Золото 750', density: 15.5, shrinkage: 3.2, color: '#E5C15A', roughness: 0.17, envMapIntensity: 1.55 },
-    { id: 'au585white', name: 'Белое золото 585', density: 14.0, shrinkage: 3.5, color: '#E7E3DA', roughness: 0.16, envMapIntensity: 1.6 },
-    { id: 'au585rose', name: 'Розовое золото 585', density: 13.2, shrinkage: 3.5, color: '#E0A28F', roughness: 0.18, envMapIntensity: 1.5 },
-    { id: 'pt950', name: 'Платина 950', density: 20.7, shrinkage: 2.5, color: '#E8ECF4', roughness: 0.15, envMapIntensity: 1.65 },
-    { id: 'wax', name: 'Воск (для печати)', density: 1.0, shrinkage: 0.5, color: '#5A9A5A', metalness: 0.05, roughness: 0.78, envMapIntensity: 0.7 },
-  ],
+  materials: MATERIALS,
 
-  activeMaterialId: 'ag925',
+  activeMaterialId: DEFAULT_MATERIAL_ID,
   setActiveMaterial: (id) => set({ activeMaterialId: id }),
 
   viewMode: 'solid',

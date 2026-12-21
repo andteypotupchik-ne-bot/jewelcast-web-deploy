@@ -6,16 +6,23 @@ const HEIGHT = 360
 export default function SketchPad({ value, onChange, disabled = false }) {
   const canvasRef = useRef(null)
   const drawing = useRef(false)
+  const lastPoint = useRef(null)
+  const appliedValue = useRef(undefined)
 
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
+    if (value === appliedValue.current) return
+    appliedValue.current = value
     const ctx = canvas.getContext('2d')
     ctx.fillStyle = '#f7f7f5'
     ctx.fillRect(0, 0, WIDTH, HEIGHT)
     if (value) {
       const image = new Image()
-      image.onload = () => ctx.drawImage(image, 0, 0, WIDTH, HEIGHT)
+      image.onload = () => {
+        if (appliedValue.current !== value) return
+        ctx.drawImage(image, 0, 0, WIDTH, HEIGHT)
+      }
       image.src = value
     }
   }, [value])
@@ -29,39 +36,61 @@ export default function SketchPad({ value, onChange, disabled = false }) {
     }
   }
 
-  const start = (event) => {
-    if (disabled) return
-    event.preventDefault()
-    const ctx = canvasRef.current.getContext('2d')
-    const { x, y } = point(event)
+  const prepare = (ctx) => {
     ctx.strokeStyle = '#111'
     ctx.lineWidth = 3.2
     ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
+  }
+
+  const start = (event) => {
+    if (disabled) return
+    event.preventDefault()
+    const canvas = canvasRef.current
+    const ctx = canvas.getContext('2d')
+    const { x, y } = point(event)
+    prepare(ctx)
     ctx.beginPath()
     ctx.moveTo(x, y)
+    ctx.lineTo(x + 0.01, y)
+    ctx.stroke()
+    lastPoint.current = { x, y }
     drawing.current = true
-    canvasRef.current.setPointerCapture?.(event.pointerId)
+    canvas.setPointerCapture?.(event.pointerId)
   }
 
   const move = (event) => {
-    if (!drawing.current || disabled) return
+    if (!drawing.current || disabled || !lastPoint.current) return
     event.preventDefault()
     const ctx = canvasRef.current.getContext('2d')
-    const { x, y } = point(event)
-    ctx.lineTo(x, y)
+    // Рисуем только новый отрезок, а не весь путь заново: иначе длинный штрих
+    // на каждом pointermove перерисовывается целиком и рисование начинает лагать.
+    const native = event.nativeEvent || event
+    const coalesced = typeof native.getCoalescedEvents === 'function' ? native.getCoalescedEvents() : null
+    const events = coalesced && coalesced.length ? coalesced : [native]
+    prepare(ctx)
+    ctx.beginPath()
+    ctx.moveTo(lastPoint.current.x, lastPoint.current.y)
+    for (const item of events) {
+      const p = point(item)
+      ctx.lineTo(p.x, p.y)
+      lastPoint.current = p
+    }
     ctx.stroke()
   }
 
   const end = (event) => {
     if (!drawing.current) return
     drawing.current = false
+    lastPoint.current = null
     try {
       canvasRef.current.releasePointerCapture?.(event.pointerId)
     } catch {
       /* noop */
     }
-    onChange?.(canvasRef.current.toDataURL('image/jpeg', 0.86))
+    const next = canvasRef.current.toDataURL('image/jpeg', 0.86)
+    appliedValue.current = next
+    onChange?.(next)
   }
 
   const clear = () => {
@@ -69,6 +98,7 @@ export default function SketchPad({ value, onChange, disabled = false }) {
     const ctx = canvas.getContext('2d')
     ctx.fillStyle = '#f7f7f5'
     ctx.fillRect(0, 0, WIDTH, HEIGHT)
+    appliedValue.current = null
     onChange?.(null)
   }
 
@@ -87,6 +117,7 @@ export default function SketchPad({ value, onChange, disabled = false }) {
         onPointerDown={start}
         onPointerMove={move}
         onPointerUp={end}
+        onPointerCancel={end}
         onPointerLeave={end}
         className={`w-full h-auto rounded-lg border border-border touch-none ${disabled ? 'opacity-50' : 'cursor-crosshair'}`}
       />

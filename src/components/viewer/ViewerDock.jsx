@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useStore } from '../../store'
+import { MATERIAL_GROUPS } from '../../materials'
 import {
   RulerIcon, MessageIcon, ScissorsIcon, HomeIcon, ChevronDownIcon, FullscreenIcon, CloseIcon,
 } from '../ui/icons'
@@ -37,6 +38,15 @@ export default function ViewerDock({
   const [materialOpen, setMaterialOpen] = useState(false)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
   const mode = VIEW_MODES.find((m) => m.id === viewMode) || VIEW_MODES[0]
+  const materialGroups = MATERIAL_GROUPS
+    .map((group) => ({ ...group, items: materials.filter((material) => material.group === group.id) }))
+    .filter((group) => group.items.length > 0)
+  const activeMaterialShort = (() => {
+    const name = activeMaterial?.name || ''
+    if (!name) return 'Металл'
+    const fineness = name.match(/\b(\d{3})\b/)?.[1]
+    return fineness ? `${name.split(' ')[0]} ${fineness}` : name.split(' ')[0]
+  })()
 
   const toolClass = (active) =>
     `w-9 h-9 rounded-lg flex items-center justify-center transition-colors ${
@@ -77,21 +87,29 @@ export default function ViewerDock({
         className="fixed inset-0 z-30 cursor-default"
         onClick={() => setMaterialOpen(false)}
       />
-      <div className="brand-glass absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-64 max-w-[calc(100vw-24px)] bg-panel border border-border rounded-xl shadow-2xl overflow-hidden z-40">
-        {materials.map((material) => (
-          <button
-            key={material.id}
-            type="button"
-            onClick={() => { setActiveMaterial(material.id); setMaterialOpen(false) }}
-            className={`w-full text-left px-3 py-2.5 min-h-12 text-xs flex items-center gap-2.5 transition-colors ${
-              material.id === activeMaterialId ? 'bg-panelLight text-white' : 'text-muted hover:text-silver'
-            }`}
-          >
-            <span className="w-3.5 h-3.5 rounded-full shrink-0" style={{ backgroundColor: material.color }} />
-            <span className="flex-1">{material.name}</span>
-            <span className="text-[10px] text-muted">{material.shrinkage}%</span>
-          </button>
-        ))}
+      <div className="brand-glass absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-72 max-w-[calc(100vw-24px)] bg-panel border border-border rounded-xl shadow-2xl overflow-hidden z-40">
+        <div className="max-h-[60vh] desktop:max-h-[420px] overflow-y-auto overscroll-contain py-1">
+          {materialGroups.map((group) => (
+            <div key={group.id}>
+              <div className="px-3 pt-2 pb-1 text-[10px] uppercase tracking-wider text-muted">{group.name}</div>
+              {group.items.map((material) => (
+                <button
+                  key={material.id}
+                  type="button"
+                  title={`${material.name}: плотность ${material.density} г/см³, усадка ${material.shrinkage}%`}
+                  onClick={() => { setActiveMaterial(material.id); setMaterialOpen(false) }}
+                  className={`w-full text-left px-3 py-2.5 min-h-12 text-xs flex items-center gap-2.5 transition-colors ${
+                    material.id === activeMaterialId ? 'bg-panelLight text-white' : 'text-muted hover:text-silver'
+                  }`}
+                >
+                  <span className="w-3.5 h-3.5 rounded-full border border-white/10 shrink-0" style={{ backgroundColor: material.color }} />
+                  <span className="flex-1">{material.name}</span>
+                  <span className="text-[10px] text-muted tabular-nums whitespace-nowrap">{Number(material.shrinkage).toFixed(1)}%</span>
+                </button>
+              ))}
+            </div>
+          ))}
+        </div>
       </div>
     </>
   )
@@ -220,8 +238,8 @@ export default function ViewerDock({
           title={`Материал: ${activeMaterial?.name || ''}`}
           aria-label={`Материал: ${activeMaterial?.name || ''}`}
         >
-          <span className="w-4 h-4 rounded-full border border-white/20" style={{ backgroundColor: activeMaterial?.color }} />
-          <span className={mobileLabel}>{activeMaterial?.name?.split(' ')[0] || 'Металл'}</span>
+          <span className="w-4 h-4 rounded-full border border-white/20 shrink-0" style={{ backgroundColor: activeMaterial?.color }} />
+          <span className={mobileLabel}>{activeMaterialShort}</span>
         </button>
 
         <button type="button" onClick={resetCamera} className={mobileToolClass(false)} title="Сбросить камеру" aria-label="Сбросить камеру">

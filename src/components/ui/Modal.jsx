@@ -73,7 +73,7 @@ export default function Modal({ open, onClose, title, subtitle, children, footer
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-[200] flex items-end desktop:items-center justify-center bg-black/70 backdrop-blur-sm p-0 desktop:p-6">
+    <div className="fixed inset-0 z-[200] flex items-end desktop:items-center justify-center bg-black/70 desktop:backdrop-blur-sm p-0 desktop:p-6">
       <button type="button" aria-label="Закрыть" className="absolute inset-0 cursor-default" onClick={onClose} />
       <div
         ref={dialogRef}

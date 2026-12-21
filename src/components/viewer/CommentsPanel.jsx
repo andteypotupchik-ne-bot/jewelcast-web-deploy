@@ -48,6 +48,7 @@ export default function CommentsPanel({
   })
   const otherCount = allComments.filter((comment) => !comment.hidden && (comment.partId || 'assembly') !== activePartId).length
   const contextLabel = activePartName ? `Деталь: ${activePartName}` : hasParts ? 'Вся сборка' : 'Вся модель'
+  const commentNumbers = new Map(comments.map((comment, index) => [comment.id, index + 1]))
 
   useEffect(() => {
     if (!selectedId) return
@@ -199,7 +200,7 @@ export default function CommentsPanel({
         )}
 
         {visible.map((comment) => {
-          const number = comments.indexOf(comment) + 1
+          const number = commentNumbers.get(comment.id) || 0
           const selected = selectedId === comment.id
           const label = comment.authorType === 'designer'
             ? (isDesigner ? 'Вы' : 'Дизайнер')
