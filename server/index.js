@@ -70,9 +70,14 @@ const ADMIN_SESSION_TTL = Math.min(
 const ADMIN_2FA_REQUIRED = process.env.ADMIN_2FA_REQUIRED === '1' || process.env.ADMIN_2FA_REQUIRED === 'true'
   ? true
   : (process.env.ADMIN_2FA_REQUIRED === '0' || process.env.ADMIN_2FA_REQUIRED === 'false' ? false : isProductionLike)
+const REGISTRATION_2FA_REQUIRED = process.env.REGISTRATION_2FA_REQUIRED === '1' || process.env.REGISTRATION_2FA_REQUIRED === 'true'
+  ? true
+  : (process.env.REGISTRATION_2FA_REQUIRED === '0' || process.env.REGISTRATION_2FA_REQUIRED === 'false' ? false : isProductionLike)
 const TWO_FACTOR_CHALLENGE_TTL_MS = 5 * 60 * 1000
 const TWO_FACTOR_SETUP_TTL_MS = 10 * 60 * 1000
 const TWO_FACTOR_MAX_ATTEMPTS = 5
+const PENDING_REGISTRATION_TTL_MS = 10 * 60 * 1000
+const PENDING_REGISTRATION_MAX_ATTEMPTS = 5
 
 const app = express()
 app.disable('x-powered-by')
@@ -262,6 +267,7 @@ const pendingUploads = new Map()
 const uploadLocks = new Set()
 const stonesLocks = new Set()
 const twoFactorChallenges = new Map()
+const pendingRegistrations = new Map()
 const DUMMY_PASSWORD_SALT = '00000000000000000000000000000000'
 const DUMMY_PASSWORD_HASH = crypto.scryptSync('dummy-password', DUMMY_PASSWORD_SALT, 64).toString('hex')
 
@@ -669,6 +675,38 @@ function pruneTwoFactorChallenges(now = Date.now()) {
     if (oldest === undefined) break
     twoFactorChallenges.delete(oldest)
   }
+}
+
+function prunePendingRegistrations(now = Date.now()) {
+  for (const [key, pending] of pendingRegistrations) {
+    if (!pending || pending.expiresAt <= now) pendingRegistrations.delete(key)
+  }
+  while (pendingRegistrations.size >= 1000) {
+    const oldest = pendingRegistrations.keys().next().value
+    if (oldest === undefined) break
+    pendingRegistrations.delete(oldest)
+  }
+}
+
+function createPendingRegistration({ email, name, salt, passwordHash }) {
+  prunePendingRegistrations()
+  for (const [key, pending] of pendingRegistrations) {
+    if (pending?.email === email) pendingRegistrations.delete(key)
+  }
+  const token = crypto.randomBytes(32).toString('hex')
+  const code = generateEmailOtp()
+  const now = Date.now()
+  pendingRegistrations.set(hashToken(token), {
+    email,
+    name,
+    salt,
+    passwordHash,
+    codeHash: hashToken(`register-2fa:${token}:${code}`),
+    createdAt: now,
+    expiresAt: now + PENDING_REGISTRATION_TTL_MS,
+    attempts: 0,
+  })
+  return { token, code }
 }
 
 function createTwoFactorChallenge(userId, options = {}) {
@@ -1368,6 +1406,25 @@ async function sendPasswordResetEmail(user, rawToken) {
   }
 }
 
+async function sendRegistrationCodeEmail({ email, name, code }) {
+  const minutes = Math.max(1, Math.round(PENDING_REGISTRATION_TTL_MS / 60000))
+  const text = `Здравствуйте, ${name}!\n\nКод для завершения регистрации в JewelCast: ${code}\n\nОн также подтверждает email и включает обязательную двухфакторную аутентификацию по коду на почту. Код действует ${minutes} мин. Если вы не регистрировались, просто проигнорируйте письмо.`
+  await sendEmail({
+    to: email,
+    subject: 'JewelCast — подтверждение регистрации',
+    text,
+    html: buildEmailHtml({
+      title: 'Подтверждение регистрации',
+      paragraphs: [
+        `Здравствуйте, ${name}!`,
+        'Введите этот код, чтобы завершить регистрацию. Он подтверждает email и включает обязательную двухфакторную аутентификацию по коду на почту.',
+        `Код подтверждения: ${code}`,
+        `Код действует ${minutes} мин.`,
+      ],
+    }),
+  })
+}
+
 async function sendTwoFactorCodeEmail(user, code, purpose = 'login') {
   const isLogin = purpose === 'login'
   const minutes = Math.max(1, Math.round((isLogin ? TWO_FACTOR_CHALLENGE_TTL_MS : TWO_FACTOR_SETUP_TTL_MS) / 60000))
@@ -1432,6 +1489,25 @@ app.post('/api/auth/register', async (req, res) => {
   if (db.users.some((u) => u.email === email)) {
     return res.status(409).json({ error: 'email_taken', message: 'Такой email уже зарегистрирован' })
   }
+  if (REGISTRATION_2FA_REQUIRED) {
+    if (!canDeliverEmail()) {
+      return res.status(503).json({ error: 'email_not_configured', message: 'Регистрация временно недоступна: отправка писем не настроена' })
+    }
+    const pending = createPendingRegistration({ email, name, salt, passwordHash: hash })
+    try {
+      await sendRegistrationCodeEmail({ email, name, code: pending.code })
+    } catch (error) {
+      pendingRegistrations.delete(hashToken(pending.token))
+      console.error('Не удалось отправить код регистрации:', error.message)
+      return res.status(503).json({ error: 'email_send_failed', message: 'Не удалось отправить код на email. Попробуйте позже.' })
+    }
+    return res.json({
+      registrationVerificationRequired: true,
+      pendingToken: pending.token,
+      email,
+      expiresIn: Math.floor(PENDING_REGISTRATION_TTL_MS / 1000),
+    })
+  }
   const verify = createEmailToken()
   const user = {
     id: crypto.randomUUID(),
@@ -1453,6 +1529,54 @@ app.post('/api/auth/register', async (req, res) => {
   setSessionCookie(res, token)
   save()
   if (canDeliverEmail()) void sendVerificationEmail(user, verify.raw)
+  res.json({ user: publicUser(user) })
+})
+
+app.post('/api/auth/register/verify', (req, res) => {
+  if (!checkRateLimit(`register-verify:${req.ip}`, 30, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  const rawToken = String(req.body?.pendingToken || '').trim()
+  const key = /^[a-f0-9]{64}$/.test(rawToken) ? hashToken(rawToken) : ''
+  const pending = key ? pendingRegistrations.get(key) : null
+  if (!pending || pending.expiresAt <= Date.now()) {
+    if (key) pendingRegistrations.delete(key)
+    return res.status(401).json({ error: 'challenge_expired', message: 'Код истёк — зарегистрируйтесь заново' })
+  }
+  const code = String(req.body?.code || '').replace(/\s+/g, '')
+  const valid = /^\d{6}$/.test(code) && safeSecretEqual(pending.codeHash, hashToken(`register-2fa:${rawToken}:${code}`))
+  if (!valid) {
+    pending.attempts += 1
+    if (pending.attempts >= PENDING_REGISTRATION_MAX_ATTEMPTS) {
+      pendingRegistrations.delete(key)
+      return res.status(429).json({ error: 'too_many_attempts', message: 'Слишком много попыток. Зарегистрируйтесь заново.' })
+    }
+    return res.status(401).json({ error: 'bad_two_factor_code', message: 'Неверный код из письма' })
+  }
+  if (db.users.some((u) => u.email === pending.email)) {
+    pendingRegistrations.delete(key)
+    return res.status(409).json({ error: 'email_taken', message: 'Такой email уже зарегистрирован' })
+  }
+  pendingRegistrations.delete(key)
+  const user = {
+    id: crypto.randomUUID(),
+    email: pending.email,
+    name: pending.name,
+    avatar: null,
+    portfolio: '',
+    portfolioLink: '',
+    salt: pending.salt,
+    passwordHash: pending.passwordHash,
+    emailVerified: true,
+    notifyEmail: true,
+    twoFactorMethod: 'email',
+    twoFactorEnabledAt: new Date().toISOString(),
+    createdAt: new Date().toISOString(),
+  }
+  db.users.push(user)
+  const token = createSession(user.id, { twoFactor: true })
+  setSessionCookie(res, token)
+  save()
   res.json({ user: publicUser(user) })
 })
 

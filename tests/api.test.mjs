@@ -1720,6 +1720,74 @@ test('email 2FA: enable by email code, login without authenticator app and disab
   assert.equal(afterDisable.data.error, 'two_factor_setup_required')
 })
 
+test('registration requires email 2FA confirmation and creates protected account', async (t) => {
+  const server = await startServer({
+    REGISTRATION_2FA_REQUIRED: '1',
+    ADMIN_EMAILS: 'reg-2fa@example.test',
+    ADMIN_2FA_REQUIRED: '1',
+  })
+  t.after(() => server.stop())
+  const { base } = server
+  const email = 'reg-2fa@example.test'
+  const password = 'reg-2fa-pass-123'
+  const client = createClient(base)
+
+  const register = await client.request('/api/auth/register', {
+    method: 'POST',
+    json: { email, name: 'Reg 2FA', password },
+  })
+  assert.equal(register.status, 200)
+  assert.equal(register.data.registrationVerificationRequired, true)
+  assert.match(register.data.pendingToken, /^[a-f0-9]{64}$/)
+  assert.equal(register.data.user, undefined)
+  assert.equal((await client.request('/api/me')).data.user, null)
+
+  let code = ''
+  const deadline = Date.now() + 3000
+  while (Date.now() < deadline && !code) {
+    const chunks = String(server.logs()).split('[email:dev] ')
+    for (const chunk of chunks.reverse()) {
+      if (!chunk.includes(`to=${email} `) || !chunk.includes('подтверждение регистрации')) continue
+      const match = chunk.match(/Код для завершения регистрации в JewelCast: (\d{6})/)
+      if (match) { code = match[1]; break }
+    }
+    if (!code) await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  assert.match(code, /^\d{6}$/)
+
+  const wrong = await client.request('/api/auth/register/verify', {
+    method: 'POST',
+    json: { pendingToken: register.data.pendingToken, code: '000000' },
+  })
+  assert.equal(wrong.status, 401)
+  assert.equal(wrong.data.error, 'bad_two_factor_code')
+
+  const verified = await client.request('/api/auth/register/verify', {
+    method: 'POST',
+    json: { pendingToken: register.data.pendingToken, code },
+  })
+  assert.equal(verified.status, 200)
+  assert.equal(verified.data.user.email, email)
+  assert.equal(verified.data.user.emailVerified, true)
+  assert.equal(verified.data.user.twoFactorEnabled, true)
+  assert.equal(verified.data.user.isOwner, true)
+  assert.deepEqual(await client.request('/api/me/2fa').then((r) => r.data), { enabled: true, method: 'email', recoveryCodesLeft: 0 })
+  assert.equal((await client.request('/api/admin/overview')).status, 200)
+
+  const reuse = await client.request('/api/auth/register/verify', {
+    method: 'POST',
+    json: { pendingToken: register.data.pendingToken, code },
+  })
+  assert.equal(reuse.status, 401)
+  assert.equal(reuse.data.error, 'challenge_expired')
+
+  assert.equal((await client.request('/api/auth/logout', { method: 'POST' })).status, 200)
+  const login = await client.request('/api/auth/login', { method: 'POST', json: { email, password } })
+  assert.equal(login.status, 200)
+  assert.equal(login.data.twoFactorRequired, true)
+  assert.equal(login.data.method, 'email')
+})
+
 test('share link download prohibition: settings, public meta, 403 on download/events, live SSE and restore', async (t) => {
   const server = await startServer({})
   t.after(() => server.stop())

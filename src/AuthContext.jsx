@@ -32,8 +32,15 @@ export function AuthProvider({ children }) {
 
   const register = useCallback(async (payload) => {
     const data = await api.register(payload)
+    if (data?.registrationVerificationRequired) return data
     setUser(data.user)
     return data.user
+  }, [])
+
+  const verifyRegistration = useCallback(async ({ pendingToken, code }) => {
+    const data = await api.verifyRegistration({ pendingToken, code })
+    setUser(data.user)
+    return data
   }, [])
 
   const logout = useCallback(async () => {
@@ -60,8 +67,8 @@ export function AuthProvider({ children }) {
   }, [])
 
   const value = useMemo(
-    () => ({ user, loading: user === undefined, login, verifyTwoFactor, register, logout, refresh, updateProfile }),
-    [user, login, verifyTwoFactor, register, logout, refresh, updateProfile],
+    () => ({ user, loading: user === undefined, login, verifyTwoFactor, register, verifyRegistration, logout, refresh, updateProfile }),
+    [user, login, verifyTwoFactor, register, verifyRegistration, logout, refresh, updateProfile],
   )
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }

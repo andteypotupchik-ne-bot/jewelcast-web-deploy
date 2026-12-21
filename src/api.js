@@ -102,6 +102,7 @@ export const api = {
   unlinkTelegram: () => request('/api/me/telegram/unlink', { method: 'POST' }),
   testTelegram: () => request('/api/me/telegram/test', { method: 'POST' }),
   register: (payload) => request('/api/auth/register', { method: 'POST', body: payload }),
+  verifyRegistration: (payload) => request('/api/auth/register/verify', { method: 'POST', body: payload }),
   login: (payload) => request('/api/auth/login', { method: 'POST', body: payload }),
   verifyTwoFactor: (payload) => request('/api/auth/2fa', { method: 'POST', body: payload }),
   logout: () => request('/api/auth/logout', { method: 'POST' }),

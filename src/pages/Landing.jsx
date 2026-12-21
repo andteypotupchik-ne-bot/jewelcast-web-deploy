@@ -14,7 +14,7 @@ const bullets = [
 ]
 
 export default function Landing() {
-  const { user, loading, login, verifyTwoFactor, register } = useAuth()
+  const { user, loading, login, verifyTwoFactor, register, refresh } = useAuth()
   const navigate = useNavigate()
   const [mode, setMode] = useState(() => {
     try {
@@ -27,6 +27,7 @@ export default function Landing() {
   })
   const [form, setForm] = useState({ name: '', email: '', password: '' })
   const [twoFactorChallenge, setTwoFactorChallenge] = useState(null)
+  const [registrationChallenge, setRegistrationChallenge] = useState(null)
   const [twoFactorCode, setTwoFactorCode] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -60,12 +61,29 @@ export default function Landing() {
   }
   if (user) return <Navigate to="/library" replace />
 
+  const verificationChallenge = registrationChallenge || twoFactorChallenge
+  const isEmailVerification = Boolean(registrationChallenge) || twoFactorChallenge?.method === 'email'
+  const isRegistrationVerification = Boolean(registrationChallenge)
+
   const submit = async (event) => {
     event.preventDefault()
     setError('')
     setNotice('')
     setBusy(true)
     try {
+      if (registrationChallenge) {
+        const code = twoFactorCode.trim()
+        if (!/^\d{6}$/.test(code)) {
+          setError('Введите 6-значный код из письма')
+          return
+        }
+        await api.verifyRegistration({ pendingToken: registrationChallenge.pendingToken, code })
+        setRegistrationChallenge(null)
+        setTwoFactorCode('')
+        await refresh()
+        navigate('/library', { replace: true })
+        return
+      }
       if (twoFactorChallenge) {
         const code = twoFactorCode.trim()
         if (!code) {
@@ -100,12 +118,19 @@ export default function Landing() {
           return
         }
       } else {
-        await register(form)
+        const result = await register(form)
+        if (result?.registrationVerificationRequired) {
+          setRegistrationChallenge(result)
+          setTwoFactorCode('')
+          setNotice('')
+          return
+        }
       }
       navigate('/library', { replace: true })
     } catch (err) {
       if (err?.data?.error === 'challenge_expired' || err?.data?.error === 'too_many_attempts') {
         setTwoFactorChallenge(null)
+        setRegistrationChallenge(null)
         setTwoFactorCode('')
       }
       setError(err.message || 'Не получилось. Попробуйте ещё раз.')
@@ -116,8 +141,10 @@ export default function Landing() {
 
   const resetTwoFactor = () => {
     setTwoFactorChallenge(null)
+    setRegistrationChallenge(null)
     setTwoFactorCode('')
     setError('')
+    setNotice('')
   }
 
   const openForgot = () => {
@@ -173,7 +200,7 @@ export default function Landing() {
               <div className="grid grid-cols-2 text-sm font-semibold">
                 <button
                   type="button"
-                  disabled={Boolean(twoFactorChallenge)}
+                  disabled={Boolean(verificationChallenge)}
                   onClick={() => { setMode('login'); setError(''); setNotice('') }}
                   className={`py-3.5 transition-colors disabled:opacity-50 ${mode === 'login' ? 'brand-tab-active bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
                 >
@@ -181,7 +208,7 @@ export default function Landing() {
                 </button>
                 <button
                   type="button"
-                  disabled={Boolean(twoFactorChallenge)}
+                  disabled={Boolean(verificationChallenge)}
                   onClick={() => { setMode('register'); setError(''); setNotice('') }}
                   className={`py-3.5 transition-colors disabled:opacity-50 ${mode === 'register' ? 'brand-tab-active bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
                 >
@@ -190,12 +217,16 @@ export default function Landing() {
               </div>
 
               <form onSubmit={submit} className="p-6 space-y-4">
-                {twoFactorChallenge ? (
+                {verificationChallenge ? (
                   <>
                     <div className="text-center">
-                      <div className="text-sm font-semibold text-white">Подтверждение входа</div>
+                      <div className="text-sm font-semibold text-white">
+                        {isRegistrationVerification ? 'Подтверждение регистрации' : 'Подтверждение входа'}
+                      </div>
                       <p className="text-xs text-muted mt-1.5 leading-relaxed">
-                        {twoFactorChallenge.method === 'email' ? (
+                        {isRegistrationVerification ? (
+                          <>Мы отправили 6-значный код на <span className="text-silver break-all">{registrationChallenge.email || form.email}</span>. Введите его, чтобы завершить регистрацию и включить обязательную 2FA по коду на email.</>
+                        ) : isEmailVerification ? (
                           <>Код подтверждения отправлен на <span className="text-silver break-all">{form.email}</span>. Введите 6 цифр из письма.</>
                         ) : (
                           <>Введите 6-значный код из приложения-аутентификатора или один из резервных кодов для{' '}
@@ -205,17 +236,17 @@ export default function Landing() {
                     </div>
                     <label className="block">
                       <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">
-                        {twoFactorChallenge.method === 'email' ? 'Код из письма' : 'Код подтверждения'}
+                        {isEmailVerification ? 'Код из письма' : 'Код подтверждения'}
                       </span>
                       <input
                         value={twoFactorCode}
                         onChange={(event) => setTwoFactorCode(event.target.value)}
-                        placeholder={twoFactorChallenge.method === 'email' ? '6 цифр' : '123456 или резервный код'}
-                        inputMode={twoFactorChallenge.method === 'email' ? 'numeric' : 'text'}
+                        placeholder={isEmailVerification ? '6 цифр' : '123456 или резервный код'}
+                        inputMode={isEmailVerification ? 'numeric' : 'text'}
                         autoComplete="one-time-code"
-                        autoCapitalize={twoFactorChallenge.method === 'email' ? 'off' : 'characters'}
+                        autoCapitalize={isEmailVerification ? 'off' : 'characters'}
                         spellCheck={false}
-                        maxLength={twoFactorChallenge.method === 'email' ? 6 : 32}
+                        maxLength={isEmailVerification ? 6 : 32}
                         autoFocus
                         className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition tracking-[0.08em]"
                       />
@@ -292,17 +323,17 @@ export default function Landing() {
                   className="w-full h-11 rounded-lg bg-silver text-bg font-semibold text-sm hover:opacity-90 transition disabled:opacity-50 flex items-center justify-center gap-2"
                 >
                   {busy && <Spinner className="w-4 h-4" />}
-                  {twoFactorChallenge ? 'Подтвердить код' : mode === 'forgot' ? 'Отправить ссылку' : mode === 'login' ? 'Войти в кабинет' : 'Создать кабинет дизайнера'}
+                  {verificationChallenge ? 'Подтвердить код' : mode === 'forgot' ? 'Отправить ссылку' : mode === 'login' ? 'Войти в кабинет' : 'Создать кабинет дизайнера'}
                 </button>
 
-                {twoFactorChallenge ? (
+                {verificationChallenge ? (
                   <button
                     type="button"
                     onClick={resetTwoFactor}
                     disabled={busy}
                     className="w-full min-h-11 desktop:min-h-6 rounded-lg text-xs text-muted hover:text-silver transition-colors inline-flex items-center justify-center disabled:opacity-40"
                   >
-                    ← Назад ко входу
+                    ← {isRegistrationVerification ? 'Назад к регистрации' : 'Назад ко входу'}
                   </button>
                 ) : mode === 'forgot' && (
                   <button
@@ -314,7 +345,7 @@ export default function Landing() {
                   </button>
                 )}
 
-                {mode === 'register' && !twoFactorChallenge && (
+                {mode === 'register' && !verificationChallenge && (
                   <p className="text-[11px] text-muted leading-relaxed">
                     Создавая аккаунт, вы принимаете{' '}
                     <a href="#/terms" className="text-silver/80 hover:text-silver underline underline-offset-2">условия использования</a>
@@ -323,7 +354,7 @@ export default function Landing() {
                   </p>
                 )}
 
-                {!twoFactorChallenge && (
+                {!verificationChallenge && (
                 <div className="flex items-center justify-between gap-3">
                   <p className="text-[11px] text-muted leading-relaxed">
                     Клиенту регистрация не нужна — он получает ссылку на просмотр и скачивание.
