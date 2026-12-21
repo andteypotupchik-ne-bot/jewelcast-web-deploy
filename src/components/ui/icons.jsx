@@ -153,3 +153,9 @@ export const FullscreenIcon = (props) => (
     <path d="M8 21H3v-5" /><path d="M3 21l6-6" /><path d="M16 21h5v-5" /><path d="M21 21l-6-6" />
   </svg>
 )
+export const DiamondIcon = (props) => (
+  <svg {...base} {...props}>
+    <path d="M6 4h12l3 5-9 11L3 9l3-5Z" />
+    <path d="M3 9h18" /><path d="m9 4-3 5 6 11 6-11-3-5" />
+  </svg>
+)

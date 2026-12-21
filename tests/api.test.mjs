@@ -589,6 +589,63 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(upload3.status, 409)
     assert.equal(upload3.data.error, 'too_many_models')
 
+    // Камни: отдельный STL, таблица вручную, не меняет геометрию/основной файл
+    const uploadsDir = path.join(server.dataDir, 'uploads')
+    const stoneFiles = () => fs.readdirSync(uploadsDir).filter((name) => name.startsWith(`${modelId}-stones-`))
+    const mainBytes = tinyBinaryStl()
+    const stonesA = tinyBinaryStl()
+    stonesA[84] = 0x11
+    const stonesB = tinyBinaryStl()
+    stonesB[84] = 0x22
+    const firstStones = await owner.request(`/api/models/${modelId}/stones`, {
+      method: 'POST',
+      json: { fileName: 'stones-a.stl', dataBase64: stonesA.toString('base64') },
+    })
+    assert.equal(firstStones.status, 200)
+    assert.equal(firstStones.data.model.stones.fileName, 'stones-a.stl')
+    assert.equal(firstStones.data.model.stones.size, stonesA.length)
+    assert.equal(firstStones.data.model.stats.volume, 1)
+    assert.equal(stoneFiles().length, 1)
+    const ownerStonesFile = await fetch(`${base}/api/models/${modelId}/stones`, { headers: { Cookie: owner.cookie } })
+    assert.equal(ownerStonesFile.status, 200)
+    assert.deepEqual(Buffer.from(await ownerStonesFile.arrayBuffer()), stonesA)
+    const replaceStones = await owner.request(`/api/models/${modelId}/stones`, {
+      method: 'POST',
+      json: { fileName: 'stones-b.stl', dataBase64: stonesB.toString('base64') },
+    })
+    assert.equal(replaceStones.status, 200)
+    assert.equal(replaceStones.data.model.stones.fileName, 'stones-b.stl')
+    assert.equal(stoneFiles().length, 1)
+    const badStones = await owner.request(`/api/models/${modelId}/stones`, {
+      method: 'POST',
+      json: { fileName: 'bad.stl', dataBase64: Buffer.from('not an stl file at all').toString('base64') },
+    })
+    assert.equal(badStones.status, 400)
+    assert.equal(badStones.data.error, 'bad_file')
+    assert.equal(stoneFiles().length, 1)
+    const tablePatch = await owner.request(`/api/models/${modelId}`, {
+      method: 'PATCH',
+      json: {
+        stonesTable: [
+          { size: '1.2 мм', count: '4' },
+          { size: '', count: '' },
+          { size: '2.0\u0000 мм', count: '2' },
+          { label: 'ignored' },
+        ],
+      },
+    })
+    assert.equal(tablePatch.status, 200)
+    assert.deepEqual(tablePatch.data.model.stonesTable, [
+      { size: '1.2 мм', count: '4' },
+      { size: '2.0 мм', count: '2' },
+    ])
+    const badTable = await owner.request(`/api/models/${modelId}`, {
+      method: 'PATCH',
+      json: { stonesTable: 'oops' },
+    })
+    assert.equal(badTable.status, 400)
+    assert.equal(badTable.data.error, 'bad_stones_table')
+
     const share = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
     assert.equal(share.status, 200)
     shareToken = share.data.token
@@ -599,6 +656,32 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     const metaBody = await meta.json()
     assert.equal(metaBody.model.name, 'QA Кольцо')
     assert.equal(metaBody.model.shareToken, undefined)
+    assert.equal(metaBody.model.hasStones, true)
+    assert.equal(metaBody.model.stones.fileName, 'stones-b.stl')
+    assert.deepEqual(metaBody.model.stonesTable, [
+      { size: '1.2 мм', count: '4' },
+      { size: '2.0 мм', count: '2' },
+    ])
+    assert.equal(metaBody.model.stats.volume, 1)
+    const publicStones = await fetch(`${base}/api/public/${shareToken}/stones`)
+    assert.equal(publicStones.status, 200)
+    assert.equal(publicStones.headers.get('content-type'), 'model/stl')
+    assert.deepEqual(Buffer.from(await publicStones.arrayBuffer()), stonesB)
+    const mainModelFile = await fetch(`${base}/api/models/${modelId}/model`, { headers: { Cookie: owner.cookie } })
+    assert.equal(mainModelFile.status, 200)
+    assert.deepEqual(Buffer.from(await mainModelFile.arrayBuffer()), mainBytes)
+
+    const deletedStones = await owner.request(`/api/models/${modelId}/stones`, { method: 'DELETE' })
+    assert.equal(deletedStones.status, 200)
+    assert.equal(deletedStones.data.model.stones, null)
+    assert.equal(stoneFiles().length, 0)
+    assert.equal((await fetch(`${base}/api/public/${shareToken}/stones`)).status, 404)
+    const finalStones = await owner.request(`/api/models/${modelId}/stones`, {
+      method: 'POST',
+      json: { fileName: 'stones-final.stl', dataBase64: stonesA.toString('base64') },
+    })
+    assert.equal(finalStones.status, 200)
+    assert.equal(stoneFiles().length, 1)
 
     // Публичный SSE и SSE владельца модели
     const publicStream = await openSSE(`${base}/api/public/${shareToken}/stream`, { 'x-visitor-id': VISITOR_A })
@@ -821,10 +904,14 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
 
   await t.test('deleting a model removes its uploaded files', async () => {
     const storedFile = path.join(server.dataDir, 'uploads', `${modelId}.stl`)
+    const stonesBefore = fs.readdirSync(path.join(server.dataDir, 'uploads')).filter((name) => name.startsWith(`${modelId}-stones-`))
     assert.equal(fs.existsSync(storedFile), true)
+    assert.equal(stonesBefore.length, 1)
     const deleted = await owner.request(`/api/models/${modelId}`, { method: 'DELETE' })
     assert.equal(deleted.status, 200)
     assert.equal(fs.existsSync(storedFile), false)
+    const stonesAfter = fs.readdirSync(path.join(server.dataDir, 'uploads')).filter((name) => name.startsWith(`${modelId}-stones-`))
+    assert.equal(stonesAfter.length, 0)
     const missing = await owner.request(`/api/models/${modelId}`)
     assert.equal(missing.status, 404)
   })

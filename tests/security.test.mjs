@@ -5,6 +5,7 @@ import {
   sanitizeImageDataUrl,
   sanitizeHttpUrl,
   safeThumbnail,
+  sanitizeStonesTable,
   decodeBase64Strict,
   looksLikeStl,
   looksLikeStlPrefix,
@@ -56,6 +57,23 @@ test('thumbnail guard allows only local paths and raster data URLs', () => {
   assert.equal(safeThumbnail('javascript:alert(1)'), null)
   assert.equal(safeThumbnail('data:image/svg+xml;base64,PHN2Zz4='), null)
   assert.ok(safeThumbnail('data:image/png;base64,iVBORw0KGgo='))
+})
+
+test('stones table sanitizer trims cells, strips control chars and caps rows', () => {
+  assert.deepEqual(sanitizeStonesTable(null), [])
+  assert.deepEqual(sanitizeStonesTable('bad'), [])
+  assert.deepEqual(sanitizeStonesTable([
+    { size: '  1.2\tмм  ', count: ' 4 ' },
+    { size: '', count: '' },
+    { size: 'x\u0000y', count: 2 },
+    { size: 'z'.repeat(80), count: '1'.repeat(40) },
+  ]), [
+    { size: '1.2 мм', count: '4' },
+    { size: 'xy', count: '2' },
+    { size: 'z'.repeat(40), count: '1'.repeat(20) },
+  ])
+  const many = Array.from({ length: 40 }, (_, i) => ({ size: `${i}`, count: '1' }))
+  assert.equal(sanitizeStonesTable(many).length, 30)
 })
 
 test('strict base64 decoder enforces format and size', () => {

@@ -87,6 +87,8 @@ function newDemoModel(user, buffer) {
     meshCheck: { ...DEMO_MESH },
     smoothing: true,
     parts: [],
+    stones: null,
+    stonesTable: [],
     thumbnail: '/demo-thumb.png',
     shareToken: DEMO_SHARE_TOKEN,
     shareRevokedAt: null,
@@ -129,6 +131,8 @@ export async function seedDemo() {
     if (!model.meshCheck) model.meshCheck = { ...DEMO_MESH }
     model.smoothing = true
     model.parts = []
+    model.stones = null
+    model.stonesTable = []
     if (!model.thumbnail) model.thumbnail = '/demo-thumb.png'
     model.shareToken = DEMO_SHARE_TOKEN
     model.shareRevokedAt = null

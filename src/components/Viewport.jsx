@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback } from 'react'
+import { Suspense, useState, useMemo, useEffect, useCallback } from 'react'
 import { Canvas, useThree, useLoader } from '@react-three/fiber'
 import { OrbitControls, Center, Html, GizmoHelper, GizmoViewport } from '@react-three/drei'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
@@ -174,6 +174,7 @@ export default function Viewport({
   onUserInteract = null,
 }) {
   const modelUrl = useStore((s) => s.modelUrl)
+  const stonesUrl = useStore((s) => s.stonesUrl)
   const viewMode = useStore((s) => s.viewMode)
   const activeTool = useStore((s) => s.activeTool)
   const measurements = useStore((s) => s.measurements)
@@ -282,6 +283,7 @@ export default function Viewport({
           {modelUrl ? (
             <ModelViewer
               url={modelUrl}
+              stonesUrl={stonesUrl}
               viewMode={viewMode}
               activeTool={activeTool}
               clippingEnabled={clippingEnabled}
@@ -390,6 +392,7 @@ function useOrbitLimits(radius, coarse) {
 
 function ModelViewer({
   url,
+  stonesUrl = null,
   viewMode,
   activeTool,
   clippingEnabled,
@@ -417,6 +420,15 @@ function ModelViewer({
     isValid ? geometry : null,
     isValid ? `${url}:${geometry.uuid}` : null,
   )
+
+  const mainCenter = useMemo(() => {
+    const center = new THREE.Vector3()
+    if (!geometry?.attributes?.position?.count) return center
+    geometry.computeBoundingBox()
+    const bb = geometry.boundingBox
+    if (bb) center.set((bb.min.x + bb.max.x) / 2, (bb.min.y + bb.max.y) / 2, (bb.min.z + bb.max.z) / 2)
+    return center
+  }, [geometry])
 
   const markerRadius = useMemo(() => {
     if (!centered?.boundingBox) return 0.25
@@ -507,6 +519,18 @@ function ModelViewer({
         )}
       </group>
 
+      {stonesUrl && (
+        <Suspense fallback={null}>
+          <StonesModel
+            url={stonesUrl}
+            center={mainCenter}
+            viewMode={viewMode}
+            clippingEnabled={clippingEnabled}
+            clipPlane={clipPlane}
+          />
+        </Suspense>
+      )}
+
       {measureStart && (
         <mesh position={measureStart}>
           <sphereGeometry args={[0.08, 16, 16]} />
@@ -562,6 +586,74 @@ function ModelViewer({
         )
       })}
     </group>
+  )
+}
+
+function StonesModel({ url, center, viewMode, clippingEnabled, clipPlane }) {
+  const source = useLoader(STLLoader, url)
+  const geometry = useMemo(() => {
+    if (!source?.attributes?.position?.count) return null
+    const g = source.index ? source.toNonIndexed() : source.clone()
+    if (center) g.translate(-center.x, -center.y, -center.z)
+    // Камни не сглаживаем: удаляем любые прежние нормали и считаем плоские по граням
+    g.deleteAttribute('normal')
+    g.computeVertexNormals()
+    g.computeBoundingBox()
+    g.computeBoundingSphere()
+    return g
+  }, [source, center])
+
+  useEffect(() => () => geometry?.dispose?.(), [geometry])
+
+  if (!geometry) return null
+  const clipProps = clippingEnabled ? { clippingPlanes: [clipPlane], clipShadows: true } : {}
+
+  if (viewMode === 'wireframe') {
+    return (
+      <mesh geometry={geometry} renderOrder={3}>
+        <meshBasicMaterial color="#d8f1ff" wireframe {...clipProps} />
+      </mesh>
+    )
+  }
+  if (viewMode === 'xray') {
+    return (
+      <mesh geometry={geometry} renderOrder={3}>
+        <meshPhysicalMaterial
+          color="#e4f7ff"
+          transparent
+          opacity={0.36}
+          metalness={0}
+          roughness={0.04}
+          ior={2.2}
+          flatShading
+          side={THREE.DoubleSide}
+          depthWrite={false}
+          {...clipProps}
+        />
+      </mesh>
+    )
+  }
+  return (
+    <mesh geometry={geometry} renderOrder={3}>
+      <meshPhysicalMaterial
+        color="#ffffff"
+        metalness={0}
+        roughness={0}
+        ior={2.42}
+        specularIntensity={1}
+        clearcoat={1}
+        clearcoatRoughness={0}
+        envMapIntensity={3.4}
+        transmission={1}
+        thickness={1.6}
+        dispersion={4}
+        attenuationColor="#d3ecff"
+        attenuationDistance={3}
+        flatShading
+        side={THREE.DoubleSide}
+        {...clipProps}
+      />
+    </mesh>
   )
 }
 

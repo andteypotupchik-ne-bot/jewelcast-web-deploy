@@ -8,6 +8,7 @@ import Viewport from '../components/Viewport'
 import Logo from '../components/ui/Logo'
 import Modal from '../components/ui/Modal'
 import ShareModal from '../components/ShareModal'
+import StonesModal from '../components/StonesModal'
 import DownloadModal from '../components/viewer/DownloadModal'
 import CommentModal from '../components/viewer/CommentModal'
 import CommentsPanel from '../components/viewer/CommentsPanel'
@@ -19,7 +20,7 @@ import { Badge, Spinner } from '../components/ui/Bits'
 import { downloadSTL, shrinkFactor } from '../utils'
 import {
   ArrowLeftIcon, LinkIcon, DownloadIcon, TrashIcon, MessageIcon, EyeIcon, ChartIcon,
-  CloseIcon, RulerIcon, HomeIcon, CheckIcon, MoreIcon,
+  CloseIcon, RulerIcon, HomeIcon, CheckIcon, MoreIcon, DiamondIcon,
 } from '../components/ui/icons'
 
 const TABS = [
@@ -35,6 +36,7 @@ export default function ModelWorkspace() {
   const demoReadOnly = Boolean(user?.isDemo)
   const setModel = useStore((s) => s.setModel)
   const clearModel = useStore((s) => s.clearModel)
+  const setStonesTable = useStore((s) => s.setStonesTable)
   const clearMeasurements = useStore((s) => s.clearMeasurements)
   const setActiveTool = useStore((s) => s.setActiveTool)
   const setIsExporting = useStore((s) => s.setIsExporting)
@@ -54,6 +56,7 @@ export default function ModelWorkspace() {
   const [panelOpen, setPanelOpen] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
   const [share, setShare] = useState({ open: false, token: '' })
+  const [stonesOpen, setStonesOpen] = useState(false)
   const [download, setDownload] = useState({ open: false, kind: 'model' })
   const [downloading, setDownloading] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
@@ -68,6 +71,9 @@ export default function ModelWorkspace() {
 
   const model = data?.model
   const parts = model?.parts || []
+  const stonesFileUrl = model?.stones
+    ? `/api/models/${model.id}/stones?v=${encodeURIComponent(model.stones.createdAt || model.stones.size || '')}`
+    : null
   const activePart = selectedPart === 'assembly' ? null : parts.find((part) => part.id === selectedPart) || null
   const activeStats = activePart?.stats || model?.stats
   const activeMesh = activePart?.meshCheck || model?.meshCheck
@@ -90,11 +96,12 @@ export default function ModelWorkspace() {
     try {
       const result = await api.getModel(id)
       setData(result)
+      setStonesTable(result?.model?.stonesTable || [])
       setError('')
     } catch (err) {
       setError(err.message || 'Не удалось открыть модель')
     }
-  }, [id])
+  }, [id, setStonesTable])
 
   useEffect(() => {
     setData(null)
@@ -187,6 +194,8 @@ export default function ModelWorkspace() {
         fileName: part?.fileName || model.fileName || model.name,
         ownerName: model.ownerName || '',
         partsCount: (model.parts || []).length,
+        stonesUrl: part ? null : stonesFileUrl,
+        stonesTable: model.stonesTable || [],
       },
     )
     return () => {
@@ -197,7 +206,7 @@ export default function ModelWorkspace() {
       setClippingEnabled(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model?.id, selectedPart])
+  }, [model?.id, selectedPart, stonesFileUrl])
 
   const annotations = activeComments
   const unresolvedCount = annotations.filter((comment) => !comment.resolved && !comment.hidden).length
@@ -426,6 +435,17 @@ export default function ModelWorkspace() {
             <span className="inline-flex items-center gap-1"><DownloadIcon className="w-3.5 h-3.5" />{model.counts.downloads}</span>
             <span className="inline-flex items-center gap-1"><MessageIcon className="w-3.5 h-3.5" />{model.counts.comments}</span>
           </div>
+          {!demoReadOnly && (
+            <button
+              type="button"
+              onClick={() => setStonesOpen(true)}
+              title="Импортировать камни и таблица размеров"
+              className="h-10 px-3 rounded-xl border border-sky-400/40 text-sky-200 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-sky-400/10 transition"
+            >
+              <DiamondIcon className="w-4 h-4" />
+              Камни
+            </button>
+          )}
           <button
             type="button"
             onClick={openShare}
@@ -532,6 +552,15 @@ export default function ModelWorkspace() {
                   </button>
                   {!demoReadOnly && (
                     <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => { setMoreOpen(false); setStonesOpen(true) }}
+                        className={menuItem}
+                      >
+                        <DiamondIcon className="w-4 h-4 shrink-0 text-sky-200" />
+                        <span className="flex-1">Импортировать камни</span>
+                      </button>
                       <div className="my-1.5 h-px bg-border" />
                       <button
                         type="button"
@@ -590,6 +619,7 @@ export default function ModelWorkspace() {
                 onTogglePortfolio={demoReadOnly ? undefined : togglePortfolio}
                 onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                 onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
+                onImportStones={demoReadOnly ? undefined : () => setStonesOpen(true)}
               />
             )}
             {tab === 'comments' && (
@@ -665,6 +695,7 @@ export default function ModelWorkspace() {
                   onTogglePortfolio={demoReadOnly ? undefined : togglePortfolio}
                   onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                   onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
+                  onImportStones={demoReadOnly ? undefined : () => { setPanelOpen(false); setStonesOpen(true) }}
                 />
               )}
               {tab === 'comments' && (
@@ -692,6 +723,13 @@ export default function ModelWorkspace() {
           </div>
         </div>
       )}
+
+      <StonesModal
+        open={stonesOpen}
+        onClose={() => setStonesOpen(false)}
+        model={model}
+        onChanged={() => load()}
+      />
 
       <ShareModal
         open={share.open}

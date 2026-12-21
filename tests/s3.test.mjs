@@ -290,6 +290,49 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
   assert.equal(directPartFile.status, 200)
   assert.deepEqual(Buffer.from(await directPartFile.arrayBuffer()), stl)
 
+  // Прямая загрузка STL камней в S3 и замена камней
+  const stonesPresign1 = await client.request(`/api/models/${directModel.id}/stones/presign`, {
+    method: 'POST',
+    json: { fileName: 'stones-1.stl', size: stl.length },
+  })
+  assert.equal(stonesPresign1.status, 200)
+  const stonesPut1 = await fetch(stonesPresign1.data.uploadUrl, {
+    method: stonesPresign1.data.method,
+    headers: stonesPresign1.data.headers,
+    body: stl,
+  })
+  assert.equal(stonesPut1.status, 200)
+  const stonesUpload1 = await client.request(`/api/models/${directModel.id}/stones`, {
+    method: 'POST',
+    json: { fileName: 'stones-1.stl', directKey: stonesPresign1.data.key },
+  })
+  assert.equal(stonesUpload1.status, 200)
+  assert.equal(stonesUpload1.data.model.stones.fileName, 'stones-1.stl')
+  assert.equal(fake.objects.has(`uploads/${stonesPresign1.data.key}`), true)
+  const stonesDownload = await fetch(`${base}/api/models/${directModel.id}/stones`, {
+    headers: { Cookie: client.cookie },
+  })
+  assert.equal(stonesDownload.status, 200)
+  assert.deepEqual(Buffer.from(await stonesDownload.arrayBuffer()), stl)
+
+  const stonesPresign2 = await client.request(`/api/models/${directModel.id}/stones/presign`, {
+    method: 'POST',
+    json: { fileName: 'stones-2.stl', size: stl.length },
+  })
+  assert.equal(stonesPresign2.status, 200)
+  await fetch(stonesPresign2.data.uploadUrl, {
+    method: stonesPresign2.data.method,
+    headers: stonesPresign2.data.headers,
+    body: stl,
+  })
+  const stonesUpload2 = await client.request(`/api/models/${directModel.id}/stones`, {
+    method: 'POST',
+    json: { fileName: 'stones-2.stl', directKey: stonesPresign2.data.key },
+  })
+  assert.equal(stonesUpload2.status, 200)
+  assert.equal(fake.objects.has(`uploads/${stonesPresign2.data.key}`), true)
+  assert.equal(fake.objects.has(`uploads/${stonesPresign1.data.key}`), false)
+
   const badDirectKey = await client.request('/api/models', {
     method: 'POST',
     json: { name: 'Чужой ключ', fileName: 'bad.stl', directKey: 'other-user-00000000-0000-0000-0000-000000000000.stl' },
@@ -301,6 +344,7 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
   assert.equal(deleteDirect.status, 200)
   assert.equal(fake.objects.has(`uploads/${presigned.key}`), false)
   assert.equal(fake.objects.has(`uploads/${partPresign.data.key}`), false)
+  assert.equal(fake.objects.has(`uploads/${stonesPresign2.data.key}`), false)
 
   // Бэкап локального режима в S3 через scripts/backup-db.mjs --s3
   const backupOut = path.join(dataDir, 'backup-run')

@@ -8,7 +8,7 @@ import { initPostgres, isPgReady, pgConfigured, closePool, pingPostgres } from '
 import { createAdminRouter } from './admin.js'
 import { getPreviewToken } from './preview.js'
 import { saveUploadFile, ensureLocalFile, deleteUploadFile, getFileStorageBackend } from './files.js'
-import { sanitizeVisitorId, sanitizeImageDataUrl, sanitizeHttpUrl, safeThumbnail, decodeBase64Strict, looksLikeStl, looksLikeStlPrefix } from './validation.js'
+import { sanitizeVisitorId, sanitizeImageDataUrl, sanitizeHttpUrl, safeThumbnail, sanitizeStonesTable, decodeBase64Strict, looksLikeStl, looksLikeStlPrefix } from './validation.js'
 import { isS3Configured, headS3File, getS3FileRange, presignS3Put } from './s3.js'
 import {
   initTelegram,
@@ -54,6 +54,7 @@ const DIRECT_UPLOAD_TTL_MS = Math.max(60_000, envNumber('DIRECT_UPLOAD_TTL_SEC',
 const MAX_PENDING_UPLOAD_BYTES = Math.floor(envNumber('MAX_PENDING_UPLOAD_MB', 250) * 1024 * 1024)
 const MAX_PENDING_UPLOADS = Math.floor(envNumber('MAX_PENDING_UPLOADS', 64))
 const MAX_SESSIONS_PER_USER = Math.max(1, Math.floor(envNumber('MAX_SESSIONS_PER_USER', 50)))
+const MAX_STONES_BYTES = Math.floor(envNumber('MAX_STONES_MB', 100) * 1024 * 1024)
 
 const app = express()
 app.disable('x-powered-by')
@@ -224,9 +225,12 @@ app.use((req, res, next) => {
 const jsonSmall = express.json({ limit: '4mb' })
 // В production с S3/R2 браузер грузит STL напрямую; большой base64-JSON оставляем только для локального фолбэка
 const jsonUpload = express.json({ limit: isS3Configured() ? '12mb' : '280mb' })
+const jsonStones = express.json({ limit: isS3Configured() ? '12mb' : '180mb' })
 app.use((req, res, next) => {
-  // Большой JSON принимаем только у авторизованной загрузки модели (после requireUser)
-  if (req.method === 'POST' && req.path.replace(/\/+$/, '') === '/api/models') return next()
+  // Большой JSON принимаем только у авторизованных загрузок модели и STL камней (после requireUser)
+  const normalized = req.path.replace(/\/+$/, '').toLowerCase()
+  if (req.method === 'POST' && normalized === '/api/models') return next()
+  if (req.method === 'POST' && /^\/api\/models\/[^/]+\/stones$/.test(normalized)) return next()
   return jsonSmall(req, res, next)
 })
 
@@ -754,6 +758,14 @@ function publicModel(model, user) {
     commentsCount: (model.comments || []).filter((comment) => !comment.hidden).length,
     counts: modelCounts(model),
     smoothing: model.smoothing !== false,
+    stones: model.stones
+      ? {
+          fileName: model.stones.fileName,
+          size: model.stones.size,
+          createdAt: model.stones.createdAt,
+        }
+      : null,
+    stonesTable: sanitizeStonesTable(model.stonesTable),
     partsCount: (model.parts || []).length,
     parts: (model.parts || []).map((part) => ({
       id: part.id,
@@ -835,13 +847,28 @@ function trackPendingUpload(userId, key, size) {
 }
 
 function modelReferencesDirectKey(key) {
-  return db.models.some((model) => model.storedName === key || (model.parts || []).some((part) => part.storedName === key))
+  return db.models.some((model) => (
+    model.storedName === key
+    || (model.parts || []).some((part) => part.storedName === key)
+    || model.stones?.storedName === key
+  ))
+}
+
+function modelStoredFiles(model) {
+  return [
+    model?.storedName,
+    ...(model?.parts || []).map((part) => part.storedName),
+    model?.stones?.storedName,
+  ].filter(Boolean)
 }
 
 function userStorageUsage(userId) {
   const active = db.models.filter((model) => model.ownerId === userId && !model.deletedAt)
   const usedBytes = active.reduce(
-    (sum, model) => sum + (Number(model.size) || 0) + (model.parts || []).reduce((partSum, part) => partSum + (Number(part.size) || 0), 0),
+    (sum, model) => sum
+      + (Number(model.size) || 0)
+      + (model.parts || []).reduce((partSum, part) => partSum + (Number(part.size) || 0), 0)
+      + (Number(model.stones?.size) || 0),
     0,
   )
   return { activeCount: active.length, usedBytes }
@@ -875,9 +902,7 @@ async function purgeExpiredDeletedModels() {
   if (expired.length === 0) return 0
   db.models = db.models.filter((model) => !expired.includes(model))
   save()
-  const files = expired
-    .flatMap((model) => [model.storedName, ...(model.parts || []).map((part) => part.storedName)])
-    .filter(Boolean)
+  const files = expired.flatMap((model) => modelStoredFiles(model))
   const results = await Promise.allSettled(files.map((name) => deleteUploadFile(name)))
   for (const result of results) {
     if (result.status === 'rejected') console.error('Не удалось удалить файл удалённой модели:', result.reason?.message || result.reason)
@@ -1441,12 +1466,17 @@ app.get('/api/me/export', requireUser, (req, res) => {
       meshCheck: model.meshCheck,
       smoothing: model.smoothing !== false,
       portfolioVisible: Boolean(model.portfolioVisible),
+      stones: model.stones
+        ? { fileName: model.stones.fileName, size: model.stones.size, createdAt: model.stones.createdAt }
+        : null,
+      stonesTable: sanitizeStonesTable(model.stonesTable),
       createdAt: model.createdAt,
       updatedAt: model.updatedAt,
       deletedAt: model.deletedAt || null,
       share: {
         token: model.shareToken || null,
         revokedAt: model.shareRevokedAt || null,
+        finishedAt: model.shareFinishedAt || null,
         expiresAt: model.shareExpiresAt || null,
         hasPassword: Boolean(model.sharePasswordHash),
       },
@@ -1504,9 +1534,7 @@ app.delete('/api/me', requireUser, async (req, res) => {
   }
   const userId = req.user.id
   const owned = db.models.filter((m) => m.ownerId === userId)
-  const files = owned
-    .flatMap((m) => [m.storedName, ...(m.parts || []).map((part) => part.storedName)])
-    .filter(Boolean)
+  const files = owned.flatMap((m) => modelStoredFiles(m))
   db.models = db.models.filter((m) => m.ownerId !== userId)
   db.users = db.users.filter((u) => u.id !== userId)
   for (const [token, session] of Object.entries(db.sessions)) {
@@ -1706,7 +1734,10 @@ async function createModel(req, res) {
     return res.status(409).json({ error: 'too_many_models', message: `Достигнут лимит моделей (макс. ${MAX_MODELS_PER_USER})` })
   }
   const usedBytes = activeModels.reduce(
-    (sum, m) => sum + (Number(m.size) || 0) + (m.parts || []).reduce((partSum, p) => partSum + (Number(p.size) || 0), 0),
+    (sum, m) => sum
+      + (Number(m.size) || 0)
+      + (m.parts || []).reduce((partSum, p) => partSum + (Number(p.size) || 0), 0)
+      + (Number(m.stones?.size) || 0),
     0,
   )
   const cleanName = String(name || fileName || 'Без названия').trim().slice(0, 160) || 'Без названия'
@@ -1892,6 +1923,8 @@ async function createModel(req, res) {
     },
     smoothing: smoothing !== false,
     parts: savedParts,
+    stones: null,
+    stonesTable: [],
     thumbnail: sanitizeImageDataUrl(thumbnail, MAX_THUMBNAIL_LENGTH),
     portfolioVisible: req.body?.portfolioVisible === true,
     portfolioToken: crypto.randomBytes(20).toString('hex'),
@@ -1952,6 +1985,13 @@ app.patch('/api/models/:id', requireUser, (req, res) => {
     model.portfolioVisible = req.body.portfolioVisible
     if (model.portfolioVisible && !model.portfolioToken) model.portfolioToken = crypto.randomBytes(20).toString('hex')
   }
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'stonesTable')) {
+    const rawTable = req.body.stonesTable
+    if (rawTable !== null && !Array.isArray(rawTable)) {
+      return res.status(400).json({ error: 'bad_stones_table', message: 'Таблица камней должна быть списком строк' })
+    }
+    model.stonesTable = sanitizeStonesTable(rawTable || [])
+  }
   model.updatedAt = new Date().toISOString()
   save()
   broadcastModel(model, { kind: 'model-updated' })
@@ -1971,7 +2011,7 @@ app.delete('/api/models/:id', requireUser, async (req, res) => {
   if (!model) return res.status(404).json({ error: 'not_found' })
   model.deletedAt = new Date().toISOString()
   model.shareRevokedAt = model.shareRevokedAt || model.deletedAt
-  const storedFiles = [model.storedName, ...(model.parts || []).map((part) => part.storedName)].filter(Boolean)
+  const storedFiles = modelStoredFiles(model)
   save()
   closeModelStreams(model.id)
   closeStreamSet(ownerModelStreams, model.id)
@@ -1992,6 +2032,185 @@ app.get('/api/models/:id/model', requireUser, async (req, res) => {
   res.setHeader('Content-Type', 'model/stl')
   res.setHeader('Content-Disposition', contentDisposition(resolved.fileName, true))
   res.sendFile(localFile)
+})
+
+app.get('/api/models/:id/stones', requireUser, async (req, res) => {
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found' })
+  if (!model.stones?.storedName) return res.status(404).json({ error: 'stones_not_found', message: 'Камни не загружены' })
+  const localFile = await ensureLocalFile(model.stones.storedName)
+  if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл камней не найден' })
+  res.setHeader('Content-Type', 'model/stl')
+  res.setHeader('Content-Disposition', contentDisposition(model.stones.fileName || 'stones.stl', true))
+  res.sendFile(localFile)
+})
+
+app.post('/api/models/:id/stones/presign', requireUser, async (req, res) => {
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found' })
+  if (!isS3Configured()) {
+    return res.status(409).json({ error: 'direct_upload_unavailable', message: 'Прямая загрузка недоступна: S3/R2 не настроен' })
+  }
+  if (!checkRateLimit(`stones-presign:${req.user.id}`, 120, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок. Попробуйте позже.' })
+  }
+  const size = Number(req.body?.size)
+  if (!Number.isFinite(size) || size <= 0) {
+    return res.status(400).json({ error: 'bad_file', message: 'Некорректный размер файла' })
+  }
+  if (size > MAX_STONES_BYTES) {
+    return res.status(413).json({ error: 'too_large', message: `Файл камней слишком большой (макс. ${Math.round(MAX_STONES_BYTES / (1024 * 1024))} МБ)` })
+  }
+  const { usedBytes } = userStorageUsage(req.user.id)
+  const usedWithoutOld = Math.max(0, usedBytes - (Number(model.stones?.size) || 0))
+  if (usedWithoutOld >= MAX_USER_STORAGE_BYTES) {
+    return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище. Удалите старые модели.' })
+  }
+  const pending = pendingUploadStats(req.user.id)
+  if (pending.count >= MAX_PENDING_UPLOADS || pending.bytes + size > MAX_PENDING_UPLOAD_BYTES) {
+    return res.status(429).json({
+      error: 'too_many_pending_uploads',
+      message: 'Слишком много незавершённых загрузок. Дождитесь их окончания или попробуйте позже.',
+    })
+  }
+  if (usedWithoutOld + pending.bytes + size > MAX_USER_STORAGE_BYTES) {
+    return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище. Удалите старые модели.' })
+  }
+  const key = `${directKeyPrefix(req.user.id)}-${crypto.randomUUID()}.stl`
+  try {
+    const uploadUrl = await presignS3Put(key, 300)
+    trackPendingUpload(req.user.id, key, size)
+    res.json({
+      key,
+      uploadUrl,
+      method: 'PUT',
+      headers: { 'Content-Type': 'model/stl' },
+      expiresIn: 300,
+    })
+  } catch (error) {
+    console.error('Не удалось подготовить presigned URL для камней:', error.message)
+    res.status(502).json({ error: 'storage_unavailable', message: 'Не удалось подготовить загрузку в хранилище' })
+  }
+})
+
+app.post('/api/models/:id/stones', requireUser, jsonStones, async (req, res) => {
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found' })
+  if (!checkRateLimit(`stones-upload:${req.user.id}`, 60, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок камней. Попробуйте позже.' })
+  }
+  const { fileName, dataBase64, directKey } = req.body || {}
+  const cleanFileName = String(fileName || 'stones.stl').replace(/[\\/:*?"<>|]/g, '_').slice(0, 200) || 'stones.stl'
+  const directMode = typeof directKey === 'string' && directKey.length > 0
+  let storedName = null
+  let size = 0
+  let committed = false
+  const cleanupNew = async () => {
+    if (!storedName) return
+    const target = storedName
+    storedName = null
+    if (directMode) await discardPendingUpload(target)
+    else {
+      try {
+        await deleteUploadFile(target)
+      } catch (error) {
+        console.error('Не удалось удалить файл камней:', error.message)
+      }
+    }
+  }
+  try {
+    if (directMode) {
+      if (!isS3Configured()) {
+        return res.status(400).json({ error: 'direct_upload_unavailable', message: 'Прямая загрузка недоступна: S3/R2 не настроен' })
+      }
+      const key = String(directKey)
+      if (!isValidDirectKey(req.user.id, key)) {
+        return res.status(400).json({ error: 'bad_key', message: 'Некорректный ключ загруженного файла' })
+      }
+      if (modelReferencesDirectKey(key)) {
+        return res.status(400).json({ error: 'bad_key', message: 'Этот файл уже используется другой моделью' })
+      }
+      storedName = key
+      const info = await inspectDirectStl(key)
+      if (info.error === 'missing') {
+        await cleanupNew()
+        return res.status(400).json({ error: 'upload_not_found', message: 'Загруженный файл не найден в хранилище' })
+      }
+      if (info.error === 'too_large' || info.error === 'bad_file') {
+        await cleanupNew()
+        return res.status(400).json({ error: 'bad_file', message: 'Файл камней не похож на STL' })
+      }
+      if (info.size > MAX_STONES_BYTES) {
+        await cleanupNew()
+        return res.status(413).json({ error: 'too_large', message: 'Файл камней слишком большой' })
+      }
+      size = info.size
+    } else {
+      const decoded = decodeBase64Strict(dataBase64, MAX_STONES_BYTES)
+      if (decoded.error === 'too_large') {
+        return res.status(413).json({ error: 'too_large', message: 'Файл камней слишком большой' })
+      }
+      if (!decoded.buffer || !looksLikeStl(decoded.buffer)) {
+        return res.status(400).json({ error: 'bad_file', message: 'Файл камней не похож на STL' })
+      }
+      storedName = `${model.id}-stones-${crypto.randomUUID()}.stl`
+      size = decoded.buffer.length
+      await saveUploadFile(storedName, decoded.buffer)
+    }
+    const { usedBytes } = userStorageUsage(req.user.id)
+    const usedWithoutOld = Math.max(0, usedBytes - (Number(model.stones?.size) || 0))
+    if (usedWithoutOld + size > MAX_USER_STORAGE_BYTES) {
+      await cleanupNew()
+      const limitMb = Math.round(MAX_USER_STORAGE_BYTES / (1024 * 1024))
+      return res.status(413).json({
+        error: 'storage_quota',
+        message: `Недостаточно места в хранилище (лимит ${limitMb} МБ на аккаунт). Удалите старые модели.`,
+      })
+    }
+    const oldStoredName = model.stones?.storedName || null
+    model.stones = {
+      storedName,
+      fileName: cleanFileName,
+      size,
+      createdAt: new Date().toISOString(),
+    }
+    model.updatedAt = new Date().toISOString()
+    if (directMode) forgetPendingUpload(storedName)
+    save()
+    committed = true
+    if (oldStoredName && oldStoredName !== model.stones.storedName) {
+      try {
+        await deleteUploadFile(oldStoredName)
+      } catch (error) {
+        console.error('Не удалось удалить старый файл камней:', error.message)
+      }
+    }
+    broadcastModel(model, { kind: 'model-updated' })
+    res.json({ ok: true, model: publicModel(model, req.user) })
+  } catch (error) {
+    console.error('Не удалось сохранить камни:', error.message)
+    if (!committed) await cleanupNew()
+    if (!res.headersSent) res.status(500).json({ error: 'server_error', message: 'Не удалось сохранить файл камней' })
+  }
+})
+
+app.delete('/api/models/:id/stones', requireUser, async (req, res) => {
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found' })
+  if (!model.stones) return res.status(404).json({ error: 'no_stones', message: 'Камни не загружены' })
+  const storedName = model.stones.storedName
+  model.stones = null
+  model.updatedAt = new Date().toISOString()
+  save()
+  broadcastModel(model, { kind: 'model-updated' })
+  if (storedName) {
+    try {
+      await deleteUploadFile(storedName)
+    } catch (error) {
+      console.error('Не удалось удалить файл камней:', error.message)
+    }
+  }
+  res.json({ ok: true, model: publicModel(model, req.user) })
 })
 
 app.post('/api/models/:id/share', requireUser, (req, res) => {
@@ -2175,6 +2394,11 @@ app.get('/api/public/:token', async (req, res) => {
         ownerName: model.ownerName,
         ownerId: portfolioView ? model.ownerId : undefined,
         smoothing: model.smoothing !== false,
+        hasStones: Boolean(model.stones),
+        stones: model.stones
+          ? { fileName: model.stones.fileName, size: model.stones.size, createdAt: model.stones.createdAt }
+          : null,
+        stonesTable: sanitizeStonesTable(model.stonesTable),
         fileUrl: `/api/public/${req.params.token}/model`,
         parts: (model.parts || []).map((part) => ({
           id: part.id,
@@ -2215,6 +2439,11 @@ app.get('/api/public/:token', async (req, res) => {
       createdAt: model.createdAt,
       ownerName: model.ownerName,
       smoothing: model.smoothing !== false,
+      hasStones: Boolean(model.stones),
+      stones: model.stones
+        ? { fileName: model.stones.fileName, size: model.stones.size, createdAt: model.stones.createdAt }
+        : null,
+      stonesTable: sanitizeStonesTable(model.stonesTable),
       fileUrl: `/api/public/${model.shareToken}/model`,
       parts: (model.parts || []).map((part) => ({
         id: part.id,
@@ -2258,6 +2487,21 @@ app.get('/api/public/:token/model', async (req, res) => {
   } else if (req.query.download === '1') {
     res.setHeader('Content-Disposition', contentDisposition(resolved.fileName, false))
   }
+  res.sendFile(localFile)
+})
+
+app.get('/api/public/:token/stones', async (req, res) => {
+  const model = findModelByToken(req.params.token)
+  if (!(await checkPublicAccess(req, res, model))) return
+  if (!checkRateLimit(`public-stones:${req.ip}`, 600, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
+  if (!model.stones?.storedName) {
+    return res.status(404).json({ error: 'stones_not_found', message: 'Камни не загружены' })
+  }
+  const localFile = await ensureLocalFile(model.stones.storedName)
+  if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл камней не найден' })
+  res.setHeader('Content-Type', 'model/stl')
   res.sendFile(localFile)
 })
 

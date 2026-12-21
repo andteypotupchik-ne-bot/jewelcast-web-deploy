@@ -63,6 +63,32 @@ export function safeThumbnail(value) {
   return sanitizeImageDataUrl(value)
 }
 
+function cleanTableCell(value, maxLength) {
+  let out = ''
+  for (const ch of String(value ?? '')) {
+    const code = ch.codePointAt(0)
+    if (code === 9 || code === 10 || code === 13) out += ' '
+    else if (code < 32 || code === 127) continue
+    else out += ch
+    if (out.length >= maxLength) break
+  }
+  return out.replace(/\s+/g, ' ').trim()
+}
+
+export function sanitizeStonesTable(value, maxRows = 30) {
+  if (!Array.isArray(value)) return []
+  const rows = []
+  for (const item of value) {
+    if (rows.length >= maxRows) break
+    if (!item || typeof item !== 'object') continue
+    const size = cleanTableCell(item.size, 40)
+    const count = cleanTableCell(item.count, 20)
+    if (!size && !count) continue
+    rows.push({ size, count })
+  }
+  return rows
+}
+
 export function decodeBase64Strict(value, maxBytes) {
   if (typeof value !== 'string') return { error: 'bad_file' }
   const clean = value.trim()

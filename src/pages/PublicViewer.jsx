@@ -102,6 +102,7 @@ export default function PublicViewer() {
   const { token } = useParams()
   const setModel = useStore((s) => s.setModel)
   const clearModel = useStore((s) => s.clearModel)
+  const setStonesTable = useStore((s) => s.setStonesTable)
   const clearMeasurements = useStore((s) => s.clearMeasurements)
   const setActiveTool = useStore((s) => s.setActiveTool)
   const setIsExporting = useStore((s) => s.setIsExporting)
@@ -158,6 +159,9 @@ export default function PublicViewer() {
   const canFinish = !readOnlyView && !demoLink
   const model = meta?.model
   const parts = model?.parts || []
+  const stonesFileUrl = model?.stones
+    ? `/api/public/${token}/stones?v=${encodeURIComponent(model.stones.createdAt || model.stones.size || '')}`
+    : null
   const activePart = selectedPart === 'assembly' ? null : parts.find((part) => part.id === selectedPart) || null
   const activeStats = activePart?.stats || model?.stats
   const activeMesh = activePart?.meshCheck || model?.meshCheck
@@ -188,6 +192,7 @@ export default function PublicViewer() {
       }
       setMeta(result)
       setComments(result.model.comments || [])
+      setStonesTable(result.model.stonesTable || [])
       setError('')
       setPasswordError('')
       setState('ready')
@@ -205,7 +210,7 @@ export default function PublicViewer() {
       setError(err.message || 'Ссылка недействительна')
       setState(err.status === 404 ? 'missing' : 'error')
     }
-  }, [token, password])
+  }, [token, password, setStonesTable])
 
   useEffect(() => {
     setState('loading')
@@ -217,8 +222,9 @@ export default function PublicViewer() {
     setPasswordError('')
     setFinishOpen(false)
     setFinishing(false)
+    setStonesTable([])
     load()
-  }, [load, token])
+  }, [load, token, setStonesTable])
 
   const unlockLink = (event) => {
     event.preventDefault()
@@ -264,6 +270,8 @@ export default function PublicViewer() {
             fileName: part?.fileName || model.fileName || model.name,
             ownerName: model.ownerName || '',
             partsCount: (model.parts || []).length,
+            stonesUrl: part ? null : stonesFileUrl,
+            stonesTable: model.stonesTable || [],
           },
         )
       } catch {
@@ -281,7 +289,7 @@ export default function PublicViewer() {
       setClippingEnabled(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model?.fileUrl, selectedPart, token, password])
+  }, [model?.fileUrl, selectedPart, token, password, stonesFileUrl])
 
   useEffect(() => {
     if (state !== 'ready' || !model?.fileUrl || readOnlyView) return

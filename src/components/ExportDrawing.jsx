@@ -372,8 +372,80 @@ function drawMetricTile(ctx, x, y, w, h, opts, theme) {
   ctx.restore()
 }
 
+function drawStonesBox(ctx, { x, y, w, h, rows }, theme) {
+  fillRoundRect(ctx, x, y, w, h, 20, theme.tileBg, theme.noteBorder, 2)
+  const x0 = x + 28
+  const x1 = x + w - 28
+  const countW = 170
+  const sizeW = x1 - x0 - countW
+  ctx.save()
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'alphabetic'
+  setFont(ctx, 'bold', 23)
+  ctx.fillStyle = theme.muted
+  drawSpacedText(ctx, 'КАМНИ', x0, y + 48, 1.4)
+
+  ctx.textBaseline = 'middle'
+  setFont(ctx, 'bold', 19)
+  ctx.fillStyle = theme.muted
+  ctx.textAlign = 'left'
+  ctx.fillText('РАЗМЕР', x0, y + 78)
+  ctx.textAlign = 'right'
+  ctx.fillText('КОЛ-ВО', x1, y + 78)
+
+  ctx.strokeStyle = theme.grid
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.moveTo(x0, y + 96)
+  ctx.lineTo(x1, y + 96)
+  ctx.stroke()
+
+  const visible = rows.length <= 5 ? rows : rows.slice(0, 4)
+  const rowH = 40
+  visible.forEach((row, index) => {
+    const cy = y + 96 + rowH * index + rowH / 2
+    if (index > 0) {
+      ctx.strokeStyle = theme.grid
+      ctx.lineWidth = 1.5
+      ctx.beginPath()
+      ctx.moveTo(x0, cy - rowH / 2)
+      ctx.lineTo(x1, cy - rowH / 2)
+      ctx.stroke()
+    }
+    const sizeFitted = fitText(ctx, row.size || '—', sizeW, '600', 27, 17)
+    setFont(ctx, '600', sizeFitted.size)
+    ctx.fillStyle = theme.ink
+    ctx.textAlign = 'left'
+    ctx.fillText(sizeFitted.text, x0, cy)
+
+    const countFitted = fitText(ctx, row.count || '—', countW, 'bold', 27, 17)
+    setFont(ctx, 'bold', countFitted.size)
+    ctx.fillStyle = theme.ink
+    ctx.textAlign = 'right'
+    ctx.fillText(countFitted.text, x1, cy)
+  })
+  if (rows.length > 5) {
+    const cy = y + 96 + rowH * 4 + rowH / 2
+    ctx.strokeStyle = theme.grid
+    ctx.lineWidth = 1.5
+    ctx.beginPath()
+    ctx.moveTo(x0, cy - rowH / 2)
+    ctx.lineTo(x1, cy - rowH / 2)
+    ctx.stroke()
+    setFont(ctx, 'normal', 19)
+    ctx.fillStyle = theme.muted
+    ctx.textAlign = 'left'
+    ctx.fillText(`… ещё ${rows.length - 4} строк`, x0, cy)
+  }
+  ctx.restore()
+}
+
 function drawPassportCell(ctx, cell, data, theme) {
   const { stats, weight, material, meshCheck, partsCount, fileName, ownerName, dateStr } = data
+  const stonesTable = Array.isArray(data.stonesTable)
+    ? data.stonesTable.filter((row) => row && (String(row.size || '').trim() || String(row.count || '').trim()))
+    : []
+  const hasStones = stonesTable.length > 0
   const x0 = cell.x + 56
   const x1 = cell.x + cell.w - 56
   const innerW = x1 - x0
@@ -442,8 +514,10 @@ function drawPassportCell(ctx, cell, data, theme) {
 
   const notesH = 252
   const notesTop = y0 + cell.h - 56 - notesH
+  const stonesH = hasStones ? 340 : 0
+  const stonesBoxTop = hasStones ? notesTop - 28 - stonesH : notesTop
   const tableTop = row2Top + row2H + 34
-  const tableBottom = notesTop - 28
+  const tableBottom = hasStones ? stonesBoxTop - 26 : notesTop - 28
   const rowH = (tableBottom - tableTop) / rows.length
   ctx.strokeStyle = theme.grid
   ctx.lineWidth = 2
@@ -492,6 +566,10 @@ function drawPassportCell(ctx, cell, data, theme) {
   ctx.moveTo(x0, tableBottom)
   ctx.lineTo(x1, tableBottom)
   ctx.stroke()
+
+  if (hasStones) {
+    drawStonesBox(ctx, { x: x0, y: stonesBoxTop, w: innerW, h: stonesH, rows: stonesTable }, theme)
+  }
 
   // Примечание внизу боковой колонки
   fillRoundRect(ctx, x0, notesTop, innerW, notesH, 20, theme.tileBg, theme.noteBorder, 2)
@@ -660,6 +738,7 @@ export default function ExportDrawing({ geometry }) {
   const modelFileName = useStore((s) => s.modelFileName)
   const modelOwnerName = useStore((s) => s.modelOwnerName)
   const partsCount = useStore((s) => s.modelPartsCount)
+  const stonesTable = useStore((s) => s.stonesTable)
   const meshCheck = useStore((s) => s.meshCheck)
   const material = useStore((s) => s.materials.find((m) => m.id === s.activeMaterialId))
 
@@ -781,6 +860,7 @@ export default function ExportDrawing({ geometry }) {
         dateStr: new Date().toLocaleDateString('ru-RU'),
         meshCheck,
         partsCount,
+        stonesTable,
         inkSaver: exportInkSaver,
       })
       downloadCanvas(canvas, setIsExporting, modelName, exportFormat)
@@ -800,7 +880,7 @@ export default function ExportDrawing({ geometry }) {
     }
   }, [
     isExporting, geometry, gl, rawStats, material, modelName, modelFileName, modelOwnerName,
-    partsCount, meshCheck, setIsExporting, exportShrink, exportFormat, exportInkSaver, invalidate,
+    partsCount, stonesTable, meshCheck, setIsExporting, exportShrink, exportFormat, exportInkSaver, invalidate,
   ])
 
   return null

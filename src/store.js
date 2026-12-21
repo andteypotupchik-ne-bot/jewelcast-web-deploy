@@ -8,6 +8,9 @@ export const useStore = create((set) => ({
   modelFileName: null,
   modelOwnerName: '',
   modelPartsCount: 0,
+  stonesUrl: null,
+  stonesTable: [],
+  setStonesTable: (stonesTable) => set({ stonesTable: Array.isArray(stonesTable) ? stonesTable : [] }),
   // Для линейки
   measureStart: null,
   setMeasureStart: (p) => set({ measureStart: p }),
@@ -20,6 +23,8 @@ export const useStore = create((set) => ({
       modelFileName: meta.fileName || name,
       modelOwnerName: meta.ownerName || '',
       modelPartsCount: Number.isFinite(Number(meta.partsCount)) ? Number(meta.partsCount) : 0,
+      stonesUrl: meta.stonesUrl || null,
+      stonesTable: Array.isArray(meta.stonesTable) ? meta.stonesTable : [],
       measurements: [],
       measureStart: null,
     }),
@@ -32,6 +37,8 @@ export const useStore = create((set) => ({
       modelFileName: null,
       modelOwnerName: '',
       modelPartsCount: 0,
+      stonesUrl: null,
+      stonesTable: [],
     }),
 
   materials: [

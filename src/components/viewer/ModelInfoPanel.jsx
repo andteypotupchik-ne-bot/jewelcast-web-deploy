@@ -1,7 +1,7 @@
 import { calculateWeight, shrinkFactor } from '../../utils'
 import { formatBytes, formatDate } from '../../api'
 import { Badge } from '../ui/Bits'
-import { CubeIcon, RulerIcon, MessageIcon } from '../ui/icons'
+import { CubeIcon, RulerIcon, MessageIcon, DiamondIcon } from '../ui/icons'
 
 export default function ModelInfoPanel({
   model,
@@ -12,6 +12,7 @@ export default function ModelInfoPanel({
   onTogglePortfolio,
   onDownloadModel,
   onDownloadCard,
+  onImportStones,
   showCommentsHint = true,
 }) {
   if (!model?.stats) return null
@@ -19,6 +20,7 @@ export default function ModelInfoPanel({
   const displayMesh = meshCheck || model.meshCheck
   const weight = calculateWeight(displayStats.volume, material?.density || 10.4)
   const factor = shrinkFactor(material?.shrinkage || 0)
+  const stonesTable = Array.isArray(model.stonesTable) ? model.stonesTable : []
 
   return (
     <div className="p-4 space-y-4">
@@ -66,6 +68,45 @@ export default function ModelInfoPanel({
           badge={displayMesh?.isWatertight ? 'OK' : 'WARN'}
         />
       </div>
+
+      {(onImportStones || stonesTable.length > 0 || model.stones) && (
+        <div>
+          <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-muted mb-2">
+            <DiamondIcon className="w-3.5 h-3.5" />
+            Камни
+          </div>
+          {onImportStones && (
+            <button
+              type="button"
+              onClick={onImportStones}
+              className="w-full h-11 desktop:h-9 rounded-lg border border-sky-400/40 text-sky-200 hover:bg-sky-400/10 text-xs desktop:text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <DiamondIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />
+              {model.stones ? 'Камни и таблица' : 'Импортировать камни'}
+            </button>
+          )}
+          {stonesTable.length > 0 && (
+            <div className="mt-2 rounded-lg border border-border overflow-hidden text-xs">
+              <div className="grid grid-cols-[1fr_auto] gap-2 bg-panelLight/60 px-3 py-2 text-[10px] uppercase tracking-wider text-muted">
+                <span>Размер камня</span>
+                <span className="text-right">Кол-во</span>
+              </div>
+              {stonesTable.map((row, index) => (
+                <div key={`${index}-${row.size}-${row.count}`} className="grid grid-cols-[1fr_auto] gap-2 px-3 py-2 border-t border-border/50">
+                  <span className="text-silver break-words">{row.size || '—'}</span>
+                  <span className="text-text font-semibold text-right tabular-nums whitespace-nowrap">{row.count || '—'}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {model.stones && stonesTable.length === 0 && (
+            <div className="mt-2 text-[11px] text-muted">STL камней загружен и показан в 3D.</div>
+          )}
+          <div className="mt-1.5 text-[10px] text-muted leading-relaxed">
+            Камни — справочный 3D-слой: не входят в расчёт веса и геометрии. Таблица заполняется вручную, на техкарте отображается только она.
+          </div>
+        </div>
+      )}
 
       <div>
         <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Файл</div>

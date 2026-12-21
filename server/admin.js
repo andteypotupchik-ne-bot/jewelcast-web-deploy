@@ -29,7 +29,9 @@ function isLinkAlive(model) {
 }
 
 function modelStorageBytes(model) {
-  return (Number(model.size) || 0) + (model.parts || []).reduce((sum, part) => sum + (Number(part.size) || 0), 0)
+  return (Number(model.size) || 0)
+    + (model.parts || []).reduce((sum, part) => sum + (Number(part.size) || 0), 0)
+    + (Number(model.stones?.size) || 0)
 }
 
 function modelCountsFor(model) {
@@ -661,7 +663,7 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
     model.deletedAt = new Date().toISOString()
     model.shareRevokedAt = model.shareRevokedAt || model.deletedAt
     model.updatedAt = model.deletedAt
-    const storedFiles = [model.storedName, ...(model.parts || []).map((part) => part.storedName)].filter(Boolean)
+    const storedFiles = [model.storedName, ...(model.parts || []).map((part) => part.storedName), model.stones?.storedName].filter(Boolean)
     closeModelStreams(model.id)
     closeOwnerModelStreams(model.id)
     addAudit(req, 'model.delete', { type: 'model', id: model.id, label: model.name }, {
