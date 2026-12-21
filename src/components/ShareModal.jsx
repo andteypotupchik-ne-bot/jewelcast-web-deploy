@@ -261,6 +261,7 @@ export default function ShareModal({
                 <span className="block text-xs font-medium text-silver">Запретить скачивание по ссылке</span>
                 <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
                   Клиент сможет смотреть модель в 3D и оставлять правки, но кнопки скачивания STL и техкарты будут скрыты.
+                  Новая ссылка по умолчанию создаётся с запретом скачивания.
                 </span>
               </span>
             </label>

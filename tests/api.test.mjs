@@ -1055,9 +1055,17 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(portfolioStream.status, 403)
     assert.equal((await portfolioStream.json()).error, 'portfolio_view_readonly')
 
-    // Обычная публичная ссылка на другую модель по-прежнему позволяет скачать STL.
+    // Обычная публичная ссылка по умолчанию без скачивания; после разрешения дизайнером STL скачивается.
     const share = await designer.request(`/api/models/${hiddenId}/share`, { method: 'POST' })
     assert.equal(share.status, 200)
+    assert.equal(share.data.shareDownloadsDisabled, true)
+    const shareDownloadBlocked = await fetch(`${base}/api/public/${share.data.token}/model?download=1`)
+    assert.equal(shareDownloadBlocked.status, 403)
+    const allowShareDownload = await designer.request(`/api/models/${hiddenId}/share`, {
+      method: 'PATCH',
+      json: { downloadsDisabled: false },
+    })
+    assert.equal(allowShareDownload.status, 200)
     const shareDownload = await fetch(`${base}/api/public/${share.data.token}/model?download=1`)
     assert.equal(shareDownload.status, 200)
     assert.match(shareDownload.headers.get('content-disposition') || '', /^attachment;/)
@@ -1628,14 +1636,41 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   })
   assert.equal(upload.status, 200)
   const modelId = upload.data.model.id
-  assert.equal(upload.data.model.shareDownloadsDisabled, false)
+  assert.equal(upload.data.model.shareDownloadsDisabled, true)
 
   const share = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
   assert.equal(share.status, 200)
-  assert.equal(share.data.shareDownloadsDisabled, false)
+  assert.equal(share.data.shareDownloadsDisabled, true, 'new link is created with downloads disabled by default')
   const token = share.data.token
   const visitor = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
   const publicMeta = (headers = {}) => fetch(`${base}/api/public/${token}`, { headers: { 'x-visitor-id': visitor, ...headers } })
+
+  // Новая ссылка сразу запрещает скачивание и события скачивания
+  assert.equal((await publicMeta().then((r) => r.json())).model.downloadsDisabled, true)
+  const defaultBlocked = await fetch(`${base}/api/public/${token}/model?download=1`, {
+    headers: { 'x-visitor-id': visitor },
+  })
+  assert.equal(defaultBlocked.status, 403)
+  assert.equal((await defaultBlocked.json()).error, 'downloads_disabled')
+  const viewerGeometry = await fetch(`${base}/api/public/${token}/model`, {
+    headers: { 'x-visitor-id': visitor },
+  })
+  assert.equal(viewerGeometry.status, 200, '3D viewer still needs geometry without download=1')
+  const defaultBlockedEvent = await fetch(`${base}/api/public/${token}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
+    body: JSON.stringify({ visitorId: visitor, type: 'download-model' }),
+  })
+  assert.equal(defaultBlockedEvent.status, 403)
+  assert.equal((await defaultBlockedEvent.json()).error, 'downloads_disabled')
+  const measureEvent = await fetch(`${base}/api/public/${token}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
+    body: JSON.stringify({ visitorId: visitor, type: 'measure' }),
+  })
+  assert.equal(measureEvent.status, 200)
+  const exported = await owner.request('/api/me/export')
+  assert.equal(exported.data.models.find((m) => m.id === modelId).share.downloadsDisabled, true)
 
   // Невалидное значение не должно менять срок/настройку
   const futureIso = new Date(Date.now() + 60 * 60 * 1000).toISOString()
@@ -1647,64 +1682,21 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   assert.equal(badPatch.data.error, 'bad_request')
   const afterBad = await owner.request(`/api/models/${modelId}`)
   assert.equal(afterBad.data.model.shareExpiresAt, null)
-  assert.equal(afterBad.data.model.shareDownloadsDisabled, false)
+  assert.equal(afterBad.data.model.shareDownloadsDisabled, true)
 
   const stream = await openSSE(`${base}/api/public/${token}/stream`, { 'x-visitor-id': visitor })
   assert.equal(stream.response.status, 200)
   assert.ok(await stream.waitFor((frame) => frame.kind === 'connected'))
 
-  const disable = await owner.request(`/api/models/${modelId}/share`, {
-    method: 'PATCH',
-    json: { downloadsDisabled: true },
-  })
-  assert.equal(disable.status, 200)
-  assert.equal(disable.data.shareDownloadsDisabled, true)
-  assert.ok(await stream.waitFor((frame) => frame.kind === 'model-updated'), 'open public viewer must get model-updated on setting change')
-  assert.equal((await owner.request(`/api/models/${modelId}`)).data.model.shareDownloadsDisabled, true)
-  assert.equal((await publicMeta().then((r) => r.json())).model.downloadsDisabled, true)
-
-  const blockedDownload = await fetch(`${base}/api/public/${token}/model?download=1`, {
-    headers: { 'x-visitor-id': visitor },
-  })
-  assert.equal(blockedDownload.status, 403)
-  assert.equal((await blockedDownload.json()).error, 'downloads_disabled')
-  const viewerGeometry = await fetch(`${base}/api/public/${token}/model`, {
-    headers: { 'x-visitor-id': visitor },
-  })
-  assert.equal(viewerGeometry.status, 200, '3D viewer still needs geometry without download=1')
-  assert.equal((await viewerGeometry.json().catch(() => null)), null)
-
-  const blockedEvent = await fetch(`${base}/api/public/${token}/events`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
-    body: JSON.stringify({ visitorId: visitor, type: 'download-model' }),
-  })
-  assert.equal(blockedEvent.status, 403)
-  assert.equal((await blockedEvent.json()).error, 'downloads_disabled')
-  const blockedCardEvent = await fetch(`${base}/api/public/${token}/events`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
-    body: JSON.stringify({ visitorId: visitor, type: 'download-card' }),
-  })
-  assert.equal(blockedCardEvent.status, 403)
-  const measureEvent = await fetch(`${base}/api/public/${token}/events`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
-    body: JSON.stringify({ visitorId: visitor, type: 'measure' }),
-  })
-  assert.equal(measureEvent.status, 200)
-
-  const exported = await owner.request('/api/me/export')
-  assert.equal(exported.data.models.find((m) => m.id === modelId).share.downloadsDisabled, true)
-
-  // Снятие запрета возвращает скачивание и снова уведомляет открытые вкладки
+  // Разрешение скачивания в настройках открытой ссылки и live-обновление вкладки клиента
   const enable = await owner.request(`/api/models/${modelId}/share`, {
     method: 'PATCH',
     json: { downloadsDisabled: false },
   })
   assert.equal(enable.status, 200)
   assert.equal(enable.data.shareDownloadsDisabled, false)
-  assert.ok(await stream.waitFor((frame) => frame.kind === 'model-updated' && frame.modelId === modelId))
+  assert.ok(await stream.waitFor((frame) => frame.kind === 'model-updated'), 'open public viewer must get model-updated on setting change')
+  assert.equal((await owner.request(`/api/models/${modelId}`)).data.model.shareDownloadsDisabled, false)
   assert.equal((await publicMeta().then((r) => r.json())).model.downloadsDisabled, false)
   const allowedDownload = await fetch(`${base}/api/public/${token}/model?download=1`, {
     headers: { 'x-visitor-id': visitor },
@@ -1717,15 +1709,35 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
     body: JSON.stringify({ visitorId: visitor, type: 'download-model' }),
   })
   assert.equal(allowedEvent.status, 200)
+
+  // Повторный POST для активной ссылки не пересоздаёт её и не сбрасывает разрешённое скачивание
+  const activeAgain = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
+  assert.equal(activeAgain.status, 200)
+  assert.equal(activeAgain.data.token, token)
+  assert.equal(activeAgain.data.shareDownloadsDisabled, false)
+
+  // Запрет снова включается в настройках и блокирует скачивание
+  const disable = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { downloadsDisabled: true },
+  })
+  assert.equal(disable.status, 200)
+  assert.equal(disable.data.shareDownloadsDisabled, true)
+  const blockedDownload = await fetch(`${base}/api/public/${token}/model?download=1`, {
+    headers: { 'x-visitor-id': visitor },
+  })
+  assert.equal(blockedDownload.status, 403)
+  assert.equal((await blockedDownload.json()).error, 'downloads_disabled')
   stream.close()
 
-  // Настройка сохраняется при пересоздании ссылки и не даёт чужому пользователю её менять
-  await owner.request(`/api/models/${modelId}/share`, { method: 'PATCH', json: { downloadsDisabled: true } })
+  // Новая ссылка после отзыва снова создаётся с запретом скачивания по умолчанию
   await owner.request(`/api/models/${modelId}/share/revoke`, { method: 'POST' })
   const fresh = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
   assert.equal(fresh.status, 200)
   assert.notEqual(fresh.data.token, token)
   assert.equal(fresh.data.shareDownloadsDisabled, true)
+  const freshPublic = await fetch(`${base}/api/public/${fresh.data.token}`, { headers: { 'x-visitor-id': visitor } }).then((r) => r.json())
+  assert.equal(freshPublic.model.downloadsDisabled, true)
   const foreign = createClient(base)
   await foreign.request('/api/auth/register', {
     method: 'POST',

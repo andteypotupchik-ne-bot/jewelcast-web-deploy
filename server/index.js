@@ -2310,7 +2310,7 @@ async function createModel(req, res) {
     shareExpiresAt: null,
     sharePasswordSalt: null,
     sharePasswordHash: null,
-    shareDownloadsDisabled: false,
+    shareDownloadsDisabled: true,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     comments: [],
@@ -2622,6 +2622,8 @@ app.post('/api/models/:id/share', requireUser, (req, res) => {
     model.shareRevokedAt = null
     model.shareFinishedAt = null
     if (isLinkExpired(model)) model.shareExpiresAt = null
+    // Новая ссылка по умолчанию создаётся без возможности скачивания STL и техкарты
+    model.shareDownloadsDisabled = true
   }
   model.updatedAt = new Date().toISOString()
   save()

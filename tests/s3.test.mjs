@@ -199,6 +199,13 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
 
   const share = await client.request(`/api/models/${modelId}/share`, { method: 'POST' })
   assert.equal(share.status, 200)
+  const publicDownloadBlocked = await fetch(`${base}/api/public/${share.data.token}/model?download=1`)
+  assert.equal(publicDownloadBlocked.status, 403)
+  const allowPublicDownload = await client.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { downloadsDisabled: false },
+  })
+  assert.equal(allowPublicDownload.status, 200)
   const publicDownload = await fetch(`${base}/api/public/${share.data.token}/model?download=1`)
   assert.equal(publicDownload.status, 200)
   assert.deepEqual(Buffer.from(await publicDownload.arrayBuffer()), stl)
