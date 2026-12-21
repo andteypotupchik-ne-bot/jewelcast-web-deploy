@@ -1,4 +1,4 @@
-import { Suspense, useState, useMemo, useEffect, useCallback } from 'react'
+import { Suspense, memo, useState, useMemo, useEffect, useCallback } from 'react'
 import { Canvas, useThree, useLoader } from '@react-three/fiber'
 import { OrbitControls, Center, Html, GizmoHelper, GizmoViewport } from '@react-three/drei'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
@@ -258,7 +258,7 @@ function RenderSettings({ coarse }) {
   return null
 }
 
-export default function Viewport({
+function Viewport({
   allowDrop = false,
   annotations = [],
   onAnnotationClick = null,
@@ -421,6 +421,8 @@ export default function Viewport({
     </div>
   )
 }
+
+export default memo(Viewport)
 
 function useFitCamera(radius) {
   const { camera, controls, size } = useThree()

@@ -115,7 +115,7 @@ export default function ViewerDock({
   )
 
   const clippingPanel = clippingEnabled && (
-    <div className="brand-glass w-full bg-panel/95 backdrop-blur border border-border rounded-2xl desktop:rounded-xl px-2.5 desktop:px-3 py-2.5 shadow-xl flex items-center gap-2 sm:gap-3">
+    <div className="brand-glass w-full bg-panel/95 border border-border rounded-2xl desktop:rounded-xl px-2.5 desktop:px-3 py-2.5 shadow-xl flex items-center gap-2 sm:gap-3">
       <div className="flex items-center gap-1 bg-bg p-1 rounded-lg border border-border shrink-0">
         {['x', 'y', 'z'].map((axis) => (
           <button
@@ -154,7 +154,7 @@ export default function ViewerDock({
       : ''
 
   const hintBar = hint && !clippingEnabled && (
-    <div className="brand-glass pointer-events-auto max-w-[min(100%,420px)] bg-panel/90 backdrop-blur border border-border rounded-full pl-3 pr-2 py-2 desktop:py-1.5 text-[11px] desktop:text-[10px] text-silver shadow-xl flex items-center gap-2">
+    <div className="brand-glass pointer-events-auto max-w-[min(100%,420px)] bg-panel/95 border border-border rounded-full pl-3 pr-2 py-2 desktop:py-1.5 text-[11px] desktop:text-[10px] text-silver shadow-xl flex items-center gap-2">
       <span className="w-1.5 h-1.5 rounded-full bg-silver animate-pulse-soft shrink-0" />
       <span className="truncate">{hint}</span>
       {activeTool === 'measure' && measurements.length > 0 && (
@@ -180,7 +180,7 @@ export default function ViewerDock({
           onClick={onToggleFocus}
           title={focusMode ? 'Свернуть экран' : 'Во весь экран'}
           aria-label={focusMode ? 'Свернуть экран' : 'Во весь экран'}
-          className="brand-glass desktop:hidden absolute -top-14 right-0 w-11 h-11 rounded-xl border border-border bg-panel/95 backdrop-blur text-silver shadow-xl flex items-center justify-center active:bg-panelLight transition-colors"
+          className="brand-glass desktop:hidden absolute -top-14 right-0 w-11 h-11 rounded-xl border border-border bg-panel/95 text-silver shadow-xl flex items-center justify-center active:bg-panelLight transition-colors"
         >
           {focusMode ? <CloseIcon className="w-5 h-5" /> : <FullscreenIcon className="w-5 h-5" />}
         </button>
@@ -191,7 +191,7 @@ export default function ViewerDock({
       {materialMenu}
 
       {/* Мобильная панель: крупные кнопки 48–54 px с подписями, удобно для пальца */}
-      <div className="viewer-dock-mobile brand-glass desktop:hidden w-full bg-panel/95 backdrop-blur border border-border rounded-2xl shadow-2xl px-1.5 py-1.5 flex items-stretch justify-between gap-0.5">
+      <div className="viewer-dock-mobile brand-glass desktop:hidden w-full bg-panel/95 border border-border rounded-2xl shadow-2xl px-1.5 py-1.5 flex items-stretch justify-between gap-0.5">
         <button type="button" onClick={toggleMeasure} className={mobileToolClass(activeTool === 'measure')} title="Линейка" aria-label="Линейка">
           <RulerIcon className="w-5 h-5" />
           <span className={mobileLabel}>Линейка</span>
@@ -249,7 +249,7 @@ export default function ViewerDock({
       </div>
 
       {/* Десктопная панель */}
-      <div className="brand-glass hidden desktop:flex w-full bg-panel/95 backdrop-blur border border-border rounded-xl shadow-2xl px-2.5 py-2 items-center gap-1.5">
+      <div className="brand-glass hidden desktop:flex w-full bg-panel/95 border border-border rounded-xl shadow-2xl px-2.5 py-2 items-center gap-1.5">
         <button type="button" onClick={() => setActiveTool('select')} className={toolClass(activeTool === 'select')} title="Выбор" aria-label="Выбор">
           <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
             <path d="m5 3 6.5 17 2.5-6.5 6.5-2.5L5 3Z" />

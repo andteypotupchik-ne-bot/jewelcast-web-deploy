@@ -66,7 +66,9 @@ export default function CommentModal({ open, onClose, onSave, point, saving, tit
             onChange={(event) => setText(event.target.value)}
             onFocus={(event) => {
               const field = event.currentTarget
-              window.setTimeout(() => field.scrollIntoView({ block: 'center', behavior: 'smooth' }), 280)
+              window.setTimeout(() => {
+                if (document.activeElement === field) field.scrollIntoView({ block: 'center' })
+              }, 280)
             }}
             rows={3}
             maxLength={4000}

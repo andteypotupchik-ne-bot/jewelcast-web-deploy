@@ -10,7 +10,7 @@ export default function PartSwitcher({ parts = [], active = 'assembly', onChange
 
   return (
     <div className={`part-switcher absolute z-20 max-w-[calc(100%-24px)] ${className}`}>
-      <div className="bg-panel/95 backdrop-blur border border-border rounded-xl shadow-2xl px-1.5 py-1.5 flex items-center gap-1.5 overflow-x-auto">
+      <div className="bg-panel/95 border border-border rounded-xl shadow-2xl px-1.5 py-1.5 flex items-center gap-1.5 overflow-x-auto">
         <button
           type="button"
           onClick={() => onChange?.('assembly')}

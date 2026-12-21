@@ -1,9 +1,9 @@
-import { useEffect, useRef } from 'react'
+import { memo, useEffect, useRef } from 'react'
 
 const WIDTH = 640
 const HEIGHT = 360
 
-export default function SketchPad({ value, onChange, disabled = false }) {
+function SketchPad({ value, onChange, disabled = false }) {
   const canvasRef = useRef(null)
   const drawing = useRef(false)
   const lastPoint = useRef(null)
@@ -124,3 +124,5 @@ export default function SketchPad({ value, onChange, disabled = false }) {
     </div>
   )
 }
+
+export default memo(SketchPad)

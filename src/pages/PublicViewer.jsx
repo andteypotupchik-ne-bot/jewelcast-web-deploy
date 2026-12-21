@@ -4,6 +4,7 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
 import { useStore } from '../store'
 import { api, getVisitorId, setLinkPassword, getVisitorHeaders } from '../api'
 import { streamSSE } from '../sse'
+import useMediaQuery from '../useMediaQuery'
 import Viewport from '../components/Viewport'
 import Logo from '../components/ui/Logo'
 import Modal from '../components/ui/Modal'
@@ -82,21 +83,6 @@ const MOBILE_PUBLIC_TOUR_STEPS = [
     text: 'Запустить этот мини-туториал заново можно через «⋯» → «Как смотреть».',
   },
 ]
-
-function useMediaQuery(query) {
-  const [matches, setMatches] = useState(() => (
-    typeof window !== 'undefined' && Boolean(window.matchMedia?.(query).matches)
-  ))
-  useEffect(() => {
-    const media = window.matchMedia?.(query)
-    if (!media) return undefined
-    const update = () => setMatches(media.matches)
-    update()
-    media.addEventListener?.('change', update)
-    return () => media.removeEventListener?.('change', update)
-  }, [query])
-  return matches
-}
 
 export default function PublicViewer() {
   const { token } = useParams()
@@ -513,6 +499,22 @@ export default function PublicViewer() {
 
   const annotations = activeComments
   const unresolvedCount = annotations.filter((comment) => !comment.resolved).length
+
+  const handleAnnotationClick = useCallback((point) => {
+    if (readOnlyView) return
+    setCommentPoint(point)
+    setCommentOpen(true)
+  }, [readOnlyView])
+
+  const handleSelectAnnotation = useCallback((comment) => {
+    setSelectedComment(comment)
+    setTab('comments')
+    setPanelOpen(true)
+  }, [])
+
+  const handleUserInteract = useCallback(() => {
+    if (showGestureHint) hideHint()
+  }, [showGestureHint, hideHint])
 
   const startComment = () => {
     setPanelOpen(false)
@@ -968,7 +970,7 @@ export default function PublicViewer() {
           onClick={exitFocus}
           aria-label="Выйти из полноэкранного режима"
           title="Свернуть экран"
-          className="fixed z-50 w-11 h-11 rounded-xl border border-border bg-panel/90 backdrop-blur text-silver shadow-xl flex items-center justify-center active:bg-panelLight transition-colors"
+          className="fixed z-50 w-11 h-11 rounded-xl border border-border bg-panel/95 text-silver shadow-xl flex items-center justify-center active:bg-panelLight transition-colors"
           style={{ top: 'max(12px, env(safe-area-inset-top))', left: 'max(12px, env(safe-area-inset-left))' }}
         >
           <CloseIcon className="w-5 h-5" />
@@ -981,18 +983,14 @@ export default function PublicViewer() {
             tourId="client-view"
             annotations={annotations}
             selectedAnnotationId={selectedComment?.id}
-            onAnnotationClick={(point) => {
-              if (readOnlyView) return
-              setCommentPoint(point)
-              setCommentOpen(true)
-            }}
-            onSelectAnnotation={(comment) => { setSelectedComment(comment); setTab('comments'); setPanelOpen(true) }}
+            onAnnotationClick={handleAnnotationClick}
+            onSelectAnnotation={handleSelectAnnotation}
             fallbackTestObject={false}
-            onUserInteract={() => { if (showGestureHint) hideHint() }}
+            onUserInteract={handleUserInteract}
           />
           {!modelUrl && (
             <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none px-4">
-              <div className="brand-glass flex items-center gap-2.5 rounded-2xl border border-border bg-panel/90 backdrop-blur px-4 py-3 text-xs text-silver shadow-xl">
+              <div className="brand-glass flex items-center gap-2.5 rounded-2xl border border-border bg-panel/95 px-4 py-3 text-xs text-silver shadow-xl">
                 <Spinner className="w-4 h-4" />
                 Загружаем модель…
               </div>
@@ -1010,14 +1008,14 @@ export default function PublicViewer() {
                 <Link
                   to={model.ownerId ? `/p/${model.ownerId}` : '/'}
                   aria-label={`Вернуться в портфолио${model.ownerName ? ` ${model.ownerName}` : ''}`}
-                  className="pointer-events-auto inline-flex min-h-11 max-w-full items-center gap-2 rounded-xl border border-border bg-panel/85 px-3 py-2 text-[11px] text-silver backdrop-blur hover:border-silver/45 hover:text-white transition-colors"
+                  className="pointer-events-auto inline-flex min-h-11 max-w-full items-center gap-2 rounded-xl border border-border bg-panel/95 px-3 py-2 text-[11px] text-silver hover:border-silver/45 hover:text-white transition-colors"
                 >
                   <ArrowLeftIcon className="w-3.5 h-3.5 text-muted shrink-0" />
                   <span className="truncate font-medium">Портфолио{model.ownerName ? ` · ${model.ownerName}` : ''}</span>
                   <span className="text-muted shrink-0">· просмотр</span>
                 </Link>
               ) : (
-                <div className="bg-panel/80 backdrop-blur border border-border rounded-lg px-3 py-2 text-[11px] text-muted inline-flex items-center gap-1.5">
+                <div className="bg-panel/95 border border-border rounded-lg px-3 py-2 text-[11px] text-muted inline-flex items-center gap-1.5">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                   <span className="text-silver/90 font-medium truncate">{adminPreview ? 'Предпросмотр администратора' : (visitorLabel || 'Гость')}</span>
                   <span className="text-muted/60 max-[339px]:hidden">·</span>
@@ -1034,7 +1032,7 @@ export default function PublicViewer() {
           />
           {showGestureHint && !focusMode && (
             <div className="viewer-hint absolute inset-x-0 z-20 flex justify-center px-3 pointer-events-none">
-              <div className="brand-glass pointer-events-auto flex items-center gap-2 rounded-2xl border border-border bg-panel/95 backdrop-blur pl-3 pr-1.5 py-1.5 text-[11px] text-silver shadow-2xl max-w-full">
+              <div className="brand-glass pointer-events-auto flex items-center gap-2 rounded-2xl border border-border bg-panel/95 pl-3 pr-1.5 py-1.5 text-[11px] text-silver shadow-2xl max-w-full">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#2AABEE] shrink-0" />
                 <span className="truncate">Один палец — вращение · щипок — масштаб</span>
                 <button
@@ -1050,6 +1048,7 @@ export default function PublicViewer() {
           )}
         </div>
 
+        {!isTouchUi && (
         <aside className="brand-panel hidden desktop:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
           <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} hideComments={portfolioView} />
           <div className="flex-1 min-h-0 overflow-y-auto">
@@ -1091,14 +1090,15 @@ export default function PublicViewer() {
             </span>
           </div>
         </aside>
+        )}
       </div>
 
-      {panelOpen && (
+      {isTouchUi && panelOpen && (
         <div className="fixed inset-0 z-[70] desktop:hidden">
           <button
             type="button"
             aria-label="Закрыть панель"
-            className="absolute inset-0 bg-black/65 backdrop-blur-[2px]"
+            className="absolute inset-0 bg-black/65 desktop:backdrop-blur-[2px]"
             onClick={() => setPanelOpen(false)}
           />
           <div

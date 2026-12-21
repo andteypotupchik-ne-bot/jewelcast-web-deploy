@@ -4,6 +4,7 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
 import { useAuth } from '../AuthContext'
 import { useStore } from '../store'
 import { api, formatDate } from '../api'
+import useMediaQuery from '../useMediaQuery'
 import Viewport from '../components/Viewport'
 import Logo from '../components/ui/Logo'
 import Modal from '../components/ui/Modal'
@@ -48,6 +49,7 @@ export default function ModelWorkspace() {
   const materials = useStore((s) => s.materials)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
   const modelUrl = useStore((s) => s.modelUrl)
+  const isTouchUi = useMediaQuery('(max-width: 1023px), (pointer: coarse)')
 
   const [data, setData] = useState(null)
   const [selectedPart, setSelectedPart] = useState('assembly')
@@ -248,11 +250,17 @@ export default function ModelWorkspace() {
     }
   }
 
-  const handleSelectComment = (comment) => {
+  const handleSelectComment = useCallback((comment) => {
     setSelectedComment(comment)
     setTab('comments')
     setPanelOpen(true)
-  }
+  }, [])
+
+  const handleAnnotationClick = useCallback((point) => {
+    if (demoReadOnly) return
+    setCommentPoint(point)
+    setCommentOpen(true)
+  }, [demoReadOnly])
 
   const startComment = () => {
     setPanelOpen(false)
@@ -622,13 +630,13 @@ export default function ModelWorkspace() {
           <Viewport
             annotations={annotations}
             selectedAnnotationId={selectedComment?.id}
-            onAnnotationClick={demoReadOnly ? undefined : (point) => { setCommentPoint(point); setCommentOpen(true) }}
+            onAnnotationClick={demoReadOnly ? undefined : handleAnnotationClick}
             onSelectAnnotation={handleSelectComment}
             fallbackTestObject={false}
           />
           {!modelUrl && (
             <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none px-4">
-              <div className="brand-glass flex items-center gap-2.5 rounded-2xl border border-border bg-panel/90 backdrop-blur px-4 py-3 text-xs text-silver shadow-xl">
+              <div className="brand-glass flex items-center gap-2.5 rounded-2xl border border-border bg-panel/95 px-4 py-3 text-xs text-silver shadow-xl">
                 <Spinner className="w-4 h-4" />
                 Загружаем модель…
               </div>
@@ -643,6 +651,7 @@ export default function ModelWorkspace() {
           <ViewerDock canComment={!demoReadOnly} />
         </div>
 
+        {!isTouchUi && (
         <aside className="brand-panel hidden desktop:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
           <PanelTabs tab={tab} setTab={setTab} commentsCount={annotations.filter((c) => !c.resolved && !c.hidden).length} />
           <div className="flex-1 min-h-0 overflow-y-auto">
@@ -682,11 +691,12 @@ export default function ModelWorkspace() {
             )}
           </div>
         </aside>
+        )}
       </div>
 
-      {panelOpen && (
+      {isTouchUi && panelOpen && (
         <div className="fixed inset-0 z-[70] desktop:hidden">
-          <button type="button" aria-label="Закрыть панель" className="absolute inset-0 bg-black/65 backdrop-blur-[2px]" onClick={() => setPanelOpen(false)} />
+          <button type="button" aria-label="Закрыть панель" className="absolute inset-0 bg-black/65 desktop:backdrop-blur-[2px]" onClick={() => setPanelOpen(false)} />
           <div
             className="brand-glass absolute inset-x-0 bottom-0 mx-auto w-full sm:max-w-2xl h-[min(82dvh,720px)] max-h-[calc(100dvh-24px)] bg-panel border-t border-border rounded-t-2xl flex flex-col shadow-2xl overflow-hidden animate-slide-up"
             style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
