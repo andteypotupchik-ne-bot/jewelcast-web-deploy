@@ -64,13 +64,18 @@ function KeyedPublicViewer() {
 function GlobalShortcuts() {
   useEffect(() => {
     const handleKeyDown = (event) => {
-      if (event.key === 'Escape') {
-        const store = useStore.getState()
-        store.setActiveTool('select')
-        store.clearMeasurements()
-        store.setClippingEnabled(false)
-        store.setMeasureStart(null)
-      }
+      if (event.key !== 'Escape') return
+      // Не сбрасываем инструменты и сечения, если Esc закрывает модалку или поле ввода.
+      const target = event.target
+      if (target && typeof target.closest === 'function' && (
+        target.closest('[role="dialog"]')
+        || target.closest('input, textarea, select, [contenteditable="true"]')
+      )) return
+      const store = useStore.getState()
+      store.setActiveTool('select')
+      store.clearMeasurements()
+      store.setClippingEnabled(false)
+      store.setMeasureStart(null)
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)

@@ -825,6 +825,8 @@ export default function Library() {
                   <img
                     src={model.thumbnail}
                     alt={model.name}
+                    loading="lazy"
+                    decoding="async"
                     className="w-full h-full object-contain p-3 transition-transform duration-300 group-hover:scale-[1.03]"
                   />
                 ) : (

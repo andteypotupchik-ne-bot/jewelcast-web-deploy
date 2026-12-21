@@ -258,7 +258,7 @@ export default function Portfolio() {
                     <article key={model.id} className="brand-card bg-panel border border-border rounded-2xl overflow-hidden flex flex-col">
                       <div className="relative h-44 bg-gradient-to-br from-panelLight to-bg flex items-center justify-center overflow-hidden">
                         {model.thumbnail ? (
-                          <img src={model.thumbnail} alt={model.name} className="w-full h-full object-contain p-3" />
+                          <img src={model.thumbnail} alt={model.name} loading="lazy" decoding="async" className="w-full h-full object-contain p-3" />
                         ) : (
                           <CubeIcon className="w-14 h-14 text-border" />
                         )}

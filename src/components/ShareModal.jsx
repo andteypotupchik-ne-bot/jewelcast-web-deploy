@@ -70,9 +70,9 @@ export default function ShareModal({
 
   useEffect(() => {
     let alive = true
-    if (!link) {
+    if (!open || !link) {
       setQr('')
-      return
+      return undefined
     }
     QRCode.toDataURL(link, {
       width: 240,
@@ -85,7 +85,7 @@ export default function ShareModal({
     return () => {
       alive = false
     }
-  }, [link])
+  }, [open, link])
 
   const copy = async () => {
     try {

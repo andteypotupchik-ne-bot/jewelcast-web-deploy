@@ -1,4 +1,4 @@
-import { Suspense, memo, useState, useMemo, useEffect, useCallback } from 'react'
+import { Suspense, memo, useRef, useState, useMemo, useEffect, useCallback } from 'react'
 import { Canvas, useThree, useLoader } from '@react-three/fiber'
 import { OrbitControls, Center, Html, GizmoHelper, GizmoViewport } from '@react-three/drei'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
@@ -428,9 +428,14 @@ function useFitCamera(radius) {
   const { camera, controls, size } = useThree()
   const invalidate = useThree((s) => s.invalidate)
   const resetTrigger = useStore((s) => s.cameraResetTrigger)
+  // Размер храним в ref: при ресайзе окна или открытии экранной клавиатуры
+  // камера не должна сбрасывать выбранный пользователем ракурс.
+  const sizeRef = useRef(size)
+  sizeRef.current = size
 
   const fit = useCallback(() => {
     if (!controls) return
+    const currentSize = sizeRef.current
     // Сбрасываем остаточную инерцию damping и накопленный zoom, иначе после
     // жеста кнопка «Сброс» возвращает камеру не точно к исходному виду.
     const wasDamping = controls.enableDamping
@@ -441,7 +446,7 @@ function useFitCamera(radius) {
     }
     const safeRadius = Math.max(radius || 10, 0.5)
     const verticalFov = (camera.fov * Math.PI) / 180
-    const aspect = size.height > 0 ? size.width / size.height : camera.aspect || 1
+    const aspect = currentSize.height > 0 ? currentSize.width / currentSize.height : camera.aspect || 1
     const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * aspect)
     const limitingFov = Math.min(verticalFov, horizontalFov)
     const distance = (safeRadius / Math.sin(limitingFov / 2)) * 1.08
@@ -454,7 +459,7 @@ function useFitCamera(radius) {
     controls.target.set(0, 0, 0)
     controls.update()
     invalidate()
-  }, [camera, controls, radius, size.width, size.height, invalidate])
+  }, [camera, controls, radius, invalidate])
 
   useEffect(() => {
     fit()
@@ -710,7 +715,7 @@ function StonesModel({ url, center, viewMode, clippingEnabled, clipPlane }) {
   const edges = useMemo(() => {
     if (!geometry) return null
     // На очень плотных STL (сотни тысяч треугольников) контуры не строим — это дорого для CPU
-    if ((geometry.attributes.position?.count || 0) / 3 > 120_000) return null
+    if ((geometry.attributes.position?.count || 0) / 3 > 12_000) return null
     const e = new THREE.EdgesGeometry(geometry, 18)
     e.computeBoundingBox()
     e.computeBoundingSphere()

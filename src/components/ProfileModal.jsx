@@ -520,7 +520,8 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       document.body.appendChild(link)
       link.click()
       link.remove()
-      URL.revokeObjectURL(url)
+      // Отзываем URL не сразу: Safari/Firefox могут отменить скачивание при синхронном revoke.
+      setTimeout(() => URL.revokeObjectURL(url), 10_000)
       setExportMessage('Файл с вашими данными скачан')
     } catch (err) {
       setExportError(err.message || 'Не удалось подготовить экспорт данных')
@@ -738,7 +739,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
 
           {!tgStatus?.configured ? (
             <div className="relative text-[11px] text-muted leading-relaxed">
-              Бот не настроен на сервере. Добавьте <code className="text-silver">TELEGRAM_BOT_TOKEN</code> в переменные окружения Northflank.
+              Бот не настроен на сервере. Обратитесь к администратору сервиса.
             </div>
           ) : (
             <div className="relative space-y-2.5">

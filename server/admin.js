@@ -71,7 +71,7 @@ function safeUserRow(user, stats = {}, sessionsCount = 0) {
     blockedAt: user.blockedAt || null,
     blockedReason: user.blockedReason || null,
     telegramLinked: Boolean(user.telegramChatId),
-    twoFactorEnabled: Boolean(user.twoFactorEnabledAt && user.twoFactorSecret),
+    twoFactorEnabled: Boolean(user.twoFactorEnabledAt && (user.twoFactorSecret || user.twoFactorMethod === 'email')),
     modelsCount: stats.models || 0,
     storageBytes: stats.storageBytes || 0,
     views: stats.views || 0,

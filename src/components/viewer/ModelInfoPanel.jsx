@@ -43,7 +43,7 @@ export default function ModelInfoPanel({
             <span className="w-2.5 h-2.5 rounded-full border border-white/10" style={{ backgroundColor: material?.color }} />
             {material?.name}
           </span>
-          <span className="text-silver">усадка ~{material?.shrinkage}%</span>
+          <span className="text-silver">усадка ~{Number(material?.shrinkage ?? 0).toFixed(1)}%</span>
         </div>
       </div>
 

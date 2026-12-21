@@ -66,7 +66,7 @@ export default function DownloadModal({ open, onClose, onConfirm, material, stat
           {!isCard && (
             <div className="text-right">
               <div className="text-[10px] uppercase tracking-wider text-muted">Усадка</div>
-              <div className="text-sm text-text font-medium mt-0.5">~{material?.shrinkage ?? 4}%</div>
+              <div className="text-sm text-text font-medium mt-0.5">~{Number(material?.shrinkage ?? 4).toFixed(1)}%</div>
             </div>
           )}
         </div>

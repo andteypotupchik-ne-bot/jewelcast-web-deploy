@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
 import { useAuth } from '../AuthContext'
@@ -50,6 +50,7 @@ export default function ModelWorkspace() {
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
   const modelUrl = useStore((s) => s.modelUrl)
   const isTouchUi = useMediaQuery('(max-width: 1023px), (pointer: coarse)')
+  const streamConnectedRef = useRef(false)
 
   const [data, setData] = useState(null)
   const [selectedPart, setSelectedPart] = useState('assembly')
@@ -112,10 +113,18 @@ export default function ModelWorkspace() {
   }, [load])
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') load()
-    }, 20_000)
-    return () => clearInterval(timer)
+    // Резервный опрос нужен только если живой SSE-поток не подключён.
+    // При активном SSE не дёргаем тяжёлую модель каждые 20 секунд.
+    const refresh = () => {
+      if (document.visibilityState === 'visible' && !streamConnectedRef.current) load()
+    }
+    const timer = setInterval(refresh, 20_000)
+    const onVisibility = () => { if (document.visibilityState === 'visible') load() }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [load])
 
   useEffect(() => {
@@ -138,6 +147,9 @@ export default function ModelWorkspace() {
   useEffect(() => {
     if (!model?.id) return
     const source = new EventSource(`/api/models/${model.id}/stream`)
+    streamConnectedRef.current = false
+    source.onopen = () => { streamConnectedRef.current = true }
+    source.onerror = () => { streamConnectedRef.current = false }
     let refreshTimer = null
     const scheduleRefresh = () => {
       clearTimeout(refreshTimer)
@@ -175,6 +187,7 @@ export default function ModelWorkspace() {
       }
     }
     return () => {
+      streamConnectedRef.current = false
       clearTimeout(refreshTimer)
       source.close()
     }

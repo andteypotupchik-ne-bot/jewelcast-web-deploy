@@ -725,6 +725,47 @@ function drawSheet(ctx, data) {
   ctx.restore()
 }
 
+const EDGE_SYNC_TRI_LIMIT = 3000
+const EDGE_TRI_LIMIT = 60_000
+
+function extractEdgesSync(geometry) {
+  const edges = new THREE.EdgesGeometry(geometry, 6)
+  const attr = edges.attributes?.position
+  const result = attr ? attr.array.slice() : new Float32Array(0)
+  edges.dispose()
+  return result
+}
+
+function extractEdgesInWorker(geometry) {
+  return new Promise((resolve) => {
+    let worker = null
+    try {
+      worker = new Worker(new URL('../workers/edgesWorker.js', import.meta.url), { type: 'module' })
+    } catch {
+      resolve(extractEdgesSync(geometry))
+      return
+    }
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      worker.terminate()
+      resolve(value)
+    }
+    worker.onmessage = (event) => {
+      const data = event.data || {}
+      if (!data.ok || !data.positions) {
+        finish(new Float32Array(0))
+        return
+      }
+      finish(new Float32Array(data.positions))
+    }
+    worker.onerror = () => finish(new Float32Array(0))
+    const positions = geometry.attributes.position.array.slice()
+    worker.postMessage({ positions, threshold: 6 }, [positions.buffer])
+  })
+}
+
 export default function ExportDrawing({ geometry }) {
   const { gl, invalidate } = useThree()
   const isExporting = useStore((s) => s.isExporting)
@@ -766,12 +807,6 @@ export default function ExportDrawing({ geometry }) {
       polygonOffsetUnits: 2,
     })
     const outlineMaterial = new THREE.MeshBasicMaterial({ color: '#111111', side: THREE.BackSide })
-    const edges = new THREE.EdgesGeometry(drawGeometry, 6)
-    const line = new THREE.LineSegments(
-      edges,
-      new THREE.LineBasicMaterial({ color: '#000000', transparent: false }),
-    )
-    line.renderOrder = 2
 
     const mesh = new THREE.Mesh(drawGeometry, fillMaterial)
     mesh.renderOrder = 1
@@ -781,8 +816,11 @@ export default function ExportDrawing({ geometry }) {
     const group = new THREE.Group()
     group.add(outline)
     group.add(mesh)
-    group.add(line)
     drawScene.add(group)
+
+    let edgeGeometry = null
+    let edgeMaterial = null
+    const triCount = Math.floor((drawGeometry.attributes?.position?.count || 0) / 3)
 
     drawGeometry.computeBoundingBox()
     const bb = drawGeometry.boundingBox
@@ -800,39 +838,58 @@ export default function ExportDrawing({ geometry }) {
 
     const oldSize = new THREE.Vector2()
     gl.getSize(oldSize)
-    gl.setSize(renderSize, renderSize)
-    gl.setScissorTest(false)
     const cameraDist = frameSize * 5
 
-    drawCamera.position.set(0, cameraDist, 0.1)
-    drawCamera.up.set(0, 0, -1)
-    drawCamera.lookAt(0, 0, 0)
-    gl.render(drawScene, drawCamera)
-    const urlTop = gl.domElement.toDataURL('image/png')
-
-    drawCamera.position.set(0, 0.1, cameraDist)
-    drawCamera.up.set(0, 1, 0)
-    drawCamera.lookAt(0, 0, 0)
-    gl.render(drawScene, drawCamera)
-    const urlFront = gl.domElement.toDataURL('image/png')
-
-    // Вид сбоку (справа): камера на +X, вертикаль — Y
-    drawCamera.position.set(cameraDist, 0, 0)
-    drawCamera.up.set(0, 1, 0)
-    drawCamera.lookAt(0, 0, 0)
-    gl.render(drawScene, drawCamera)
-    const urlSide = gl.domElement.toDataURL('image/png')
-
-    drawCamera.position.set(cameraDist, cameraDist, cameraDist)
-    drawCamera.up.set(0, 1, 0)
-    drawCamera.lookAt(0, 0, 0)
-    gl.render(drawScene, drawCamera)
-    const urlIso = gl.domElement.toDataURL('image/png')
-
-    gl.setSize(oldSize.x, oldSize.y)
-    invalidate()
-
     const run = async () => {
+      // Рёберные линии для средних моделей считаем в фоне, а очень большие
+      // рисуем только силуэтом, чтобы экспорт не зависал на десятки секунд.
+      let edgePositions = new Float32Array(0)
+      if (triCount > 0 && triCount <= EDGE_TRI_LIMIT) {
+        edgePositions = triCount <= EDGE_SYNC_TRI_LIMIT
+          ? extractEdgesSync(drawGeometry)
+          : await extractEdgesInWorker(drawGeometry)
+      }
+      if (cancelled) return
+      if (edgePositions.length > 0) {
+        edgeGeometry = new THREE.BufferGeometry()
+        edgeGeometry.setAttribute('position', new THREE.BufferAttribute(edgePositions, 3))
+        edgeMaterial = new THREE.LineBasicMaterial({ color: '#000000', transparent: false })
+        const line = new THREE.LineSegments(edgeGeometry, edgeMaterial)
+        line.renderOrder = 2
+        group.add(line)
+      }
+
+      gl.setSize(renderSize, renderSize, false)
+      gl.setScissorTest(false)
+
+      drawCamera.position.set(0, cameraDist, 0.1)
+      drawCamera.up.set(0, 0, -1)
+      drawCamera.lookAt(0, 0, 0)
+      gl.render(drawScene, drawCamera)
+      const urlTop = gl.domElement.toDataURL('image/png')
+
+      drawCamera.position.set(0, 0.1, cameraDist)
+      drawCamera.up.set(0, 1, 0)
+      drawCamera.lookAt(0, 0, 0)
+      gl.render(drawScene, drawCamera)
+      const urlFront = gl.domElement.toDataURL('image/png')
+
+      // Вид сбоку (справа): камера на +X, вертикаль — Y
+      drawCamera.position.set(cameraDist, 0, 0)
+      drawCamera.up.set(0, 1, 0)
+      drawCamera.lookAt(0, 0, 0)
+      gl.render(drawScene, drawCamera)
+      const urlSide = gl.domElement.toDataURL('image/png')
+
+      drawCamera.position.set(cameraDist, cameraDist, cameraDist)
+      drawCamera.up.set(0, 1, 0)
+      drawCamera.lookAt(0, 0, 0)
+      gl.render(drawScene, drawCamera)
+      const urlIso = gl.domElement.toDataURL('image/png')
+
+      gl.setSize(oldSize.x, oldSize.y, false)
+      invalidate()
+
       const [topImg, frontImg, sideImg, isoImg, logoImg] = await Promise.all([
         loadImage(urlTop),
         loadImage(urlFront),
@@ -863,7 +920,7 @@ export default function ExportDrawing({ geometry }) {
         stonesTable,
         inkSaver: exportInkSaver,
       })
-      downloadCanvas(canvas, setIsExporting, modelName, exportFormat)
+      await downloadCanvas(canvas, setIsExporting, modelName, exportFormat)
     }
     run().catch((error) => {
       console.error('Не удалось сформировать техкарту:', error)
@@ -873,10 +930,10 @@ export default function ExportDrawing({ geometry }) {
     return () => {
       cancelled = true
       drawGeometry.dispose()
-      edges.dispose()
+      edgeGeometry?.dispose()
       fillMaterial.dispose()
       outlineMaterial.dispose()
-      line.material.dispose()
+      edgeMaterial?.dispose()
     }
   }, [
     isExporting, geometry, gl, rawStats, material, modelName, modelFileName, modelOwnerName,
@@ -886,13 +943,23 @@ export default function ExportDrawing({ geometry }) {
   return null
 }
 
-function canvasToPdfBlob(canvas) {
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.94)
-  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
-  const binary = atob(base64)
-  const jpeg = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i += 1) jpeg[i] = binary.charCodeAt(i)
+function canvasToJpegBytes(canvas, quality = 0.94) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(async (blob) => {
+      if (!blob) {
+        reject(new Error('Не удалось подготовить изображение для PDF'))
+        return
+      }
+      try {
+        resolve(new Uint8Array(await blob.arrayBuffer()))
+      } catch (error) {
+        reject(error)
+      }
+    }, 'image/jpeg', quality)
+  })
+}
 
+function buildPdfFromJpeg(jpeg, width, height) {
   const encoder = new TextEncoder()
   const chunks = []
   let length = 0
@@ -902,8 +969,6 @@ function canvasToPdfBlob(canvas) {
     length += bytes.length
   }
   const offsets = [0]
-  const width = canvas.width
-  const height = canvas.height
   const pageW = 841.89
   const pageH = 595.28
 
@@ -927,17 +992,26 @@ function canvasToPdfBlob(canvas) {
   return new Blob(chunks, { type: 'application/pdf' })
 }
 
-function downloadCanvas(canvas, setIsExporting, modelName, exportFormat = 'png') {
+function canvasToBlob(canvas, type, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob)
+      else reject(new Error('Не удалось сохранить техкарту'))
+    }, type, quality)
+  })
+}
+
+async function downloadCanvas(canvas, setIsExporting, modelName, exportFormat = 'png') {
   const safeName = String(modelName || 'model').replace(/[\\/:*?"<>|«»]/g, '').trim().replace(/\s+/g, '_') || 'model'
-  if (exportFormat === 'pdf') {
-    downloadBlob(canvasToPdfBlob(canvas), `JewelCast_${safeName}.pdf`)
+  try {
+    if (exportFormat === 'pdf') {
+      const jpeg = await canvasToJpegBytes(canvas)
+      downloadBlob(buildPdfFromJpeg(jpeg, canvas.width, canvas.height), `JewelCast_${safeName}.pdf`)
+      return
+    }
+    const png = await canvasToBlob(canvas, 'image/png')
+    downloadBlob(png, `JewelCast_${safeName}.png`)
+  } finally {
     setIsExporting(false)
-    return
   }
-  const finalUrl = canvas.toDataURL('image/png')
-  const link = document.createElement('a')
-  link.href = finalUrl
-  link.download = `JewelCast_${safeName}.png`
-  link.click()
-  setIsExporting(false)
 }

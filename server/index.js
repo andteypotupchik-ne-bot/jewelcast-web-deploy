@@ -143,41 +143,56 @@ function getUploadConnectOrigin() {
 
 const uploadConnectOrigin = getUploadConnectOrigin()
 
+let cspFileCache = { mtimeMs: -1, size: -1, hashes: null }
+let cspPolicyCache = { checkedAt: 0, value: '' }
+
 function cspAssetHashes() {
   try {
     const htmlPath = path.join(DIST, 'index.html')
     if (!fs.existsSync(htmlPath)) return { scripts: [], styles: [] }
+    const stat = fs.statSync(htmlPath)
+    if (cspFileCache.hashes && cspFileCache.mtimeMs === stat.mtimeMs && cspFileCache.size === stat.size) {
+      return cspFileCache.hashes
+    }
     const html = fs.readFileSync(htmlPath, 'utf8')
     const hash = (value) => `'sha256-${crypto.createHash('sha256').update(value).digest('base64')}'`
     const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((match) => hash(match[1]))
     const styles = [...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => hash(match[1]))
-    return { scripts: [...new Set(scripts)], styles: [...new Set(styles)] }
+    const hashes = { scripts: [...new Set(scripts)], styles: [...new Set(styles)] }
+    cspFileCache = { mtimeMs: stat.mtimeMs, size: stat.size, hashes }
+    return hashes
   } catch (error) {
     console.error('Не удалось вычислить CSP-хеши dist/index.html:', error.message)
     return { scripts: [], styles: [] }
   }
 }
 
-const cspHashes = cspAssetHashes()
-const SCRIPT_CSP = cspHashes.scripts.length
-  ? `'self' ${cspHashes.scripts.join(' ')} blob:`
-  : "'self' 'unsafe-inline' blob:"
-const STYLE_CSP = cspHashes.styles.length
-  ? `'self' ${cspHashes.styles.join(' ')}`
-  : "'self' 'unsafe-inline'"
-const CONTENT_SECURITY_POLICY = [
-  "default-src 'self'",
-  `script-src ${SCRIPT_CSP}`,
-  `style-src ${STYLE_CSP}`,
-  "img-src 'self' data: blob:",
-  "font-src 'self' data:",
-  `connect-src 'self' blob:${uploadConnectOrigin ? ` ${uploadConnectOrigin}` : ''}`,
-  "worker-src 'self' blob:",
-  "object-src 'none'",
-  "base-uri 'self'",
-  "form-action 'self'",
-  "frame-ancestors 'none'",
-].join('; ')
+function currentContentSecurityPolicy() {
+  const now = Date.now()
+  if (cspPolicyCache.value && now - cspPolicyCache.checkedAt < 1000) return cspPolicyCache.value
+  const hashes = cspAssetHashes()
+  const scriptCsp = hashes.scripts.length
+    ? `'self' ${hashes.scripts.join(' ')} blob:`
+    : "'self' 'unsafe-inline' blob:"
+  const styleCsp = hashes.styles.length
+    ? `'self' ${hashes.styles.join(' ')}`
+    : "'self' 'unsafe-inline'"
+  const value = [
+    "default-src 'self'",
+    `script-src ${scriptCsp}`,
+    `style-src ${styleCsp}`,
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    `connect-src 'self' blob:${uploadConnectOrigin ? ` ${uploadConnectOrigin}` : ''}`,
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ')
+  cspPolicyCache = { checkedAt: now, value }
+  return value
+}
 
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -186,7 +201,7 @@ app.use((req, res, next) => {
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()')
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
-  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY)
+  res.setHeader('Content-Security-Policy', currentContentSecurityPolicy())
   if (process.env.NODE_ENV === 'production') {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
   }

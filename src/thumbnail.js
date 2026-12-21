@@ -1,6 +1,5 @@
 import * as THREE from 'three'
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
-import { applyAutoSmoothNormals } from './smoothing'
+import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
 export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height = 420) {
   let renderer = null
@@ -29,7 +28,9 @@ export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height =
     bb.getSize(size)
     const maxSide = Math.max(size.x, size.y, size.z) || 1
     base.scale(1.8 / maxSide, 1.8 / maxSide, 1.8 / maxSide)
-    const geo = applyAutoSmoothNormals(base)
+    // Для маленькой миниатюры достаточно быстрого сглаживания по углу (toCreasedNormals):
+    // полный расчёт фасеток камней на главном потоке заметно подвешивал загрузку больших STL.
+    const geo = toCreasedNormals(base, THREE.MathUtils.degToRad(60))
     geo.computeBoundingBox()
 
     const mesh = new THREE.Mesh(
@@ -55,6 +56,7 @@ export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height =
     const dataUrl = renderer.domElement.toDataURL('image/webp', 0.82)
 
     geo.dispose()
+    if (base !== geo) base.dispose()
     mesh.material.dispose()
     envTexture.dispose()
     pmrem.dispose()
