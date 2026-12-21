@@ -875,6 +875,7 @@ export default function Admin() {
                             <span className="text-sm text-silver font-semibold truncate max-w-[260px]">{model.name}</span>
                             {model.shareAlive && <Badge tone="green">ссылка активна</Badge>}
                             {model.shareAlive && model.shareHasPassword && <Badge tone="gold">пароль</Badge>}
+                            {model.shareAlive && model.shareDownloadsDisabled && <Badge tone="muted">без скачивания</Badge>}
                             {model.portfolioVisible && <Badge tone="silver">портфолио</Badge>}
                             {model.deletedAt && <Badge tone="danger">удалена</Badge>}
                           </div>

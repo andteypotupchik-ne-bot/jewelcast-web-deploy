@@ -158,6 +158,8 @@ export default function PublicViewer() {
   const demoLink = Boolean(meta?.demoLink)
   const canFinish = !readOnlyView && !demoLink
   const model = meta?.model
+  const downloadsDisabled = Boolean(model?.downloadsDisabled)
+  const canDownload = !portfolioView && !downloadsDisabled
   const parts = model?.parts || []
   const stonesFileUrl = model?.stones
     ? `/api/public/${token}/stones?v=${encodeURIComponent(model.stones.createdAt || model.stones.size || '')}`
@@ -315,6 +317,8 @@ export default function PublicViewer() {
             signal: controller.signal,
             onMessage: handlePayload,
           })
+          // Сервер мог закрыть поток после смены условий ссылки — перечитываем метаданные
+          if (!controller.signal.aborted) load()
         } catch (err) {
           if (controller.signal.aborted) break
           if ([401, 403, 404, 410].includes(err?.status)) {
@@ -351,9 +355,16 @@ export default function PublicViewer() {
     setTourOpen(true)
   }, [state, model, isTouchUi, readOnlyView])
 
-  // В режиме только просмотра (портфолио / предпросмотр админа) блокируем сохранение горячей клавишей.
+  // В режиме только просмотра (портфолио / предпросмотр админа) или при запрете
+  // скачивания блокируем сохранение страницы горячей клавишей.
   useEffect(() => {
-    if (!readOnlyView) return undefined
+    if (!canDownload) {
+      setDownload((current) => (current.open ? { ...current, open: false } : current))
+    }
+  }, [canDownload])
+
+  useEffect(() => {
+    if (!readOnlyView && !downloadsDisabled) return undefined
     const onKeyDown = (event) => {
       if ((event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 's') {
         event.preventDefault()
@@ -361,7 +372,7 @@ export default function PublicViewer() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [readOnlyView])
+  }, [readOnlyView, downloadsDisabled])
 
   const hideHint = useCallback(() => {
     setShowGestureHint(false)
@@ -488,10 +499,17 @@ export default function PublicViewer() {
     return () => clearTimeout(timer)
   }, [toast])
 
-  const tourSteps = useMemo(
-    () => (isTouchUi ? MOBILE_PUBLIC_TOUR_STEPS : PUBLIC_TOUR_STEPS),
-    [isTouchUi],
-  )
+  const tourSteps = useMemo(() => {
+    const base = isTouchUi ? MOBILE_PUBLIC_TOUR_STEPS : PUBLIC_TOUR_STEPS
+    if (canDownload) return base
+    return base
+      .filter((step) => step.target !== 'client-download' && step.target !== 'client-card')
+      .map((step) => (
+        step.target === 'client-more'
+          ? { ...step, text: 'Полный экран, подсказки и меню — в кнопке «⋯» в шапке.' }
+          : step
+      ))
+  }, [isTouchUi, canDownload])
 
   const annotations = activeComments
   const unresolvedCount = annotations.filter((comment) => !comment.resolved).length
@@ -539,18 +557,28 @@ export default function PublicViewer() {
   }
 
   const downloadModel = async ({ shrinkPct }) => {
-    if (portfolioView) return
+    if (!canDownload) return
     setDownloading(true)
     try {
-      const partQuery = selectedPart === 'assembly' ? '' : `?part=${encodeURIComponent(selectedPart)}`
-      const response = await fetch(`/api/public/${token}/model${partQuery}`, {
+      const params = new URLSearchParams({ download: '1' })
+      if (selectedPart !== 'assembly') params.set('part', selectedPart)
+      const response = await fetch(`/api/public/${token}/model?${params.toString()}`, {
         credentials: 'include',
         headers: {
           'x-visitor-id': getVisitorId(),
           ...(password ? { 'x-link-password': password } : {}),
         },
       })
-      if (!response.ok) throw new Error('Не удалось скачать модель')
+      if (!response.ok) {
+        let message = 'Не удалось скачать модель'
+        try {
+          const data = await response.json()
+          if (data?.message) message = data.message
+        } catch {
+          // ответ не JSON — оставляем общий текст
+        }
+        throw new Error(message)
+      }
       const buffer = await response.arrayBuffer()
       const geometry = new STLLoader().parse(buffer)
       const factor = shrinkFactor(shrinkPct)
@@ -572,7 +600,7 @@ export default function PublicViewer() {
   }
 
   const downloadCard = ({ format = 'png', inkSaver = false } = {}) => {
-    if (portfolioView) return
+    if (!canDownload) return
     setExportInkSaver(Boolean(inkSaver))
     setExportShrink(0)
     setExportFormat(format)
@@ -738,7 +766,7 @@ export default function PublicViewer() {
   return (
     <div
       className="brand-bg viewport-shell flex flex-col bg-bg text-text overflow-hidden"
-      onContextMenu={portfolioView ? (event) => event.preventDefault() : undefined}
+      onContextMenu={portfolioView || downloadsDisabled ? (event) => event.preventDefault() : undefined}
     >
       {!focusMode && (
         <header className="safe-header relative z-40 bg-panel border-b border-border flex items-center justify-between gap-2 shrink-0">
@@ -766,7 +794,7 @@ export default function PublicViewer() {
               </button>
             )}
 
-            {!portfolioView && (
+            {canDownload && (
               <>
                 <button
                   type="button"
@@ -844,7 +872,7 @@ export default function PublicViewer() {
                     aria-label="Дополнительные действия"
                     className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(280px,calc(100vw-24px))] rounded-2xl border border-border bg-panel p-1.5 shadow-2xl animate-fade-in"
                   >
-                    {!portfolioView && (
+                    {canDownload && (
                       <button
                         type="button"
                         role="menuitem"
@@ -1032,8 +1060,9 @@ export default function PublicViewer() {
                 stats={activeStats}
                 meshCheck={activeMesh}
                 partName={activePartName}
-                onDownloadModel={portfolioView ? undefined : () => setDownload({ open: true, kind: 'model' })}
-                onDownloadCard={portfolioView ? undefined : () => setDownload({ open: true, kind: 'card' })}
+                onDownloadModel={canDownload ? () => setDownload({ open: true, kind: 'model' }) : undefined}
+                onDownloadCard={canDownload ? () => setDownload({ open: true, kind: 'card' }) : undefined}
+                downloadsDisabled={downloadsDisabled && !portfolioView}
                 showCommentsHint={!portfolioView}
               />
             )}
@@ -1101,8 +1130,9 @@ export default function PublicViewer() {
                   stats={activeStats}
                   meshCheck={activeMesh}
                   partName={activePartName}
-                  onDownloadModel={portfolioView ? undefined : () => setDownload({ open: true, kind: 'model' })}
-                  onDownloadCard={portfolioView ? undefined : () => setDownload({ open: true, kind: 'card' })}
+                  onDownloadModel={canDownload ? () => setDownload({ open: true, kind: 'model' }) : undefined}
+                  onDownloadCard={canDownload ? () => setDownload({ open: true, kind: 'card' }) : undefined}
+                  downloadsDisabled={downloadsDisabled && !portfolioView}
                   showCommentsHint={!portfolioView}
                 />
               )}
@@ -1128,7 +1158,7 @@ export default function PublicViewer() {
       )}
 
       <DownloadModal
-        open={download.open}
+        open={download.open && canDownload}
         onClose={() => setDownload({ open: false, kind: download.kind })}
         onConfirm={download.kind === 'card' ? downloadCard : downloadModel}
         material={activeMaterial}

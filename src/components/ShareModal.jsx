@@ -21,6 +21,7 @@ export default function ShareModal({
   modelName,
   shareExpiresAt,
   shareHasPassword,
+  shareDownloadsDisabled = false,
   readOnly = false,
   onShareSettings,
   onRevoke,
@@ -32,6 +33,7 @@ export default function ShareModal({
   const [expiresAt, setExpiresAt] = useState('')
   const [password, setPassword] = useState('')
   const [removePassword, setRemovePassword] = useState(false)
+  const [downloadsDisabled, setDownloadsDisabled] = useState(false)
   const [savingSettings, setSavingSettings] = useState(false)
   const [settingsMessage, setSettingsMessage] = useState('')
   const [settingsError, setSettingsError] = useState('')
@@ -58,9 +60,10 @@ export default function ShareModal({
     setExpiresAt(toLocalInput(shareExpiresAt))
     setPassword('')
     setRemovePassword(false)
+    setDownloadsDisabled(Boolean(shareDownloadsDisabled))
     setSettingsMessage('')
     setSettingsError('')
-    setSettingsOpen(Boolean(shareExpiresAt || shareHasPassword))
+    setSettingsOpen(Boolean(shareExpiresAt || shareHasPassword || shareDownloadsDisabled))
     // Обновляем поля только при открытии окна, чтобы не сбрасывать введённые значения
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
@@ -113,7 +116,7 @@ export default function ShareModal({
         if (Number.isNaN(date.getTime())) throw new Error('Некорректная дата окончания')
         expiresIso = date.toISOString()
       }
-      const payload = { expiresAt: expiresIso }
+      const payload = { expiresAt: expiresIso, downloadsDisabled: Boolean(downloadsDisabled) }
       if (removePassword) payload.password = null
       else if (password.trim()) payload.password = password.trim()
       const result = await api.updateShare(modelId, payload)
@@ -217,7 +220,7 @@ export default function ShareModal({
             >
               <span className="text-xs font-medium text-silver">
                 Настройки ссылки
-                <span className="font-normal text-muted"> · срок и пароль</span>
+                <span className="font-normal text-muted"> · срок, пароль и скачивание</span>
               </span>
               <ChevronDownIcon className={`h-4 w-4 shrink-0 text-muted transition-transform ${settingsOpen ? 'rotate-180' : ''}`} />
             </button>
@@ -247,6 +250,20 @@ export default function ShareModal({
                 />
               </label>
             </div>
+            <label className="flex items-start gap-3 rounded-xl border border-border bg-bg/40 px-3 py-2.5 min-h-11 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={downloadsDisabled}
+                onChange={(event) => { setDownloadsDisabled(event.target.checked); setSettingsMessage('') }}
+                className="w-6 h-6 mt-0.5 accent-silver shrink-0"
+              />
+              <span className="min-w-0">
+                <span className="block text-xs font-medium text-silver">Запретить скачивание по ссылке</span>
+                <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
+                  Клиент сможет смотреть модель в 3D и оставлять правки, но кнопки скачивания STL и техкарты будут скрыты.
+                </span>
+              </span>
+            </label>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -282,11 +299,20 @@ export default function ShareModal({
             </div>
               </div>
             )}
+            {downloadsDisabled && !settingsOpen && (
+              <div className="text-[11px] text-amber-200/80 leading-relaxed">
+                Скачивание по ссылке запрещено — клиент увидит модель только для просмотра и правок.
+              </div>
+            )}
           </div>
         )}
 
         <div className="text-xs text-muted leading-relaxed space-y-1.5">
-          <p>Клиенту не нужна регистрация: он откроет модель в металле, сможет её покрутить, замерить, скачать STL и техкарту.</p>
+          <p>
+            {downloadsDisabled
+              ? 'Клиенту не нужна регистрация: он откроет модель в металле, сможет её покрутить и замерить, но скачивание STL и техкарты по ссылке сейчас запрещено.'
+              : 'Клиенту не нужна регистрация: он откроет модель в металле, сможет её покрутить, замерить, скачать STL и техкарту.'}
+          </p>
           <p>Все просмотры и скачивания появятся в аналитике модели — вы увидите, кто и когда открывал ссылку.</p>
           {readOnly ? (
             <p className="text-amber-200/80">Демо-режим: ссылку можно копировать и отправлять, менять настройки и отзывать её нельзя.</p>

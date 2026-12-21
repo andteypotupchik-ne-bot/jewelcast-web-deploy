@@ -103,6 +103,7 @@ function newDemoModel(user, buffer) {
     shareExpiresAt: null,
     sharePasswordSalt: null,
     sharePasswordHash: null,
+    shareDownloadsDisabled: false,
     createdAt: now,
     updatedAt: now,
     comments: [],
@@ -171,6 +172,7 @@ export async function seedDemo() {
     model.shareExpiresAt = null
     model.sharePasswordSalt = null
     model.sharePasswordHash = null
+    model.shareDownloadsDisabled = false
     model.deletedAt = null
     model.updatedAt = new Date().toISOString()
     if (!model.createdAt) model.createdAt = model.updatedAt

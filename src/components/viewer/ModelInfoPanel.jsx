@@ -13,6 +13,7 @@ export default function ModelInfoPanel({
   onDownloadModel,
   onDownloadCard,
   onImportStones,
+  downloadsDisabled = false,
   showCommentsHint = true,
 }) {
   if (!model?.stats) return null
@@ -131,6 +132,13 @@ export default function ModelInfoPanel({
         >
           {model.portfolioVisible ? 'Показывается в портфолио — скрыть' : 'Показать модель в портфолио'}
         </button>
+      )}
+
+      {downloadsDisabled && (
+        <div className="rounded-lg border border-border bg-bg/40 px-3 py-2.5 text-[11px] text-muted leading-relaxed">
+          <span className="text-silver font-medium">Скачивание отключено.</span>{' '}
+          Дизайнер запретил скачивание STL и техкарты по этой ссылке — модель доступна только для просмотра и правок.
+        </div>
       )}
 
       {(onDownloadModel || onDownloadCard) && (

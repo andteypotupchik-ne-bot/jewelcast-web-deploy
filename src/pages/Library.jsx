@@ -342,6 +342,7 @@ export default function Library() {
             shareFinishedAt: null,
             shareExpiresAt: result.shareExpiresAt ?? null,
             shareHasPassword: Boolean(result.shareHasPassword),
+            shareDownloadsDisabled: Boolean(result.shareDownloadsDisabled),
             shareAlive: true,
           } : m)),
         })
@@ -935,6 +936,7 @@ export default function Library() {
         modelName={share.modelName}
         shareExpiresAt={models.find((m) => m.id === share.id)?.shareExpiresAt}
         shareHasPassword={models.find((m) => m.id === share.id)?.shareHasPassword}
+        shareDownloadsDisabled={models.find((m) => m.id === share.id)?.shareDownloadsDisabled}
         onShareSettings={(settings) => {
           setData((prev) => prev && {
             ...prev,
@@ -942,6 +944,7 @@ export default function Library() {
               ...m,
               shareExpiresAt: settings.shareExpiresAt ?? null,
               shareHasPassword: Boolean(settings.shareHasPassword),
+              shareDownloadsDisabled: Boolean(settings.shareDownloadsDisabled),
               shareAlive: !(settings.shareExpiresAt && new Date(settings.shareExpiresAt).getTime() < Date.now()),
             } : m)),
           })

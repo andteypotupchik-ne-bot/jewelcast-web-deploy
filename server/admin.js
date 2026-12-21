@@ -97,6 +97,7 @@ function safeModelRow(model, owner) {
     deletedAt: model.deletedAt || null,
     shareAlive: isLinkAlive(model),
     shareHasPassword: Boolean(model.sharePasswordHash),
+    shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
     shareExpiresAt: model.shareExpiresAt || null,
     portfolioVisible: Boolean(model.portfolioVisible),
   }

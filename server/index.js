@@ -907,6 +907,7 @@ function publicModel(model, user) {
     shareFinishedAt: model.shareFinishedAt || null,
     shareExpiresAt: model.shareExpiresAt || null,
     shareHasPassword: Boolean(model.sharePasswordHash),
+    shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
     shareAlive: isLinkAlive(model),
     portfolioVisible: Boolean(model.portfolioVisible),
     commentsCount: (model.comments || []).filter((comment) => !comment.hidden).length,
@@ -1840,6 +1841,7 @@ app.get('/api/me/export', requireUser, (req, res) => {
         finishedAt: model.shareFinishedAt || null,
         expiresAt: model.shareExpiresAt || null,
         hasPassword: Boolean(model.sharePasswordHash),
+        downloadsDisabled: Boolean(model.shareDownloadsDisabled),
       },
       parts: (model.parts || []).map((part) => ({
         id: part.id,
@@ -2308,6 +2310,7 @@ async function createModel(req, res) {
     shareExpiresAt: null,
     sharePasswordSalt: null,
     sharePasswordHash: null,
+    shareDownloadsDisabled: false,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     comments: [],
@@ -2622,7 +2625,12 @@ app.post('/api/models/:id/share', requireUser, (req, res) => {
   }
   model.updatedAt = new Date().toISOString()
   save()
-  res.json({ token: model.shareToken, shareExpiresAt: model.shareExpiresAt || null, shareHasPassword: Boolean(model.sharePasswordHash) })
+  res.json({
+    token: model.shareToken,
+    shareExpiresAt: model.shareExpiresAt || null,
+    shareHasPassword: Boolean(model.sharePasswordHash),
+    shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
+  })
 })
 
 app.patch('/api/models/:id/share', requireUser, async (req, res) => {
@@ -2632,6 +2640,7 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
   const body = req.body || {}
   const hasExpires = Object.prototype.hasOwnProperty.call(body, 'expiresAt')
   const hasPassword = Object.prototype.hasOwnProperty.call(body, 'password')
+  const hasDownloadsDisabled = Object.prototype.hasOwnProperty.call(body, 'downloadsDisabled')
   let nextExpiresAt = model.shareExpiresAt || null
   if (hasExpires) {
     const raw = body.expiresAt
@@ -2642,6 +2651,13 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
       if (!Number.isFinite(time)) return res.status(400).json({ error: 'bad_expires', message: 'Некорректная дата окончания' })
       nextExpiresAt = new Date(time).toISOString()
     }
+  }
+  let nextDownloadsDisabled = Boolean(model.shareDownloadsDisabled)
+  if (hasDownloadsDisabled) {
+    if (typeof body.downloadsDisabled !== 'boolean') {
+      return res.status(400).json({ error: 'bad_request', message: 'Параметр downloadsDisabled должен быть true или false' })
+    }
+    nextDownloadsDisabled = body.downloadsDisabled
   }
   let nextPasswordSalt = model.sharePasswordSalt || null
   let nextPasswordHash = model.sharePasswordHash || null
@@ -2662,15 +2678,18 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
       nextPasswordHash = hash
     }
   }
-  // Применяем изменения только после успешной валидации обоих полей
+  // Применяем изменения только после успешной валидации всех полей
   if (hasExpires) model.shareExpiresAt = nextExpiresAt
   if (hasPassword) {
     model.sharePasswordSalt = nextPasswordSalt
     model.sharePasswordHash = nextPasswordHash
   }
+  if (hasDownloadsDisabled) model.shareDownloadsDisabled = nextDownloadsDisabled
   model.updatedAt = new Date().toISOString()
   save()
-  // Меняем условия доступа — старые публичные SSE-подключения должны переподключиться и провериться заново
+  // Сообщаем открытым вкладкам новые условия (в т.ч. запрет скачивания), затем при смене
+  // пароля/срока закрываем публичные SSE — клиенты переподключатся и проверят доступ заново
+  broadcastModel(model, { kind: 'model-updated' })
   if (hasPassword || hasExpires) {
     closeModelStreams(model.id)
   }
@@ -2678,6 +2697,7 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
     ok: true,
     shareExpiresAt: model.shareExpiresAt || null,
     shareHasPassword: Boolean(model.sharePasswordHash),
+    shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
   })
 })
 
@@ -2801,6 +2821,7 @@ app.get('/api/public/:token', async (req, res) => {
         ownerName: model.ownerName,
         ownerId: portfolioView ? model.ownerId : undefined,
         smoothing: model.smoothing !== false,
+        downloadsDisabled: Boolean(model.shareDownloadsDisabled),
         hasStones: Boolean(model.stones),
         stones: model.stones
           ? { fileName: model.stones.fileName, size: model.stones.size, createdAt: model.stones.createdAt }
@@ -2846,6 +2867,7 @@ app.get('/api/public/:token', async (req, res) => {
       createdAt: model.createdAt,
       ownerName: model.ownerName,
       smoothing: model.smoothing !== false,
+      downloadsDisabled: Boolean(model.shareDownloadsDisabled),
       hasStones: Boolean(model.stones),
       stones: model.stones
         ? { fileName: model.stones.fileName, size: model.stones.size, createdAt: model.stones.createdAt }
@@ -2873,8 +2895,13 @@ app.get('/api/public/:token/model', async (req, res) => {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много скачиваний. Попробуйте позже.' })
   }
   const portfolioView = isPortfolioToken(req.params.token)
-  if (portfolioView && req.query.download === '1') {
-    return res.status(403).json({ error: 'download_disabled', message: 'Скачивание моделей из портфолио отключено' })
+  if (req.query.download === '1') {
+    if (portfolioView) {
+      return res.status(403).json({ error: 'download_disabled', message: 'Скачивание моделей из портфолио отключено' })
+    }
+    if (model.shareDownloadsDisabled) {
+      return res.status(403).json({ error: 'downloads_disabled', message: 'Скачивание по этой ссылке отключено дизайнером' })
+    }
   }
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
@@ -2928,6 +2955,9 @@ app.post('/api/public/:token/events', async (req, res) => {
   const type = String(req.body?.type || '')
   if (!['download-model', 'download-card', 'measure', 'view', 'no-edits'].includes(type)) {
     return res.status(400).json({ error: 'bad_type' })
+  }
+  if (model.shareDownloadsDisabled && (type === 'download-model' || type === 'download-card')) {
+    return res.status(403).json({ error: 'downloads_disabled', message: 'Скачивание по этой ссылке отключено дизайнером' })
   }
   const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
   // Дедупликация: защищает аналитику от двойных кликов и случайных повторов

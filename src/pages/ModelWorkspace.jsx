@@ -230,6 +230,7 @@ export default function ModelWorkspace() {
             shareRevokedAt: null,
             shareExpiresAt: result.shareExpiresAt ?? null,
             shareHasPassword: Boolean(result.shareHasPassword),
+            shareDownloadsDisabled: Boolean(result.shareDownloadsDisabled),
             shareAlive: true,
           },
         }))
@@ -740,6 +741,7 @@ export default function ModelWorkspace() {
         modelName={model.name}
         shareExpiresAt={model.shareExpiresAt}
         shareHasPassword={model.shareHasPassword}
+        shareDownloadsDisabled={model.shareDownloadsDisabled}
         onShareSettings={(settings) => {
           setData((prev) => ({
             ...prev,
@@ -747,6 +749,7 @@ export default function ModelWorkspace() {
               ...prev.model,
               shareExpiresAt: settings.shareExpiresAt ?? null,
               shareHasPassword: Boolean(settings.shareHasPassword),
+              shareDownloadsDisabled: Boolean(settings.shareDownloadsDisabled),
               shareAlive: Boolean(prev.model.shareToken && !prev.model.shareRevokedAt && !(settings.shareExpiresAt && new Date(settings.shareExpiresAt).getTime() < Date.now())),
             },
           }))

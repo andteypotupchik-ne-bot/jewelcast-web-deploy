@@ -1612,6 +1612,132 @@ test('admin 2FA: setup, login challenge, recovery codes, disable and admin gate'
   assert.equal(simpleLogin.data.twoFactorRequired, undefined)
 })
 
+test('share link download prohibition: settings, public meta, 403 on download/events, live SSE and restore', async (t) => {
+  const server = await startServer({})
+  t.after(() => server.stop())
+  const { base } = server
+  const owner = createClient(base)
+  const register = await owner.request('/api/auth/register', {
+    method: 'POST',
+    json: { email: 'downloads-owner@example.test', name: 'Downloads Owner', password: 'downloads-pass-123' },
+  })
+  assert.equal(register.status, 200)
+  const upload = await owner.request('/api/models', {
+    method: 'POST',
+    json: { name: 'Download Test Ring', fileName: 'downloads.stl', dataBase64: tinyBinaryStl().toString('base64') },
+  })
+  assert.equal(upload.status, 200)
+  const modelId = upload.data.model.id
+  assert.equal(upload.data.model.shareDownloadsDisabled, false)
+
+  const share = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
+  assert.equal(share.status, 200)
+  assert.equal(share.data.shareDownloadsDisabled, false)
+  const token = share.data.token
+  const visitor = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+  const publicMeta = (headers = {}) => fetch(`${base}/api/public/${token}`, { headers: { 'x-visitor-id': visitor, ...headers } })
+
+  // Невалидное значение не должно менять срок/настройку
+  const futureIso = new Date(Date.now() + 60 * 60 * 1000).toISOString()
+  const badPatch = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { expiresAt: futureIso, downloadsDisabled: 'yes' },
+  })
+  assert.equal(badPatch.status, 400)
+  assert.equal(badPatch.data.error, 'bad_request')
+  const afterBad = await owner.request(`/api/models/${modelId}`)
+  assert.equal(afterBad.data.model.shareExpiresAt, null)
+  assert.equal(afterBad.data.model.shareDownloadsDisabled, false)
+
+  const stream = await openSSE(`${base}/api/public/${token}/stream`, { 'x-visitor-id': visitor })
+  assert.equal(stream.response.status, 200)
+  assert.ok(await stream.waitFor((frame) => frame.kind === 'connected'))
+
+  const disable = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { downloadsDisabled: true },
+  })
+  assert.equal(disable.status, 200)
+  assert.equal(disable.data.shareDownloadsDisabled, true)
+  assert.ok(await stream.waitFor((frame) => frame.kind === 'model-updated'), 'open public viewer must get model-updated on setting change')
+  assert.equal((await owner.request(`/api/models/${modelId}`)).data.model.shareDownloadsDisabled, true)
+  assert.equal((await publicMeta().then((r) => r.json())).model.downloadsDisabled, true)
+
+  const blockedDownload = await fetch(`${base}/api/public/${token}/model?download=1`, {
+    headers: { 'x-visitor-id': visitor },
+  })
+  assert.equal(blockedDownload.status, 403)
+  assert.equal((await blockedDownload.json()).error, 'downloads_disabled')
+  const viewerGeometry = await fetch(`${base}/api/public/${token}/model`, {
+    headers: { 'x-visitor-id': visitor },
+  })
+  assert.equal(viewerGeometry.status, 200, '3D viewer still needs geometry without download=1')
+  assert.equal((await viewerGeometry.json().catch(() => null)), null)
+
+  const blockedEvent = await fetch(`${base}/api/public/${token}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
+    body: JSON.stringify({ visitorId: visitor, type: 'download-model' }),
+  })
+  assert.equal(blockedEvent.status, 403)
+  assert.equal((await blockedEvent.json()).error, 'downloads_disabled')
+  const blockedCardEvent = await fetch(`${base}/api/public/${token}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
+    body: JSON.stringify({ visitorId: visitor, type: 'download-card' }),
+  })
+  assert.equal(blockedCardEvent.status, 403)
+  const measureEvent = await fetch(`${base}/api/public/${token}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
+    body: JSON.stringify({ visitorId: visitor, type: 'measure' }),
+  })
+  assert.equal(measureEvent.status, 200)
+
+  const exported = await owner.request('/api/me/export')
+  assert.equal(exported.data.models.find((m) => m.id === modelId).share.downloadsDisabled, true)
+
+  // Снятие запрета возвращает скачивание и снова уведомляет открытые вкладки
+  const enable = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { downloadsDisabled: false },
+  })
+  assert.equal(enable.status, 200)
+  assert.equal(enable.data.shareDownloadsDisabled, false)
+  assert.ok(await stream.waitFor((frame) => frame.kind === 'model-updated' && frame.modelId === modelId))
+  assert.equal((await publicMeta().then((r) => r.json())).model.downloadsDisabled, false)
+  const allowedDownload = await fetch(`${base}/api/public/${token}/model?download=1`, {
+    headers: { 'x-visitor-id': visitor },
+  })
+  assert.equal(allowedDownload.status, 200)
+  assert.match(allowedDownload.headers.get('content-disposition') || '', /attachment/)
+  const allowedEvent = await fetch(`${base}/api/public/${token}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
+    body: JSON.stringify({ visitorId: visitor, type: 'download-model' }),
+  })
+  assert.equal(allowedEvent.status, 200)
+  stream.close()
+
+  // Настройка сохраняется при пересоздании ссылки и не даёт чужому пользователю её менять
+  await owner.request(`/api/models/${modelId}/share`, { method: 'PATCH', json: { downloadsDisabled: true } })
+  await owner.request(`/api/models/${modelId}/share/revoke`, { method: 'POST' })
+  const fresh = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
+  assert.equal(fresh.status, 200)
+  assert.notEqual(fresh.data.token, token)
+  assert.equal(fresh.data.shareDownloadsDisabled, true)
+  const foreign = createClient(base)
+  await foreign.request('/api/auth/register', {
+    method: 'POST',
+    json: { email: 'downloads-foreign@example.test', name: 'Foreign', password: 'foreign-pass-123' },
+  })
+  const foreignPatch = await foreign.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { downloadsDisabled: false },
+  })
+  assert.equal(foreignPatch.status, 404)
+})
+
 test('existing unverified owner account is approved once by startup migration', async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jewelcast-owner-migration-'))
   fs.mkdirSync(path.join(dataDir, 'uploads'), { recursive: true })
