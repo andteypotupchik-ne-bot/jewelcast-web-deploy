@@ -9,7 +9,7 @@ const eventMeta = {
   'download-model': { icon: DownloadIcon, label: 'Скачал STL', tone: 'success' },
   'download-card': { icon: DownloadIcon, label: 'Скачал техкарту', tone: 'success' },
   comment: { icon: MessageIcon, label: 'Оставил правку', tone: 'danger' },
-  'no-edits': { icon: CheckIcon, label: 'Правки не нужны', tone: 'success' },
+  'no-edits': { icon: CheckIcon, label: 'Всё готово — ссылка закрыта', tone: 'success' },
   delete: { icon: UserIcon, label: 'Удалил у себя', tone: 'default' },
   measure: { icon: ChartIcon, label: 'Замерял', tone: 'default' },
 }

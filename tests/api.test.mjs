@@ -628,26 +628,6 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(ownerEvent.event.visitorId, VISITOR_B)
     assert.equal(typeof ownerEvent.event.visitorLabel, 'string')
 
-    // Клиент сообщает, что правки не нужны: событие приходит владельцу и публичному SSE без visitorId
-    const noEdits = await fetch(`${base}/api/public/${shareToken}/events`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-visitor-id': VISITOR_C },
-      body: JSON.stringify({ visitorId: VISITOR_C, type: 'no-edits' }),
-    })
-    assert.equal(noEdits.status, 200)
-    const publicNoEdits = await publicStream.waitFor((frame) => frame.kind === 'event' && frame.event?.type === 'no-edits')
-    assert.ok(publicNoEdits)
-    assert.equal(JSON.stringify(publicNoEdits).includes(VISITOR_C), false)
-    const ownerNoEdits = await ownerStream.waitFor((frame) => frame.kind === 'event' && frame.event?.type === 'no-edits')
-    assert.ok(ownerNoEdits)
-    assert.equal(ownerNoEdits.event.visitorId, VISITOR_C)
-    const duplicateNoEdits = await fetch(`${base}/api/public/${shareToken}/events`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-visitor-id': VISITOR_C },
-      body: JSON.stringify({ visitorId: VISITOR_C, type: 'no-edits' }),
-    })
-    assert.equal((await duplicateNoEdits.json()).deduped, true)
-
     // Защита паролем закрывает старые публичные SSE и требует заголовок
     const protect = await owner.request(`/api/models/${modelId}/share`, {
       method: 'PATCH',
@@ -781,6 +761,62 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(revokedMeta.status, 404)
     publicStream.close()
     ownerStream.close()
+
+    // Клиент нажимает «Всё готово»: ссылка закрывается, событие уходит владельцу, публичный SSE закрывается
+    const clearPassword = await owner.request(`/api/models/${modelId}/share`, {
+      method: 'PATCH',
+      json: { password: null },
+    })
+    assert.equal(clearPassword.status, 200)
+    const finishShare = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
+    assert.equal(finishShare.status, 200)
+    const finishToken = finishShare.data.token
+    assert.notEqual(finishToken, shareToken)
+    const finishPublicStream = await openSSE(`${base}/api/public/${finishToken}/stream`, {
+      'x-visitor-id': VISITOR_A,
+    })
+    assert.equal(finishPublicStream.response.status, 200)
+    const finishOwnerStream = await openSSE(`${base}/api/models/${modelId}/stream`, { Cookie: owner.cookie })
+    assert.equal(finishOwnerStream.response.status, 200)
+    const finishEvent = await fetch(`${base}/api/public/${finishToken}/events`, {
+      method: 'POST',
+      headers: linkHeaders(VISITOR_C),
+      body: JSON.stringify({ visitorId: VISITOR_C, type: 'no-edits' }),
+    })
+    assert.equal(finishEvent.status, 200)
+    assert.equal((await finishEvent.json()).linkClosed, true)
+    const publicFinish = await finishPublicStream.waitFor((frame) => frame.kind === 'event' && frame.event?.type === 'no-edits')
+    assert.ok(publicFinish)
+    assert.equal(JSON.stringify(publicFinish).includes(VISITOR_C), false)
+    const ownerFinish = await finishOwnerStream.waitFor((frame) => frame.kind === 'event' && frame.event?.type === 'no-edits')
+    assert.ok(ownerFinish)
+    assert.equal(ownerFinish.event.visitorId, VISITOR_C)
+    assert.equal(await finishPublicStream.waitClosed(), true)
+    const finishedMeta = await fetch(`${base}/api/public/${finishToken}`, {
+      headers: { 'x-visitor-id': VISITOR_A },
+    })
+    assert.equal(finishedMeta.status, 404)
+    assert.equal((await finishedMeta.json()).error, 'link_finished')
+    const ownerAfterFinish = await owner.request(`/api/models/${modelId}`)
+    assert.equal(ownerAfterFinish.data.model.shareAlive, false)
+    assert.equal(typeof ownerAfterFinish.data.model.shareFinishedAt, 'string')
+    const replayFinish = await fetch(`${base}/api/public/${finishToken}/events`, {
+      method: 'POST',
+      headers: linkHeaders(VISITOR_C),
+      body: JSON.stringify({ visitorId: VISITOR_C, type: 'no-edits' }),
+    })
+    assert.equal(replayFinish.status, 404)
+
+    // После «Всё готово» дизайнер создаёт новую ссылку — старая остаётся закрытой
+    const nextShare = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
+    assert.equal(nextShare.status, 200)
+    assert.notEqual(nextShare.data.token, finishToken)
+    const nextMeta = await fetch(`${base}/api/public/${nextShare.data.token}`, {
+      headers: { 'x-visitor-id': VISITOR_A },
+    })
+    assert.equal(nextMeta.status, 200)
+    finishPublicStream.close()
+    finishOwnerStream.close()
   })
 
   await t.test('deleting a model removes its uploaded files', async () => {
@@ -1222,6 +1258,14 @@ test('public demo account is read-only in protected mode', async (t) => {
   assert.equal(deleteAccount.status, 403)
   const demoMeta = await fetch(`${base}/api/public/demo-link`).then((response) => response.json())
   assert.equal(demoMeta.model?.name, 'JewelCast')
+  assert.equal(demoMeta.demoLink, true)
+  const demoFinish = await fetch(`${base}/api/public/demo-link/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-visitor-id': VISITOR_A },
+    body: JSON.stringify({ visitorId: VISITOR_A, type: 'no-edits' }),
+  })
+  assert.equal(demoFinish.status, 403)
+  assert.equal((await demoFinish.json()).error, 'demo_protected')
   const logout = await client.request('/api/auth/logout', { method: 'POST' })
   assert.equal(logout.status, 200)
 })

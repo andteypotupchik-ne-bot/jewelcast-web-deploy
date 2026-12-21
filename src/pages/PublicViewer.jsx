@@ -28,7 +28,6 @@ const TABS = [
 
 const PUBLIC_TOUR_KEY = 'jewelcast_public_tour_v1'
 const TOUCH_HINT_KEY = 'jewelcast_public_touch_hint_v1'
-const NO_EDITS_KEY = 'jewelcast_no_edits_v1_'
 const PUBLIC_TOUR_STEPS = [
   {
     target: 'client-view',
@@ -148,13 +147,15 @@ export default function PublicViewer() {
   const [passwordInput, setPasswordInput] = useState('')
   const [passwordError, setPasswordError] = useState('')
   const [tourOpen, setTourOpen] = useState(false)
-  const [noEditsSent, setNoEditsSent] = useState(false)
-  const [sendingNoEdits, setSendingNoEdits] = useState(false)
+  const [finishOpen, setFinishOpen] = useState(false)
+  const [finishing, setFinishing] = useState(false)
 
   const visitorLabel = meta?.visitor?.label || ''
   const adminPreview = Boolean(meta?.adminPreview)
   const portfolioView = Boolean(meta?.portfolioView)
   const readOnlyView = adminPreview || portfolioView
+  const demoLink = Boolean(meta?.demoLink)
+  const canFinish = !readOnlyView && !demoLink
   const model = meta?.model
   const parts = model?.parts || []
   const activePart = selectedPart === 'assembly' ? null : parts.find((part) => part.id === selectedPart) || null
@@ -214,11 +215,8 @@ export default function PublicViewer() {
     setSelectedComment(null)
     setError('')
     setPasswordError('')
-    try {
-      setNoEditsSent(Boolean(localStorage.getItem(`${NO_EDITS_KEY}${token}`)))
-    } catch {
-      setNoEditsSent(false)
-    }
+    setFinishOpen(false)
+    setFinishing(false)
     load()
   }, [load, token])
 
@@ -576,24 +574,27 @@ export default function PublicViewer() {
     setToast('Готовим техкарту — файл скачается автоматически')
   }
 
-  const markNoEdits = async () => {
-    if (readOnlyView || noEditsSent || sendingNoEdits) return
-    setSendingNoEdits(true)
+  const askFinish = () => {
+    if (!canFinish || finishing) return
+    setMoreOpen(false)
+    setPanelOpen(false)
+    setError('')
+    setFinishOpen(true)
+  }
+
+  const confirmFinish = async () => {
+    if (!canFinish || finishing) return
+    setFinishing(true)
     setError('')
     try {
-      const result = await api.publicEvent(token, { type: 'no-edits' })
-      setNoEditsSent(true)
-      try {
-        localStorage.setItem(`${NO_EDITS_KEY}${token}`, '1')
-      } catch {
-        // ignore
-      }
-      setMoreOpen(false)
-      setToast(result?.deduped ? 'Дизайнер уже получил: правки не нужны' : 'Дизайнеру отправлено: правки не нужны')
+      await api.publicEvent(token, { type: 'no-edits' })
+      setFinishOpen(false)
+      setState('finished')
     } catch (err) {
-      setError(err.message || 'Не удалось отправить')
+      setFinishOpen(false)
+      setError(err.message || 'Не удалось закрыть ссылку')
     } finally {
-      setSendingNoEdits(false)
+      setFinishing(false)
     }
   }
 
@@ -634,6 +635,31 @@ export default function PublicViewer() {
               если изделие понадобится снова, он пришлёт новую ссылку.
             </p>
             <Link to="/" className="inline-flex mt-6 h-10 px-4 items-center rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition">
+              На главную JewelCast
+            </Link>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  if (state === 'finished') {
+    return (
+      <div className="brand-bg viewport-min bg-bg text-text flex flex-col">
+        <PublicHeader minimal />
+        <div className="flex-1 flex items-center justify-center px-6">
+          <div className="max-w-md text-center">
+            <div className="w-14 h-14 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 flex items-center justify-center mx-auto">
+              <CheckIcon className="w-6 h-6" />
+            </div>
+            <h1 className="text-xl font-bold text-white mt-5">Всё готово!</h1>
+            <p className="text-sm text-muted mt-3 leading-relaxed">
+              Дизайнер получил уведомление, что правки не нужны. Ссылка закрыта и больше не открывается.
+            </p>
+            <p className="text-xs text-amber-200/80 mt-2 leading-relaxed">
+              Если позже понадобятся изменения, попросите у дизайнера новую ссылку — эта восстановиться не сможет.
+            </p>
+            <Link to="/" className="inline-flex mt-6 h-11 px-4 items-center rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition">
               На главную JewelCast
             </Link>
           </div>
@@ -718,21 +744,17 @@ export default function PublicViewer() {
           </div>
 
           <div className="flex items-center gap-1.5 desktop:gap-2 shrink-0">
-            {!readOnlyView && (
+            {canFinish && (
               <button
                 type="button"
-                onClick={markNoEdits}
-                disabled={noEditsSent || sendingNoEdits}
-                title="Сообщить дизайнеру, что правки не нужны"
-                aria-label="Правки не нужны"
-                className={`hidden desktop:inline-flex h-10 px-3 rounded-xl border text-xs font-semibold items-center gap-1.5 transition-colors shrink-0 ${
-                  noEditsSent || sendingNoEdits
-                    ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200 cursor-default'
-                    : 'border-emerald-400/40 text-emerald-200 hover:bg-emerald-400/10'
-                }`}
+                onClick={askFinish}
+                disabled={finishing}
+                title="Всё готово — закрыть ссылку и сообщить дизайнеру"
+                aria-label="Всё готово — закрыть ссылку"
+                className="hidden desktop:inline-flex h-10 px-3 rounded-xl border border-emerald-400/40 text-emerald-200 hover:bg-emerald-400/10 text-xs font-semibold items-center gap-1.5 transition-colors shrink-0 disabled:opacity-60"
               >
-                {sendingNoEdits ? <Spinner className="w-4 h-4" /> : <CheckIcon className="w-4 h-4" />}
-                {noEditsSent ? 'Правки не нужны ✓' : 'Правки не нужны'}
+                {finishing ? <Spinner className="w-4 h-4" /> : <CheckIcon className="w-4 h-4" />}
+                Всё готово
               </button>
             )}
 
@@ -850,22 +872,26 @@ export default function PublicViewer() {
                     )}
                     {!readOnlyView && (
                       <>
-                        <div className="my-1.5 h-px bg-border" />
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={markNoEdits}
-                          disabled={noEditsSent || sendingNoEdits}
-                          className={`${menuItem} text-emerald-200 disabled:opacity-70`}
-                        >
-                          {sendingNoEdits ? <Spinner className="w-4 h-4 shrink-0" /> : <CheckIcon className="w-4 h-4 shrink-0" />}
-                          <span className="flex-1">
-                            {noEditsSent ? 'Правки не нужны ✓' : 'Правки не нужны'}
-                            <span className="block text-[10px] text-muted mt-0.5">
-                              {noEditsSent ? 'Дизайнеру уже отправлено' : 'Сообщить дизайнеру'}
-                            </span>
-                          </span>
-                        </button>
+                        {canFinish && (
+                          <>
+                            <div className="my-1.5 h-px bg-border" />
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={askFinish}
+                              disabled={finishing}
+                              className={`${menuItem} text-emerald-200 disabled:opacity-70`}
+                            >
+                              {finishing ? <Spinner className="w-4 h-4 shrink-0" /> : <CheckIcon className="w-4 h-4 shrink-0" />}
+                              <span className="flex-1">
+                                Всё готово
+                                <span className="block text-[10px] text-muted mt-0.5">
+                                  Закрыть ссылку и сообщить дизайнеру
+                                </span>
+                              </span>
+                            </button>
+                          </>
+                        )}
                         <div className="my-1.5 h-px bg-border" />
                         <button
                           type="button"
@@ -1015,9 +1041,8 @@ export default function PublicViewer() {
                 onSelect={setSelectedComment}
                 onDelete={readOnlyView ? undefined : setCommentToDelete}
                 onStartComment={readOnlyView ? undefined : startComment}
-                onNoEdits={readOnlyView ? undefined : markNoEdits}
-                noEditsSent={noEditsSent}
-                noEditsBusy={sendingNoEdits}
+                onNoEdits={canFinish ? askFinish : undefined}
+                noEditsBusy={finishing}
               />
             )}
           </div>
@@ -1085,9 +1110,8 @@ export default function PublicViewer() {
                   onSelect={setSelectedComment}
                   onDelete={readOnlyView ? undefined : setCommentToDelete}
                   onStartComment={readOnlyView ? undefined : startComment}
-                  onNoEdits={readOnlyView ? undefined : markNoEdits}
-                  noEditsSent={noEditsSent}
-                  noEditsBusy={sendingNoEdits}
+                  onNoEdits={canFinish ? askFinish : undefined}
+                  noEditsBusy={finishing}
                 />
               )}
             </div>
@@ -1168,6 +1192,43 @@ export default function PublicViewer() {
         <p className="text-sm text-muted leading-relaxed">
           Метка на модели и комментарий исчезнут. Дизайнер больше не увидит эту правку.
         </p>
+      </Modal>
+
+      <Modal
+        open={finishOpen}
+        onClose={finishing ? undefined : () => setFinishOpen(false)}
+        title="Всё готово?"
+        subtitle="Закрыть ссылку и сообщить дизайнеру"
+        footer={
+          <div className="flex flex-col-reverse sm:flex-row gap-2">
+            <button
+              type="button"
+              onClick={confirmFinish}
+              disabled={finishing}
+              className="w-full sm:flex-1 h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+            >
+              {finishing && <Spinner className="w-4 h-4" />}
+              Да, всё готово
+            </button>
+            <button
+              type="button"
+              onClick={() => setFinishOpen(false)}
+              disabled={finishing}
+              className="w-full sm:w-auto h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
+            >
+              Отмена
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-3 text-sm text-muted leading-relaxed">
+          <div className="rounded-xl border border-amber-400/35 bg-amber-400/10 px-3.5 py-3 text-xs text-amber-100 leading-relaxed">
+            <b>Внимание:</b> после нажатия «Да, всё готово» эта ссылка будет удалена и перестанет открываться у вас и у других получателей.
+          </div>
+          <p>
+            Дизайнер получит уведомление, что правки не нужны. Если позже понадобятся изменения, для последующих правок понадобится создать новую ссылку — восстановить эту будет нельзя.
+          </p>
+        </div>
       </Modal>
 
       {(toast || error) && (

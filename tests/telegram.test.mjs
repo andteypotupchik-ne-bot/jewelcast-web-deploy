@@ -86,6 +86,9 @@ test('no-edits notification escapes content and adds buttons', () => {
     appUrl: 'https://example.com/',
   })
   assert.ok(built.html.includes('Правки не нужны'))
+  assert.ok(built.html.includes('Всё готово'))
+  assert.ok(built.html.includes('Ссылка закрыта'))
+  assert.ok(built.html.includes('новую ссылку'))
   assert.ok(built.html.includes('Серьги &lt;script&gt;'))
   assert.ok(built.html.includes('Гость &lt;7&gt;'))
   assert.ok(!built.html.includes('<script>'))

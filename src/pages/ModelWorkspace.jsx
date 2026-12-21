@@ -151,7 +151,7 @@ export default function ModelWorkspace() {
         else if (ev.type === 'download-model') setToast(`${who} скачал STL`)
         else if (ev.type === 'download-card') setToast(`${who} скачал техкарту`)
         else if (ev.type === 'comment') setToast(`${who} оставил правку`)
-        else if (ev.type === 'no-edits') setToast(`${who}: правки не нужны`)
+        else if (ev.type === 'no-edits') setToast(`${who}: всё готово — ссылка закрыта`)
       } else if (payload.kind === 'comment-added' && payload.authorType === 'client') {
         setToast('Клиент оставил новую правку')
       } else if (payload.kind === 'comment-updated' && payload.authorType === 'client') {

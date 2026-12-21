@@ -132,6 +132,7 @@ export async function seedDemo() {
     if (!model.thumbnail) model.thumbnail = '/demo-thumb.png'
     model.shareToken = DEMO_SHARE_TOKEN
     model.shareRevokedAt = null
+    model.shareFinishedAt = null
     model.shareExpiresAt = null
     model.sharePasswordSalt = null
     model.sharePasswordHash = null

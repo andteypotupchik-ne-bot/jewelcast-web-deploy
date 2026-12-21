@@ -27,7 +27,6 @@ export default function CommentsPanel({
   onModerate,
   onStartComment,
   onNoEdits,
-  noEditsSent = false,
   noEditsBusy = false,
   busyId,
 }) {
@@ -91,19 +90,20 @@ export default function CommentsPanel({
         </div>
 
         {onNoEdits && (
-          <button
-            type="button"
-            onClick={onNoEdits}
-            disabled={noEditsSent || noEditsBusy}
-            className={`mt-3 w-full h-11 desktop:h-9 rounded-lg border text-xs desktop:text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
-              noEditsSent || noEditsBusy
-                ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200 cursor-default'
-                : 'border-emerald-400/40 text-emerald-200 hover:bg-emerald-400/10'
-            }`}
-          >
-            {noEditsBusy ? <Spinner className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" /> : <CheckIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />}
-            {noEditsSent ? 'Правки не нужны — отправлено' : 'Правки не нужны'}
-          </button>
+          <div className="mt-3">
+            <button
+              type="button"
+              onClick={onNoEdits}
+              disabled={noEditsBusy}
+              className="w-full h-11 desktop:h-9 rounded-lg border border-emerald-400/40 text-emerald-200 hover:bg-emerald-400/10 transition-colors disabled:opacity-60 text-xs desktop:text-[11px] font-semibold inline-flex items-center justify-center gap-1.5"
+            >
+              {noEditsBusy ? <Spinner className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" /> : <CheckIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />}
+              {noEditsBusy ? 'Закрываем ссылку…' : 'Всё готово'}
+            </button>
+            <div className="mt-1.5 text-[10px] text-muted leading-relaxed text-center">
+              Ссылка закроется. Для новых правок дизайнер создаст новую.
+            </div>
+          </div>
         )}
 
         {comments.length > 0 && (
@@ -156,7 +156,7 @@ export default function CommentsPanel({
                   {isDesigner
                     ? 'Оставьте первую правку — она появится меткой на модели.'
                     : onNoEdits
-                      ? 'Оставьте правку по кнопке ниже или нажмите «Правки не нужны».'
+                      ? 'Оставьте правку по кнопке ниже или нажмите «Всё готово».'
                       : 'Нажмите кнопку ниже и кликните по изделию в нужном месте.'}
                 </div>
                 {onStartComment && (

@@ -443,6 +443,13 @@ async function checkPublicAccess(req, res, model) {
     return true
   }
   if (!isLinkAlive(model)) {
+    if (model && !model.deletedAt && model.shareFinishedAt && !isLinkExpired(model)) {
+      res.status(404).json({
+        error: 'link_finished',
+        message: 'Клиент нажал «Всё готово» — ссылка закрыта. Для новых правок попросите дизайнера создать новую ссылку.',
+      })
+      return false
+    }
     res.status(404).json({
       error: 'not_found',
       message: isLinkExpired(model) ? 'Срок действия ссылки истёк' : 'Ссылка недействительна или модель удалена',
@@ -739,6 +746,7 @@ function publicModel(model, user) {
     updatedAt: model.updatedAt,
     shareToken: model.shareToken || null,
     shareRevokedAt: model.shareRevokedAt || null,
+    shareFinishedAt: model.shareFinishedAt || null,
     shareExpiresAt: model.shareExpiresAt || null,
     shareHasPassword: Boolean(model.sharePasswordHash),
     shareAlive: isLinkAlive(model),
@@ -1992,6 +2000,7 @@ app.post('/api/models/:id/share', requireUser, (req, res) => {
   if (!model.shareToken || model.shareRevokedAt || isLinkExpired(model)) {
     model.shareToken = crypto.randomBytes(20).toString('hex')
     model.shareRevokedAt = null
+    model.shareFinishedAt = null
     if (isLinkExpired(model)) model.shareExpiresAt = null
   }
   model.updatedAt = new Date().toISOString()
@@ -2195,6 +2204,7 @@ app.get('/api/public/:token', async (req, res) => {
   }
   res.json({
     deleted: false,
+    demoLink: model.shareToken === 'demo-link',
     model: {
       name: model.name,
       fileName: model.fileName,
@@ -2272,6 +2282,9 @@ app.post('/api/public/:token/events', async (req, res) => {
   if (lastSame && Date.now() - new Date(lastSame.at).getTime() < dedupeWindowMs) {
     return res.json({ ok: true, deduped: true })
   }
+  if (type === 'no-edits' && (model.shareToken === 'demo-link' || model.id === 'demo-model')) {
+    return res.status(403).json({ error: 'demo_protected', message: 'Демо-ссылка всегда остаётся доступной для просмотра.' })
+  }
   if (type === 'no-edits' && !checkRateLimit(`public-no-edits:${model.id}`, 12, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много уведомлений. Попробуйте позже.' })
   }
@@ -2282,12 +2295,20 @@ app.post('/api/public/:token/events', async (req, res) => {
     kind: req.body?.kind ? String(req.body.kind).slice(0, 40) : null,
   })
   if (type === 'no-edits') {
+    const finishedAt = new Date().toISOString()
+    model.shareRevokedAt = finishedAt
+    model.shareFinishedAt = finishedAt
+    model.updatedAt = finishedAt
+    closeModelStreams(model.id)
     const owner = db.users.find((item) => item.id === model.ownerId)
     if (owner) {
       void notifyNoEdits({ model, owner, visitorLabel: visitor?.label }).catch((error) => {
         console.error('No-edits notification failed:', error.message)
       })
     }
+    save()
+    res.json({ ok: true, linkClosed: true })
+    return
   }
   saveSoon()
   res.json({ ok: true })

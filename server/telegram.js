@@ -225,11 +225,12 @@ export function buildNoEditsNotification({ model, visitorLabel, appUrl = getAppU
     ? `${base}/#/v/${encodeURIComponent(model.shareToken)}`
     : null
   const html = [
-    '✅ <b>Правки не нужны</b>',
+    '✅ <b>Клиент нажал «Всё готово»</b>',
     `<b>Модель:</b> «${escapeHtml(modelName)}»`,
     `<b>Клиент:</b> ${escapeHtml(who)}`,
     '',
-    'Клиент сообщил, что правки к модели не требуются.',
+    'Правки не нужны. Ссылка закрыта и больше не открывается.',
+    'Для новых правок создайте новую ссылку в кабинете.',
   ].join('\n')
   const buttons = [[{ text: 'Открыть модель', url: modelUrl }]]
   if (publicUrl) buttons.push([{ text: 'Публичная ссылка', url: publicUrl }])

@@ -213,7 +213,7 @@ export default function Library() {
         else if (ev.type === 'download-model') text = `${who} скачал STL «${modelName}»`
         else if (ev.type === 'download-card') text = `${who} скачал техкарту «${modelName}»`
         else if (ev.type === 'comment') text = `${who} оставил правку в «${modelName}»`
-        else if (ev.type === 'no-edits') text = `${who}: правки не нужны в «${modelName}»`
+        else if (ev.type === 'no-edits') text = `${who}: всё готово — ссылка закрыта («${modelName}»)`
         if (!text) return
         const item = {
           id: ev.id || `${Date.now()}-${Math.random()}`,
@@ -307,6 +307,10 @@ export default function Library() {
   const isFiltering = Boolean(query.trim()) || filter !== 'all'
 
   const openShare = async (model) => {
+    if (isDemo && model.shareFinishedAt && !linkActive(model)) {
+      setError('Клиент закрыл ссылку кнопкой «Всё готово». В демо-режиме новую ссылку создать нельзя.')
+      return
+    }
     if (isDemo && !linkActive(model)) {
       setError('В демо-режиме нельзя создавать новые ссылки. Зарегистрируйте свой кабинет, чтобы делиться моделями.')
       return
@@ -323,6 +327,7 @@ export default function Library() {
             ...m,
             shareToken: token,
             shareRevokedAt: null,
+            shareFinishedAt: null,
             shareExpiresAt: result.shareExpiresAt ?? null,
             shareHasPassword: Boolean(result.shareHasPassword),
             shareAlive: true,
@@ -791,6 +796,7 @@ export default function Library() {
         <div className="mt-4 grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {filteredModels.map((model) => {
             const linkAlive = linkActive(model)
+            const clientFinished = Boolean(model.shareFinishedAt) && !linkAlive
             return (
             <article
               key={model.id}
@@ -833,9 +839,9 @@ export default function Library() {
                     <div className="text-[11px] text-muted mt-1 truncate" title={`${model.fileName} · ${formatDate(model.createdAt)}`}>
                       {model.fileName} · {formatDate(model.createdAt)}
                     </div>
-                    <div className="mt-1.5 inline-flex items-center gap-1.5 text-[10px] text-muted">
-                      <span className={`w-1.5 h-1.5 rounded-full ${linkAlive ? 'bg-emerald-400' : 'bg-border'}`} />
-                      {linkAlive ? 'Ссылка активна' : 'Ссылка не создана'}
+                    <div className={`mt-1.5 inline-flex items-center gap-1.5 text-[10px] ${clientFinished ? 'text-amber-200' : 'text-muted'}`}>
+                      <span className={`w-1.5 h-1.5 rounded-full ${linkAlive ? 'bg-emerald-400' : clientFinished ? 'bg-amber-400' : 'bg-border'}`} />
+                      {linkAlive ? 'Ссылка активна' : clientFinished ? 'Клиент завершил — нужна новая ссылка' : 'Ссылка не создана'}
                     </div>
                   </div>
                 </div>
@@ -859,8 +865,8 @@ export default function Library() {
                     type="button"
                     onClick={() => openShare(model)}
                     disabled={busyId === model.id}
-                    title={linkAlive ? 'Ссылка для клиента' : 'Создать ссылку для клиента'}
-                    aria-label={linkAlive ? 'Ссылка для клиента' : 'Создать ссылку для клиента'}
+                    title={linkAlive ? 'Ссылка для клиента' : clientFinished ? 'Создать новую ссылку для клиента' : 'Создать ссылку для клиента'}
+                    aria-label={linkAlive ? 'Ссылка для клиента' : clientFinished ? 'Создать новую ссылку для клиента' : 'Создать ссылку для клиента'}
                     className="h-11 px-2.5 desktop:w-9 desktop:h-9 desktop:px-0 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition inline-flex items-center justify-center gap-1.5 disabled:opacity-40 shrink-0"
                   >
                     {busyId === model.id ? <Spinner className="w-4 h-4" /> : <LinkIcon className="w-4 h-4" />}
