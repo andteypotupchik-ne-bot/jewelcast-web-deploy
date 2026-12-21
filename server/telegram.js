@@ -177,13 +177,23 @@ export function buildCommentNotification({ model, comment, visitorLabel, appUrl 
     ? `${base}/#/v/${encodeURIComponent(model.shareToken)}`
     : null
 
-  const html = [
+  let html = [
     '💬 <b>Новая правка в JewelCast</b>',
     `<b>Модель:</b> «${escapeHtml(modelName)}»`,
     `<b>Клиент:</b> ${escapeHtml(who)}`,
     '',
     escapeHtml(textPreview),
   ].join('\n')
+  // Telegram режет сообщения на 4096 символах; если экранирование раздуло текст, собираем компактную версию целиком
+  if (html.length > 4000) {
+    html = [
+      '💬 <b>Новая правка в JewelCast</b>',
+      `<b>Модель:</b> «${clipEscaped(modelName, 160)}»`,
+      `<b>Клиент:</b> ${clipEscaped(who, 80)}`,
+      '',
+      clipEscaped(textPreview, 520),
+    ].join('\n')
+  }
 
   const buttons = [[{ text: 'Открыть правку', url: modelUrl }]]
   if (publicUrl) buttons.push([{ text: 'Публичная ссылка', url: publicUrl }])

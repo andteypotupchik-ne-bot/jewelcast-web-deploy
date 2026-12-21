@@ -21,6 +21,7 @@ export default function ShareModal({
   modelName,
   shareExpiresAt,
   shareHasPassword,
+  readOnly = false,
   onShareSettings,
   onRevoke,
 }) {
@@ -206,7 +207,7 @@ export default function ShareModal({
           </div>
         </div>
 
-        {modelId && (
+        {modelId && !readOnly && (
           <div className="border-t border-border pt-4 space-y-3">
             <button
               type="button"
@@ -287,7 +288,11 @@ export default function ShareModal({
         <div className="text-xs text-muted leading-relaxed space-y-1.5">
           <p>Клиенту не нужна регистрация: он откроет модель в металле, сможет её покрутить, замерить, скачать STL и техкарту.</p>
           <p>Все просмотры и скачивания появятся в аналитике модели — вы увидите, кто и когда открывал ссылку.</p>
-          <p className="text-danger/80">Ссылку можно отозвать — она сразу перестанет работать для всех.</p>
+          {readOnly ? (
+            <p className="text-amber-200/80">Демо-режим: ссылку можно копировать и отправлять, менять настройки и отзывать её нельзя.</p>
+          ) : (
+            <p className="text-danger/80">Ссылку можно отозвать — она сразу перестанет работать для всех.</p>
+          )}
         </div>
 
         <div className="flex items-center justify-between text-[11px] text-muted border-t border-border pt-3">
@@ -298,7 +303,7 @@ export default function ShareModal({
           </span>
         </div>
 
-        {onRevoke && (
+        {onRevoke && !readOnly && (
           <button
             type="button"
             onClick={() => {

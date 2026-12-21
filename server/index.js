@@ -118,10 +118,33 @@ function getUploadConnectOrigin() {
 }
 
 const uploadConnectOrigin = getUploadConnectOrigin()
+
+function cspAssetHashes() {
+  try {
+    const htmlPath = path.join(DIST, 'index.html')
+    if (!fs.existsSync(htmlPath)) return { scripts: [], styles: [] }
+    const html = fs.readFileSync(htmlPath, 'utf8')
+    const hash = (value) => `'sha256-${crypto.createHash('sha256').update(value).digest('base64')}'`
+    const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((match) => hash(match[1]))
+    const styles = [...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => hash(match[1]))
+    return { scripts: [...new Set(scripts)], styles: [...new Set(styles)] }
+  } catch (error) {
+    console.error('Не удалось вычислить CSP-хеши dist/index.html:', error.message)
+    return { scripts: [], styles: [] }
+  }
+}
+
+const cspHashes = cspAssetHashes()
+const SCRIPT_CSP = cspHashes.scripts.length
+  ? `'self' ${cspHashes.scripts.join(' ')} blob:`
+  : "'self' 'unsafe-inline' blob:"
+const STYLE_CSP = cspHashes.styles.length
+  ? `'self' ${cspHashes.styles.join(' ')}`
+  : "'self' 'unsafe-inline'"
 const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' blob:",
-  "style-src 'self' 'unsafe-inline'",
+  `script-src ${SCRIPT_CSP}`,
+  `style-src ${STYLE_CSP}`,
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
   `connect-src 'self' blob:${uploadConnectOrigin ? ` ${uploadConnectOrigin}` : ''}`,

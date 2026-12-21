@@ -82,6 +82,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   const [deleteBusy, setDeleteBusy] = useState(false)
   const [deleteError, setDeleteError] = useState('')
   const [section, setSection] = useState('profile')
+  const [closeConfirm, setCloseConfirm] = useState(false)
   const fileRef = useRef(null)
   const formRef = useRef(null)
   const autoLinkedRef = useRef(false)
@@ -91,18 +92,25 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       .map((item) => ({ label: String(item?.label || '').trim(), url: String(item?.url || '').trim() }))
       .filter((item) => item.label || item.url),
   )
+  const demoReadOnly = Boolean(user?.isDemo)
   const dirty = Boolean(
-    name !== (user?.name || '')
-    || (avatar || null) !== (user?.avatar || null)
-    || portfolio !== (user?.portfolio || '')
-    || notifyEmail !== (user?.notifyEmail !== false)
-    || compareLinks(portfolioLinks) !== compareLinks(initialPortfolioLinks(user)),
+    !demoReadOnly && (
+      name !== (user?.name || '')
+      || (avatar || null) !== (user?.avatar || null)
+      || portfolio !== (user?.portfolio || '')
+      || notifyEmail !== (user?.notifyEmail !== false)
+      || compareLinks(portfolioLinks) !== compareLinks(initialPortfolioLinks(user))
+    ),
   )
-  const showSave = section === 'profile' || section === 'portfolio'
+  const showSave = !demoReadOnly && (section === 'profile' || section === 'portfolio')
 
   const requestClose = () => {
     if (busy) return
-    if (dirty && !window.confirm('Закрыть профиль без сохранения изменений?')) return
+    if (dirty) {
+      setCloseConfirm(true)
+      return
+    }
+    setCloseConfirm(false)
     onClose?.()
   }
 
@@ -148,6 +156,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     setDeleteBusy(false)
     setDeleteError('')
     setSection('profile')
+    setCloseConfirm(false)
     api.getConfig()
       .then((data) => {
         if (alive) setEmailConfigured(Boolean(data?.email?.configured))
@@ -378,6 +387,29 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       title="Профиль"
       subtitle="Аватар и ник видны в кабинете"
       footer={
+        closeConfirm ? (
+          <div className="space-y-2.5" role="alert">
+            <div className="text-xs text-amber-200 bg-amber-400/10 border border-amber-400/30 rounded-lg px-3 py-2 leading-relaxed">
+              В профиле есть несохранённые изменения. Закрыть без сохранения?
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => { setCloseConfirm(false); onClose?.() }}
+                className="flex-1 h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 transition"
+              >
+                Закрыть без сохранения
+              </button>
+              <button
+                type="button"
+                onClick={() => setCloseConfirm(false)}
+                className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition"
+              >
+                Остаться
+              </button>
+            </div>
+          </div>
+        ) : (
         <div className="space-y-2.5">
           {error && (
             <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
@@ -415,6 +447,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
             </button>
           )}
         </div>
+        )
       }
     >
       <form
@@ -453,6 +486,13 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
           ))}
         </div>
 
+        {demoReadOnly && (
+          <div className="rounded-xl border border-amber-400/30 bg-amber-400/10 px-3.5 py-2.5 text-xs text-amber-100 leading-relaxed">
+            Демо-режим: профиль доступен только для просмотра. Создайте свой кабинет, чтобы менять ник, аватар, пароль и портфолио.
+          </div>
+        )}
+
+        <fieldset disabled={demoReadOnly} className="min-w-0 border-0 p-0 m-0 space-y-5">
         {section === 'profile' && (
           <div role="tabpanel" aria-label="Профиль" className="space-y-5">
         <div className="flex items-center gap-4">
@@ -670,7 +710,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                   type="checkbox"
                   checked={notifyEmail}
                   onChange={(event) => setNotifyEmail(event.target.checked)}
-                  className="w-5 h-5 accent-silver shrink-0"
+                  className="w-6 h-6 accent-silver shrink-0"
                 />
                 <span className="text-xs text-text/85 leading-snug">Присылать письма о новых правках клиентов</span>
               </label>
@@ -896,6 +936,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
         </div>
           </div>
         )}
+        </fieldset>
       </form>
     </Modal>
   )

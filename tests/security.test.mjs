@@ -66,6 +66,33 @@ test('strict base64 decoder enforces format and size', () => {
   assert.equal(decoded.buffer.toString(), 'hello')
 })
 
+import { canDeliverEmail } from '../server/email.js'
+
+test('email dev logging is disabled in production even with EMAIL_DEV_MODE', () => {
+  const previous = {
+    NODE_ENV: process.env.NODE_ENV,
+    EMAIL_DEV_MODE: process.env.EMAIL_DEV_MODE,
+    EMAIL_ENABLED: process.env.EMAIL_ENABLED,
+    RESEND_API_KEY: process.env.RESEND_API_KEY,
+    EMAIL_FROM: process.env.EMAIL_FROM,
+  }
+  try {
+    process.env.NODE_ENV = 'production'
+    process.env.EMAIL_DEV_MODE = '1'
+    delete process.env.EMAIL_ENABLED
+    delete process.env.RESEND_API_KEY
+    delete process.env.EMAIL_FROM
+    assert.equal(canDeliverEmail(), false)
+    process.env.NODE_ENV = 'test'
+    assert.equal(canDeliverEmail(), true)
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})
+
 test('STL detection accepts binary and ASCII, rejects arbitrary payload', () => {
   const binary = Buffer.alloc(84 + 50)
   binary.writeUInt32LE(1, 80)

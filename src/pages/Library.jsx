@@ -275,6 +275,7 @@ export default function Library() {
 
   const models = data?.models || []
   const totals = data?.totals
+  const isDemo = Boolean(user?.isDemo)
 
   const filteredModels = useMemo(() => {
     const search = query.trim().toLowerCase()
@@ -306,6 +307,10 @@ export default function Library() {
   const isFiltering = Boolean(query.trim()) || filter !== 'all'
 
   const openShare = async (model) => {
+    if (isDemo && !linkActive(model)) {
+      setError('В демо-режиме нельзя создавать новые ссылки. Зарегистрируйте свой кабинет, чтобы делиться моделями.')
+      return
+    }
     setBusyId(model.id)
     try {
       let token = model.shareToken
@@ -349,6 +354,15 @@ export default function Library() {
   const handleLogout = async () => {
     await logout()
     navigate('/', { replace: true })
+  }
+
+  const goRegister = async () => {
+    try {
+      sessionStorage.setItem('jc_auth_mode', 'register')
+    } catch {
+      // ignore
+    }
+    await handleLogout()
   }
 
   const stats = useMemo(
@@ -462,12 +476,22 @@ export default function Library() {
             <button
               type="button"
               data-tour="upload"
-              onClick={() => setUploadOpen(true)}
+              onClick={() => (isDemo ? goRegister() : setUploadOpen(true))}
+              title={isDemo ? 'Создать свой кабинет' : 'Загрузить модель'}
               className="h-11 px-2.5 desktop:h-9 desktop:px-4 rounded-xl desktop:rounded-lg bg-silver text-bg text-xs desktop:text-sm font-semibold hover:opacity-90 transition inline-flex items-center gap-1.5 desktop:gap-2 shrink-0"
             >
               <PlusIcon className="w-4 h-4" />
-              <span className="hidden min-[390px]:inline">Загрузить</span>
-              <span className="min-[390px]:hidden">STL</span>
+              {isDemo ? (
+                <>
+                  <span className="hidden desktop:inline">Свой кабинет</span>
+                  <span className="desktop:hidden">Кабинет</span>
+                </>
+              ) : (
+                <>
+                  <span className="hidden min-[390px]:inline">Загрузить</span>
+                  <span className="min-[390px]:hidden">STL</span>
+                </>
+              )}
             </button>
             <div className="relative">
               <button
@@ -602,6 +626,26 @@ export default function Library() {
       </header>
 
       <main className="max-w-6xl mx-auto px-4 md:px-6 py-8 md:py-10">
+        {isDemo && (
+          <div className="mb-6 flex flex-col sm:flex-row sm:items-center gap-3 rounded-2xl border border-amber-400/30 bg-amber-400/10 px-4 py-3.5">
+            <div className="flex items-start gap-3 min-w-0 flex-1">
+              <ShieldIcon className="w-5 h-5 text-amber-200 mt-0.5 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-amber-100">Демо-режим: только просмотр</div>
+                <div className="text-xs text-amber-200/80 leading-relaxed mt-0.5">
+                  Можно смотреть модель, аналитику и открывать публичную ссылку. Загрузка, удаление и изменение настроек отключены — создайте свой кабинет, чтобы работать с моделями.
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={goRegister}
+              className="h-11 px-4 rounded-xl bg-silver text-bg text-xs font-semibold hover:opacity-90 transition shrink-0 inline-flex items-center justify-center"
+            >
+              Создать свой кабинет
+            </button>
+          </div>
+        )}
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
           <div>
             <h1 className="brand-metal-text text-2xl md:text-3xl font-bold tracking-tight">Библиотека моделей</h1>
@@ -729,14 +773,18 @@ export default function Library() {
         {data && models.length === 0 && (
           <button
             type="button"
-            onClick={() => setUploadOpen(true)}
+            onClick={() => (isDemo ? goRegister() : setUploadOpen(true))}
             className="mt-4 w-full border-2 border-dashed border-border hover:border-silver/40 rounded-2xl py-16 flex flex-col items-center gap-3 transition-colors group"
           >
             <div className="w-14 h-14 rounded-full bg-panel border border-border flex items-center justify-center text-silver group-hover:border-silver/40 transition-colors">
               <UploadIcon className="w-6 h-6" />
             </div>
-            <div className="text-sm font-semibold text-text">Загрузите первую модель</div>
-            <div className="text-xs text-muted">Выберите файл STL или перетащите его сюда — посчитаем объём и вес</div>
+            <div className="text-sm font-semibold text-text">{isDemo ? 'Создайте свой кабинет' : 'Загрузите первую модель'}</div>
+            <div className="text-xs text-muted">
+              {isDemo
+                ? 'В демо-режиме модели доступны только для просмотра'
+                : 'Выберите файл STL или перетащите его сюда — посчитаем объём и вес'}
+            </div>
           </button>
         )}
 
@@ -818,16 +866,18 @@ export default function Library() {
                     {busyId === model.id ? <Spinner className="w-4 h-4" /> : <LinkIcon className="w-4 h-4" />}
                     <span className="desktop:hidden text-[11px] font-medium">Ссылка</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeleteTarget(model)}
-                    title="Удалить модель"
-                    aria-label="Удалить модель"
-                    className="h-11 px-2.5 desktop:w-9 desktop:h-9 desktop:px-0 rounded-lg border border-border text-muted hover:text-danger hover:border-danger/40 transition inline-flex items-center justify-center gap-1.5 shrink-0"
-                  >
-                    <TrashIcon className="w-4 h-4" />
-                    <span className="desktop:hidden text-[11px] font-medium">Удалить</span>
-                  </button>
+                  {!isDemo && (
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(model)}
+                      title="Удалить модель"
+                      aria-label="Удалить модель"
+                      className="h-11 px-2.5 desktop:w-9 desktop:h-9 desktop:px-0 rounded-lg border border-border text-muted hover:text-danger hover:border-danger/40 transition inline-flex items-center justify-center gap-1.5 shrink-0"
+                    >
+                      <TrashIcon className="w-4 h-4" />
+                      <span className="desktop:hidden text-[11px] font-medium">Удалить</span>
+                    </button>
+                  )}
                 </div>
               </div>
             </article>
@@ -863,6 +913,7 @@ export default function Library() {
         onClose={() => setShare({ open: false, token: '', modelName: '', id: '' })}
         token={share.token}
         modelId={share.id}
+        readOnly={isDemo}
         modelName={share.modelName}
         shareExpiresAt={models.find((m) => m.id === share.id)?.shareExpiresAt}
         shareHasPassword={models.find((m) => m.id === share.id)?.shareHasPassword}

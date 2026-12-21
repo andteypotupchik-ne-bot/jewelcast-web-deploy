@@ -214,6 +214,11 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.deepEqual(await health.json(), { ok: true, storage: 'local', db: 'local', files: 'local' })
     assert.match(health.headers.get('x-request-id'), /^[0-9a-f-]{36}$/)
     assert.match(health.headers.get('content-security-policy'), /default-src 'self'/)
+    const cspHeader = health.headers.get('content-security-policy') || ''
+    if (fs.existsSync(path.join(ROOT, 'dist', 'index.html'))) {
+      assert.match(cspHeader, /script-src 'self' 'sha256-/)
+      assert.equal(/'unsafe-inline'/.test(cspHeader), false, 'production CSP must not allow unsafe-inline')
+    }
     assert.equal(health.headers.get('x-frame-options'), 'DENY')
     assert.equal(health.headers.get('x-content-type-options'), 'nosniff')
     assert.equal(health.headers.get('cache-control'), 'no-store')

@@ -94,6 +94,18 @@ test('no-edits notification escapes content and adds buttons', () => {
   assert.ok(flat.includes('https://example.com/#/v/tok9'))
 })
 
+test('comment notification compacts overlong escaped text before Telegram limit', () => {
+  const built = buildCommentNotification({
+    model: { id: 'm5', name: '&'.repeat(200) },
+    comment: { text: '&'.repeat(2000) },
+    visitorLabel: '&'.repeat(200),
+    appUrl: 'https://example.com',
+  })
+  assert.ok(built.html.length <= 4000)
+  assert.ok(built.html.includes('…'))
+  assert.ok(!built.html.includes('&amp;amp;'))
+})
+
 test('sendTelegramPhoto uploads multipart photo with caption', async (t) => {
   const requests = []
   const server = http.createServer((req, res) => {

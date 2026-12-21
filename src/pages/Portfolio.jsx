@@ -6,6 +6,7 @@ import Logo from '../components/ui/Logo'
 import { Spinner } from '../components/ui/Bits'
 import UploadModal from '../components/UploadModal'
 import ProfileModal from '../components/ProfileModal'
+import ConfirmDialog from '../components/ui/ConfirmDialog'
 import {
   CubeIcon, LinkIcon, UserIcon, UploadIcon, PlusIcon, TrashIcon, EyeIcon, ShieldIcon,
 } from '../components/ui/icons'
@@ -35,6 +36,7 @@ export default function Portfolio() {
   const [manageBusy, setManageBusy] = useState('')
   const [manageError, setManageError] = useState('')
   const [manageNotice, setManageNotice] = useState('')
+  const [removeTarget, setRemoveTarget] = useState(null)
 
   const refetch = useCallback(async () => {
     try {
@@ -60,7 +62,6 @@ export default function Portfolio() {
   }, [userId])
 
   const removeFromPortfolio = async (model) => {
-    if (!window.confirm(`Убрать модель «${model.name}» из портфолио? Ссылка на просмотр перестанет работать.`)) return
     setManageBusy(model.id)
     setManageError('')
     setManageNotice('')
@@ -301,7 +302,7 @@ export default function Portfolio() {
                             </Link>
                             <button
                               type="button"
-                              onClick={() => removeFromPortfolio(model)}
+                              onClick={() => setRemoveTarget(model)}
                               disabled={manageBusy === model.id}
                               className="h-11 desktop:h-9 rounded-lg border border-danger/30 text-xs desktop:text-[11px] font-medium text-danger hover:bg-danger/10 transition inline-flex items-center justify-center gap-1.5 disabled:opacity-40"
                             >
@@ -342,6 +343,19 @@ export default function Portfolio() {
           />
         </>
       )}
+      <ConfirmDialog
+        open={Boolean(removeTarget)}
+        title="Убрать модель из портфолио?"
+        message={removeTarget ? `Модель «${removeTarget.name}» исчезнет из публичного портфолио, а ссылка на её просмотр перестанет работать. Вернуть модель можно в кабинете.` : ''}
+        confirmLabel="Убрать из портфолио"
+        tone="danger"
+        onConfirm={() => {
+          const target = removeTarget
+          setRemoveTarget(null)
+          if (target) removeFromPortfolio(target)
+        }}
+        onClose={() => setRemoveTarget(null)}
+      />
     </div>
   )
 }

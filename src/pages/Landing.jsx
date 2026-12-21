@@ -16,7 +16,15 @@ const bullets = [
 export default function Landing() {
   const { user, loading, login, register } = useAuth()
   const navigate = useNavigate()
-  const [mode, setMode] = useState('login')
+  const [mode, setMode] = useState(() => {
+    try {
+      const saved = sessionStorage.getItem('jc_auth_mode')
+      if (saved === 'register' || saved === 'forgot') return saved
+    } catch {
+      // ignore
+    }
+    return 'login'
+  })
   const [form, setForm] = useState({ name: '', email: '', password: '' })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -25,6 +33,11 @@ export default function Landing() {
 
   useEffect(() => {
     let alive = true
+    try {
+      sessionStorage.removeItem('jc_auth_mode')
+    } catch {
+      // ignore
+    }
     api.getConfig()
       .then((data) => {
         if (!alive || !data) return

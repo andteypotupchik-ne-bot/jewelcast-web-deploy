@@ -238,5 +238,6 @@ export function publicUser(user) {
     emailVerified: Boolean(user.emailVerified),
     isAdmin: isAdminUser(user),
     isOwner: isOwnerUser(user),
+    isDemo: isDemoUser(user),
   }
 }

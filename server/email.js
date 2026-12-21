@@ -12,7 +12,8 @@ export function isEmailProviderConfigured() {
 export function canDeliverEmail() {
   if (isEmailDisabled()) return false
   if (isEmailProviderConfigured()) return true
-  if (process.env.EMAIL_DEV_MODE === '1') return true
+  // Dev-лог с токенами внутри писем запрещён в production, даже если забыли EMAIL_DEV_MODE=1
+  if (process.env.EMAIL_DEV_MODE === '1' && process.env.NODE_ENV !== 'production') return true
   return process.env.NODE_ENV !== 'production'
 }
 

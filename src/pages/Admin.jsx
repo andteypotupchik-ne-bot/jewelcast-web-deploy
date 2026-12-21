@@ -3,8 +3,9 @@ import { Link } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import { api, formatBytes } from '../api'
 import Logo from '../components/ui/Logo'
+import ConfirmDialog from '../components/ui/ConfirmDialog'
 import { Spinner } from '../components/ui/Bits'
-import { ShieldIcon, EyeIcon, LinkIcon, TrashIcon, SearchIcon } from '../components/ui/icons'
+import { ShieldIcon, EyeIcon, LinkIcon, TrashIcon, SearchIcon, ChevronDownIcon } from '../components/ui/icons'
 
 const TABS = [
   { id: 'overview', label: 'Обзор' },
@@ -286,6 +287,9 @@ export default function Admin() {
   const [includeDeleted, setIncludeDeleted] = useState(false)
   const [auditPage, setAuditPage] = useState(1)
   const [busy, setBusy] = useState('')
+  const [confirmDialog, setConfirmDialog] = useState(null)
+
+  const askConfirm = (options) => setConfirmDialog({ tone: 'danger', ...options })
 
   const loadCurrent = useCallback(async () => {
     setLoading(true)
@@ -385,13 +389,20 @@ export default function Admin() {
       setError('Укажите email пользователя')
       return
     }
-    if (!window.confirm(`Назначить ${clean} администратором?`)) return
-    runAction(
-      `${source}:add:${clean}`,
-      () => api.adminAddAdmin(clean),
-      `Пользователь ${clean} назначен администратором`,
-    ).then(() => {
-      if (source === 'tab') setAdminEmailInput('')
+    askConfirm({
+      title: 'Назначить администратором?',
+      message: `Пользователь ${clean} получит доступ к админ-панели, пользователям, моделям и журналу действий.`,
+      confirmLabel: 'Назначить',
+      tone: 'silver',
+      onConfirm: () => {
+        runAction(
+          `${source}:add:${clean}`,
+          () => api.adminAddAdmin(clean),
+          `Пользователь ${clean} назначен администратором`,
+        ).then(() => {
+          if (source === 'tab') setAdminEmailInput('')
+        })
+      },
     })
   }
 
@@ -436,7 +447,20 @@ export default function Admin() {
           </div>
         </div>
         <div className="max-w-6xl mx-auto px-4 md:px-6 pb-2">
-          <div className="flex flex-wrap gap-1.5">
+          <div className="desktop:hidden relative">
+            <select
+              value={tab}
+              onChange={(event) => { setTab(event.target.value); setNotice(''); setError('') }}
+              aria-label="Раздел админ-панели"
+              className="w-full h-11 pl-3.5 pr-10 bg-panel border border-border rounded-lg text-base text-silver outline-none focus:border-silver/60 appearance-none"
+            >
+              {TABS.map((item) => (
+                <option key={item.id} value={item.id}>{item.label}</option>
+              ))}
+            </select>
+            <ChevronDownIcon className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
+          </div>
+          <div className="hidden desktop:flex flex-wrap gap-1.5">
             {TABS.map((item) => (
               <button
                 key={item.id}
@@ -718,10 +742,12 @@ export default function Admin() {
                             <button
                               type="button"
                               disabled={Boolean(busy) || locked}
-                              onClick={() => {
-                                if (!window.confirm(`Завершить все сессии пользователя ${item.email}?`)) return
-                                runAction(`revoke:${item.id}`, () => api.adminRevokeSessions(item.id), `Сессии пользователя ${item.email} завершены`)
-                              }}
+                              onClick={() => askConfirm({
+                                title: 'Завершить сессии?',
+                                message: `Завершить все сессии пользователя ${item.email}? Все его устройства потребуют повторный вход.`,
+                                confirmLabel: 'Завершить сессии',
+                                onConfirm: () => runAction(`revoke:${item.id}`, () => api.adminRevokeSessions(item.id), `Сессии пользователя ${item.email} завершены`),
+                              })}
                               className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40"
                             >
                               {busy === `revoke:${item.id}` ? <Spinner className="w-3.5 h-3.5" /> : 'Завершить сессии'}
@@ -731,15 +757,19 @@ export default function Admin() {
                               disabled={Boolean(busy) || locked}
                               onClick={() => {
                                 const next = !item.blocked
-                                const question = next
-                                  ? `Заблокировать ${item.email}? Пользователь потеряет доступ к аккаунту.`
-                                  : `Разблокировать ${item.email}?`
-                                if (!window.confirm(question)) return
-                                runAction(
-                                  `block:${item.id}`,
-                                  () => api.adminBlockUser(item.id, { blocked: next, reason: next ? 'Заблокирован администратором' : '' }),
-                                  next ? `Пользователь ${item.email} заблокирован` : `Пользователь ${item.email} разблокирован`,
-                                )
+                                askConfirm({
+                                  title: next ? 'Заблокировать пользователя?' : 'Разблокировать пользователя?',
+                                  message: next
+                                    ? `Заблокировать ${item.email}? Пользователь потеряет доступ к аккаунту, все его сессии будут завершены. Публичные ссылки продолжат работать.`
+                                    : `Разблокировать ${item.email}? Пользователь снова сможет входить в аккаунт.`,
+                                  confirmLabel: next ? 'Заблокировать' : 'Разблокировать',
+                                  tone: next ? 'danger' : 'silver',
+                                  onConfirm: () => runAction(
+                                    `block:${item.id}`,
+                                    () => api.adminBlockUser(item.id, { blocked: next, reason: next ? 'Заблокирован администратором' : '' }),
+                                    next ? `Пользователь ${item.email} заблокирован` : `Пользователь ${item.email} разблокирован`,
+                                  ),
+                                })
                               }}
                               className={`h-11 desktop:h-9 px-3 rounded-lg border text-xs desktop:text-[11px] transition disabled:opacity-40 ${
                                 item.blocked
@@ -793,7 +823,7 @@ export default function Admin() {
                   type="checkbox"
                   checked={includeDeleted}
                   onChange={(event) => { setIncludeDeleted(event.target.checked); setModelsPage(1) }}
-                  className="w-5 h-5 desktop:w-4 desktop:h-4 accent-silver"
+                  className="w-6 h-6 desktop:w-4 desktop:h-4 accent-silver"
                 />
                 Показывать удалённые
               </label>
@@ -838,10 +868,12 @@ export default function Admin() {
                             <button
                               type="button"
                               disabled={Boolean(busy) || !model.shareAlive}
-                              onClick={() => {
-                                if (!window.confirm(`Отозвать публичную ссылку модели «${model.name}»?`)) return
-                                runAction(`revoke-link:${model.id}`, () => api.adminRevokeModelLink(model.id), 'Публичная ссылка отозвана')
-                              }}
+                              onClick={() => askConfirm({
+                                title: 'Отозвать публичную ссылку?',
+                                message: `Отозвать публичную ссылку модели «${model.name}»? Она сразу перестанет открываться у всех клиентов, открытые SSE-подключения закроются.`,
+                                confirmLabel: 'Отозвать ссылку',
+                                onConfirm: () => runAction(`revoke-link:${model.id}`, () => api.adminRevokeModelLink(model.id), 'Публичная ссылка отозвана'),
+                              })}
                               className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-1.5"
                             >
                               {busy === `revoke-link:${model.id}` ? <Spinner className="w-3.5 h-3.5" /> : <LinkIcon className="w-3.5 h-3.5" />}
@@ -850,10 +882,12 @@ export default function Admin() {
                             <button
                               type="button"
                               disabled={Boolean(busy)}
-                              onClick={() => {
-                                if (!window.confirm(`Удалить модель «${model.name}» вместе с файлами? Действие необратимо.`)) return
-                                runAction(`delete-model:${model.id}`, () => api.adminDeleteModel(model.id), `Модель «${model.name}» удалена`)
-                              }}
+                              onClick={() => askConfirm({
+                                title: 'Удалить модель?',
+                                message: `Удалить модель «${model.name}» вместе с STL и файлами деталей? Действие необратимо.`,
+                                confirmLabel: 'Удалить модель',
+                                onConfirm: () => runAction(`delete-model:${model.id}`, () => api.adminDeleteModel(model.id), `Модель «${model.name}» удалена`),
+                              })}
                               className="h-11 desktop:h-9 px-3 rounded-lg border border-danger/40 text-xs desktop:text-[11px] text-danger hover:bg-danger/10 transition disabled:opacity-40 inline-flex items-center gap-1.5"
                             >
                               {busy === `delete-model:${model.id}` ? <Spinner className="w-3.5 h-3.5" /> : <TrashIcon className="w-3.5 h-3.5" />}
@@ -945,14 +979,16 @@ export default function Admin() {
                           <button
                             type="button"
                             disabled={Boolean(busy)}
-                            onClick={() => {
-                              if (!window.confirm(`Снять ${item.email} с роли администратора?`)) return
-                              runAction(
+                            onClick={() => askConfirm({
+                              title: 'Снять с роли администратора?',
+                              message: `Снять ${item.email} с роли администратора? Доступ к панели закроется сразу.`,
+                              confirmLabel: 'Снять роль',
+                              onConfirm: () => runAction(
                                 `admin-remove:${item.id}`,
                                 () => api.adminRemoveAdmin(item.id),
                                 `Пользователь ${item.email} больше не администратор`,
-                              )
-                            }}
+                              ),
+                            })}
                             className="h-11 desktop:h-9 px-3 rounded-lg border border-danger/40 text-xs desktop:text-[11px] text-danger hover:bg-danger/10 transition disabled:opacity-40 inline-flex items-center gap-1.5"
                           >
                             {busy === `admin-remove:${item.id}` ? <Spinner className="w-3.5 h-3.5" /> : <TrashIcon className="w-3.5 h-3.5" />}
@@ -1018,6 +1054,19 @@ export default function Admin() {
           </div>
         )}
       </main>
+      <ConfirmDialog
+        open={Boolean(confirmDialog)}
+        title={confirmDialog?.title}
+        message={confirmDialog?.message}
+        confirmLabel={confirmDialog?.confirmLabel}
+        tone={confirmDialog?.tone}
+        onConfirm={() => {
+          const action = confirmDialog?.onConfirm
+          setConfirmDialog(null)
+          action?.()
+        }}
+        onClose={() => setConfirmDialog(null)}
+      />
       <div className="safe-bottom-spacer" aria-hidden="true" />
     </div>
   )

@@ -118,6 +118,17 @@ html, body, #root {
   }
 }
 
+/* На десктопе поднимаем самые мелкие подписи с 10 до 11 px, чтобы не ломать плотные бейджи */
+@media (min-width: 1024px) and (pointer: fine) {
+  .text-\[10px\],
+  .desktop\:text-\[10px\] {
+    font-size: 11px;
+  }
+  .desktop\:text-\[11px\] {
+    font-size: 12px;
+  }
+}
+
 @media (min-width: 1024px) and (pointer: fine) {
   .safe-header {
     height: calc(64px + env(safe-area-inset-top, 0px));

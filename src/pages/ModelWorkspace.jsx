@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
+import { useAuth } from '../AuthContext'
 import { useStore } from '../store'
 import { api, formatDate } from '../api'
 import Viewport from '../components/Viewport'
@@ -29,7 +30,9 @@ const TABS = [
 
 export default function ModelWorkspace() {
   const { id } = useParams()
+  const { user } = useAuth()
   const navigate = useNavigate()
+  const demoReadOnly = Boolean(user?.isDemo)
   const setModel = useStore((s) => s.setModel)
   const clearModel = useStore((s) => s.clearModel)
   const clearMeasurements = useStore((s) => s.clearMeasurements)
@@ -204,6 +207,10 @@ export default function ModelWorkspace() {
       let token = model.shareToken
       const linkExpired = model.shareExpiresAt && new Date(model.shareExpiresAt).getTime() < Date.now()
       if (!model.shareAlive || linkExpired) {
+        if (demoReadOnly) {
+          setError('В демо-режиме нельзя создавать новые ссылки. Зарегистрируйте свой кабинет, чтобы делиться моделями.')
+          return
+        }
         const result = await api.shareModel(model.id)
         token = result.token
         setData((prev) => ({
@@ -405,7 +412,9 @@ export default function ModelWorkspace() {
           <div className="min-w-0 flex-1">
             <div className="text-sm font-semibold text-white truncate leading-tight max-[359px]:whitespace-normal max-[359px]:line-clamp-2">{model.name}</div>
             <div className="text-[11px] text-muted truncate leading-tight mt-0.5 max-[319px]:hidden">
-              {activePartName ? `Деталь: ${activePartName}` : model.fileName} · {formatDate(model.createdAt)}
+              {demoReadOnly
+                ? 'Демо-режим · только просмотр'
+                : `${activePartName ? `Деталь: ${activePartName}` : model.fileName} · ${formatDate(model.createdAt)}`}
             </div>
           </div>
         </div>
@@ -443,15 +452,17 @@ export default function ModelWorkspace() {
           >
             <RulerIcon className="w-4 h-4" />
           </button>
-          <button
-            type="button"
-            onClick={() => setDeleteOpen(true)}
-            title="Удалить модель"
-            aria-label="Удалить модель"
-            className="w-11 h-11 rounded-xl border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center"
-          >
-            <TrashIcon className="w-4 h-4" />
-          </button>
+          {!demoReadOnly && (
+            <button
+              type="button"
+              onClick={() => setDeleteOpen(true)}
+              title="Удалить модель"
+              aria-label="Удалить модель"
+              className="w-11 h-11 rounded-xl border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center"
+            >
+              <TrashIcon className="w-4 h-4" />
+            </button>
+          )}
           <Logo compact className="ml-1" />
         </div>
 
@@ -519,16 +530,20 @@ export default function ModelWorkspace() {
                       <span className="block text-[10px] text-muted mt-0.5">PNG или PDF A4</span>
                     </span>
                   </button>
-                  <div className="my-1.5 h-px bg-border" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => { setMoreOpen(false); setDeleteOpen(true) }}
-                    className={`${menuItem} text-danger hover:bg-danger/10`}
-                  >
-                    <TrashIcon className="w-4 h-4 shrink-0" />
-                    <span className="flex-1">Удалить модель</span>
-                  </button>
+                  {!demoReadOnly && (
+                    <>
+                      <div className="my-1.5 h-px bg-border" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => { setMoreOpen(false); setDeleteOpen(true) }}
+                        className={`${menuItem} text-danger hover:bg-danger/10`}
+                      >
+                        <TrashIcon className="w-4 h-4 shrink-0" />
+                        <span className="flex-1">Удалить модель</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               </>
             )}
@@ -541,7 +556,7 @@ export default function ModelWorkspace() {
           <Viewport
             annotations={annotations}
             selectedAnnotationId={selectedComment?.id}
-            onAnnotationClick={(point) => { setCommentPoint(point); setCommentOpen(true) }}
+            onAnnotationClick={demoReadOnly ? undefined : (point) => { setCommentPoint(point); setCommentOpen(true) }}
             onSelectAnnotation={handleSelectComment}
             fallbackTestObject={false}
           />
@@ -559,7 +574,7 @@ export default function ModelWorkspace() {
             commentCounts={commentCounts}
             onChange={(partId) => { setSelectedPart(partId); setSelectedComment(null) }}
           />
-          <ViewerDock canComment />
+          <ViewerDock canComment={!demoReadOnly} />
         </div>
 
         <aside className="brand-panel hidden desktop:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
@@ -572,7 +587,7 @@ export default function ModelWorkspace() {
                 stats={activeStats}
                 meshCheck={activeMesh}
                 partName={activePartName}
-                onTogglePortfolio={togglePortfolio}
+                onTogglePortfolio={demoReadOnly ? undefined : togglePortfolio}
                 onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                 onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
               />
@@ -587,11 +602,11 @@ export default function ModelWorkspace() {
                 isDesigner
                 selectedId={selectedComment?.id}
                 onSelect={setSelectedComment}
-                onResolve={resolveComment}
-                onDelete={setCommentToDelete}
-                onReply={replyComment}
-                onModerate={moderateComment}
-                onStartComment={startComment}
+                onResolve={demoReadOnly ? undefined : resolveComment}
+                onDelete={demoReadOnly ? undefined : setCommentToDelete}
+                onReply={demoReadOnly ? undefined : replyComment}
+                onModerate={demoReadOnly ? undefined : moderateComment}
+                onStartComment={demoReadOnly ? undefined : startComment}
                 busyId={busyCommentId}
               />
             )}
@@ -617,15 +632,17 @@ export default function ModelWorkspace() {
                 {tab === 'comments' ? 'Правки' : tab === 'analytics' ? 'Аналитика' : 'Модель'}
               </span>
               <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => { setPanelOpen(false); setDeleteOpen(true) }}
-                  title="Удалить модель"
-                  aria-label="Удалить модель"
-                  className="w-11 h-11 rounded-xl border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center"
-                >
-                  <TrashIcon className="w-4 h-4" />
-                </button>
+                {!demoReadOnly && (
+                  <button
+                    type="button"
+                    onClick={() => { setPanelOpen(false); setDeleteOpen(true) }}
+                    title="Удалить модель"
+                    aria-label="Удалить модель"
+                    className="w-11 h-11 rounded-xl border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center"
+                  >
+                    <TrashIcon className="w-4 h-4" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setPanelOpen(false)}
@@ -645,7 +662,7 @@ export default function ModelWorkspace() {
                   stats={activeStats}
                   meshCheck={activeMesh}
                   partName={activePartName}
-                  onTogglePortfolio={togglePortfolio}
+                  onTogglePortfolio={demoReadOnly ? undefined : togglePortfolio}
                   onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
                   onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
                 />
@@ -660,11 +677,11 @@ export default function ModelWorkspace() {
                   isDesigner
                   selectedId={selectedComment?.id}
                   onSelect={setSelectedComment}
-                  onResolve={resolveComment}
-                  onDelete={setCommentToDelete}
-                  onReply={replyComment}
-                  onModerate={moderateComment}
-                  onStartComment={startComment}
+                  onResolve={demoReadOnly ? undefined : resolveComment}
+                  onDelete={demoReadOnly ? undefined : setCommentToDelete}
+                  onReply={demoReadOnly ? undefined : replyComment}
+                  onModerate={demoReadOnly ? undefined : moderateComment}
+                  onStartComment={demoReadOnly ? undefined : startComment}
                   busyId={busyCommentId}
                 />
               )}
@@ -681,6 +698,7 @@ export default function ModelWorkspace() {
         onClose={() => setShare({ open: false, token: '' })}
         token={share.token}
         modelId={model.id}
+        readOnly={demoReadOnly}
         modelName={model.name}
         shareExpiresAt={model.shareExpiresAt}
         shareHasPassword={model.shareHasPassword}
