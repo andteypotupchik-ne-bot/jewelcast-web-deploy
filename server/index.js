@@ -516,7 +516,7 @@ async function checkPublicAccess(req, res, model) {
     const session = currentSession(req)
     const viewer = session ? db.users.find((user) => user.id === session.userId) : null
     const twoFactorOk = !ADMIN_2FA_REQUIRED || Boolean(
-      session?.twoFactorAt && viewer?.twoFactorEnabledAt && viewer?.twoFactorSecret,
+      session?.twoFactorAt && twoFactorEnabled(viewer),
     )
     if (!model || !viewer || viewer.blocked || !isAdminUser(viewer) || !twoFactorOk || viewer.id !== preview.adminId || model.id !== preview.modelId) {
       res.status(403).json({ error: 'admin_preview_forbidden', message: 'Предпросмотр доступен только администратору' })
@@ -644,7 +644,7 @@ function requireAdmin(req, res, next) {
     return res.status(403).json({ error: 'admin_required', message: 'Недостаточно прав' })
   }
   if (ADMIN_2FA_REQUIRED) {
-    if (!req.user.twoFactorEnabledAt || !req.user.twoFactorSecret) {
+    if (!twoFactorEnabled(req.user)) {
       return res.status(403).json({
         error: 'two_factor_setup_required',
         message: 'Для доступа к админ-панели включите двухфакторную аутентификацию в профиле.',
@@ -671,12 +671,15 @@ function pruneTwoFactorChallenges(now = Date.now()) {
   }
 }
 
-function createTwoFactorChallenge(userId) {
+function createTwoFactorChallenge(userId, options = {}) {
   pruneTwoFactorChallenges()
   const token = crypto.randomBytes(32).toString('hex')
   const now = Date.now()
+  const method = options.method === 'email' ? 'email' : 'totp'
   twoFactorChallenges.set(hashToken(token), {
     userId,
+    method,
+    emailCodeHash: method === 'email' ? hashToken(`email-2fa:${token}:${options.emailCode || ''}`) : '',
     createdAt: now,
     expiresAt: now + TWO_FACTOR_CHALLENGE_TTL_MS,
     attempts: 0,
@@ -684,13 +687,25 @@ function createTwoFactorChallenge(userId) {
   return token
 }
 
+function twoFactorMethod(user) {
+  if (!user?.twoFactorEnabledAt) return null
+  if (user.twoFactorMethod === 'email') return 'email'
+  if (user.twoFactorSecret) return 'totp'
+  return null
+}
+
 function twoFactorEnabled(user) {
-  return Boolean(user?.twoFactorEnabledAt && user?.twoFactorSecret)
+  return Boolean(twoFactorMethod(user))
+}
+
+function generateEmailOtp() {
+  return String(crypto.randomInt(0, 1_000_000)).padStart(6, '0')
 }
 
 function publicTwoFactorStatus(user) {
   return {
     enabled: twoFactorEnabled(user),
+    method: twoFactorMethod(user),
     recoveryCodesLeft: Array.isArray(user?.twoFactorRecoveryHashes) ? user.twoFactorRecoveryHashes.length : 0,
   }
 }
@@ -1353,6 +1368,25 @@ async function sendPasswordResetEmail(user, rawToken) {
   }
 }
 
+async function sendTwoFactorCodeEmail(user, code, purpose = 'login') {
+  const isLogin = purpose === 'login'
+  const minutes = Math.max(1, Math.round((isLogin ? TWO_FACTOR_CHALLENGE_TTL_MS : TWO_FACTOR_SETUP_TTL_MS) / 60000))
+  const title = isLogin ? 'Код для входа' : 'Подключение 2FA по email'
+  const intro = isLogin
+    ? `Кто-то входит в аккаунт JewelCast. Введите этот код на странице входа, чтобы завершить вход.`
+    : `Вы включаете двухфакторную аутентификацию по коду на email для аккаунта JewelCast. Введите этот код в настройках профиля.`
+  const text = `Здравствуйте, ${user.name}!\n\n${intro}\n\nКод: ${code}\n\nКод действует ${minutes} мин. Если это были не вы, смените пароль и проигнорируйте письмо.`
+  await sendEmail({
+    to: user.email,
+    subject: isLogin ? 'JewelCast — код для входа' : 'JewelCast — подключение 2FA',
+    text,
+    html: buildEmailHtml({
+      title,
+      paragraphs: [`Здравствуйте, ${user.name}!`, intro, `Код подтверждения: ${code}`, `Код действует ${minutes} мин.`],
+    }),
+  })
+}
+
 async function sendNewCommentEmail(user, model, comment, visitorLabel) {
   const link = `${getAppUrl()}/#/model/${encodeURIComponent(model.id)}`
   const modelName = String(model?.name || 'Модель').slice(0, 120)
@@ -1442,10 +1476,25 @@ app.post('/api/auth/login', async (req, res) => {
   if (user.blocked) {
     return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором' })
   }
-  if (twoFactorEnabled(user)) {
-    const challengeToken = createTwoFactorChallenge(user.id)
+  const factorMethod = twoFactorMethod(user)
+  if (factorMethod) {
+    if (factorMethod === 'email' && !checkRateLimit(`2fa-email-send:${user.id}`, 5, 10 * 60 * 1000)) {
+      return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток входа. Повторите позже.' })
+    }
+    const emailCode = factorMethod === 'email' ? generateEmailOtp() : ''
+    const challengeToken = createTwoFactorChallenge(user.id, { method: factorMethod, emailCode })
+    if (factorMethod === 'email') {
+      try {
+        await sendTwoFactorCodeEmail(user, emailCode, 'login')
+      } catch (error) {
+        twoFactorChallenges.delete(hashToken(challengeToken))
+        console.error('Не удалось отправить код 2FA на email:', error.message)
+        return res.status(503).json({ error: 'email_send_failed', message: 'Не удалось отправить код на email. Попробуйте позже.' })
+      }
+    }
     return res.json({
       twoFactorRequired: true,
+      method: factorMethod,
       challengeToken,
       expiresIn: Math.floor(TWO_FACTOR_CHALLENGE_TTL_MS / 1000),
     })
@@ -1478,7 +1527,17 @@ app.post('/api/auth/2fa', async (req, res) => {
   }
   const code = String(req.body?.code || '').trim()
   if (!code) return res.status(400).json({ error: 'bad_two_factor_code', message: 'Введите код подтверждения' })
-  const result = verifyUserTwoFactor(user, code)
+  let result = { ok: false }
+  if (challenge.method === 'email') {
+    const cleanCode = code.replace(/\s+/g, '')
+    if (/^\d{6}$/.test(cleanCode) && challenge.emailCodeHash) {
+      result = safeSecretEqual(challenge.emailCodeHash, hashToken(`email-2fa:${rawToken}:${cleanCode}`))
+        ? { ok: true, kind: 'email' }
+        : { ok: false }
+    }
+  } else {
+    result = verifyUserTwoFactor(user, code)
+  }
   if (!result.ok) {
     recordRateLimitFailure(userRateKey, 10 * 60 * 1000)
     challenge.attempts += 1
@@ -1486,7 +1545,7 @@ app.post('/api/auth/2fa', async (req, res) => {
       twoFactorChallenges.delete(key)
       return res.status(429).json({ error: 'too_many_attempts', message: 'Слишком много попыток. Войдите заново.' })
     }
-    return res.status(401).json({ error: 'bad_two_factor_code', message: 'Неверный код подтверждения' })
+    return res.status(401).json({ error: 'bad_two_factor_code', message: challenge.method === 'email' ? 'Неверный код из письма' : 'Неверный код подтверждения' })
   }
   twoFactorChallenges.delete(key)
   if (result.kind === 'recovery') {
@@ -1742,6 +1801,8 @@ app.post('/api/me/2fa/setup', requireUser, async (req, res) => {
   const expiresAt = new Date(Date.now() + TWO_FACTOR_SETUP_TTL_MS).toISOString()
   req.user.twoFactorPendingSecret = secret
   req.user.twoFactorPendingExpiresAt = expiresAt
+  delete req.user.twoFactorEmailPendingHash
+  delete req.user.twoFactorEmailPendingExpiresAt
   save()
   res.json({
     secret,
@@ -1771,10 +1832,13 @@ app.post('/api/me/2fa/enable', requireUser, (req, res) => {
   }
   const recoveryCodes = generateRecoveryCodes(10)
   req.user.twoFactorSecret = pendingSecret
+  req.user.twoFactorMethod = 'totp'
   req.user.twoFactorEnabledAt = new Date().toISOString()
   req.user.twoFactorRecoveryHashes = hashRecoveryCodes(recoveryCodes)
   delete req.user.twoFactorPendingSecret
   delete req.user.twoFactorPendingExpiresAt
+  delete req.user.twoFactorEmailPendingHash
+  delete req.user.twoFactorEmailPendingExpiresAt
   // Пользователь только что подтвердил владение вторым фактором — текущая сессия становится verified.
   const session = db.sessions[req.sessionToken]
   if (session) {
@@ -1782,7 +1846,79 @@ app.post('/api/me/2fa/enable', requireUser, (req, res) => {
     if (isAdminUser(req.user)) session.adminSession = true
   }
   save()
-  res.json({ ok: true, recoveryCodes, user: publicUser(req.user) })
+  res.json({ ok: true, method: 'totp', recoveryCodes, user: publicUser(req.user) })
+})
+
+app.post('/api/me/2fa/email/setup', requireUser, async (req, res) => {
+  if (!checkRateLimit(`2fa-email-setup:${req.user.id}`, 5, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  if (twoFactorEnabled(req.user)) {
+    return res.status(409).json({ error: 'already_enabled', message: 'Двухфакторная аутентификация уже включена' })
+  }
+  if (!canDeliverEmail()) {
+    return res.status(503).json({ error: 'email_not_configured', message: 'Отправка писем не настроена на сервере' })
+  }
+  if (req.user.emailVerified !== true) {
+    return res.status(400).json({ error: 'email_not_verified', message: 'Сначала подтвердите email в профиле' })
+  }
+  const password = String(req.body?.password || '')
+  if (!password || password.length > 200 || !(await checkPassword(password, req.user))) {
+    return res.status(400).json({ error: 'bad_password', message: 'Неверный пароль' })
+  }
+  const code = generateEmailOtp()
+  const expiresAt = new Date(Date.now() + TWO_FACTOR_SETUP_TTL_MS).toISOString()
+  req.user.twoFactorEmailPendingHash = hashToken(`email-2fa-setup:${req.user.id}:${code}`)
+  req.user.twoFactorEmailPendingExpiresAt = expiresAt
+  delete req.user.twoFactorPendingSecret
+  delete req.user.twoFactorPendingExpiresAt
+  save()
+  try {
+    await sendTwoFactorCodeEmail(req.user, code, 'setup')
+  } catch (error) {
+    delete req.user.twoFactorEmailPendingHash
+    delete req.user.twoFactorEmailPendingExpiresAt
+    save()
+    console.error('Не удалось отправить код подключения 2FA на email:', error.message)
+    return res.status(503).json({ error: 'email_send_failed', message: 'Не удалось отправить код на email. Попробуйте позже.' })
+  }
+  res.json({ ok: true, sent: true, email: req.user.email, expiresAt })
+})
+
+app.post('/api/me/2fa/email/enable', requireUser, (req, res) => {
+  if (!checkRateLimit(`2fa-email-enable:${req.user.id}`, 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  if (twoFactorEnabled(req.user)) {
+    return res.status(409).json({ error: 'already_enabled', message: 'Двухфакторная аутентификация уже включена' })
+  }
+  const pendingHash = req.user.twoFactorEmailPendingHash
+  const pendingExpires = new Date(req.user.twoFactorEmailPendingExpiresAt || 0).getTime()
+  if (!pendingHash || !Number.isFinite(pendingExpires) || pendingExpires <= Date.now()) {
+    delete req.user.twoFactorEmailPendingHash
+    delete req.user.twoFactorEmailPendingExpiresAt
+    save()
+    return res.status(400).json({ error: 'setup_expired', message: 'Настройка истекла — начните заново' })
+  }
+  const code = String(req.body?.code || '').replace(/\s+/g, '')
+  if (!/^\d{6}$/.test(code) || !safeSecretEqual(pendingHash, hashToken(`email-2fa-setup:${req.user.id}:${code}`))) {
+    return res.status(400).json({ error: 'bad_two_factor_code', message: 'Неверный код из письма' })
+  }
+  req.user.twoFactorMethod = 'email'
+  req.user.twoFactorEnabledAt = new Date().toISOString()
+  delete req.user.twoFactorSecret
+  delete req.user.twoFactorRecoveryHashes
+  delete req.user.twoFactorPendingSecret
+  delete req.user.twoFactorPendingExpiresAt
+  delete req.user.twoFactorEmailPendingHash
+  delete req.user.twoFactorEmailPendingExpiresAt
+  const session = db.sessions[req.sessionToken]
+  if (session) {
+    session.twoFactorAt = new Date().toISOString()
+    if (isAdminUser(req.user)) session.adminSession = true
+  }
+  save()
+  res.json({ ok: true, method: 'email', user: publicUser(req.user) })
 })
 
 app.post('/api/me/2fa/disable', requireUser, async (req, res) => {
@@ -1796,15 +1932,20 @@ app.post('/api/me/2fa/disable', requireUser, async (req, res) => {
   if (!password || password.length > 200 || !(await checkPassword(password, req.user))) {
     return res.status(400).json({ error: 'bad_password', message: 'Неверный пароль' })
   }
-  const result = verifyUserTwoFactor(req.user, req.body?.code)
-  if (!result.ok) {
-    return res.status(400).json({ error: 'bad_two_factor_code', message: 'Неверный код подтверждения' })
+  if (twoFactorMethod(req.user) !== 'email') {
+    const result = verifyUserTwoFactor(req.user, req.body?.code)
+    if (!result.ok) {
+      return res.status(400).json({ error: 'bad_two_factor_code', message: 'Неверный код подтверждения' })
+    }
   }
+  delete req.user.twoFactorMethod
   delete req.user.twoFactorSecret
   delete req.user.twoFactorEnabledAt
   delete req.user.twoFactorRecoveryHashes
   delete req.user.twoFactorPendingSecret
   delete req.user.twoFactorPendingExpiresAt
+  delete req.user.twoFactorEmailPendingHash
+  delete req.user.twoFactorEmailPendingExpiresAt
   for (const session of Object.values(db.sessions)) {
     if (session?.userId === req.user.id) delete session.twoFactorAt
   }

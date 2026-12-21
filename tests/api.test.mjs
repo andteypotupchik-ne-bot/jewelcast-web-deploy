@@ -1578,7 +1578,7 @@ test('admin 2FA: setup, login challenge, recovery codes, disable and admin gate'
   assert.equal(recoveryLogin.status, 200)
   assert.equal(recoveryLogin.data.recoveryCodeUsed, true)
   assert.equal(recoveryLogin.data.recoveryCodesLeft, 9)
-  assert.deepEqual(await owner.request('/api/me/2fa').then((r) => r.data), { enabled: true, recoveryCodesLeft: 9 })
+  assert.deepEqual(await owner.request('/api/me/2fa').then((r) => r.data), { enabled: true, method: 'totp', recoveryCodesLeft: 9 })
   assert.equal((await owner.request('/api/auth/logout', { method: 'POST' })).status, 200)
 
   const loginReuse = await owner.request('/api/auth/login', { method: 'POST', json: { email, password } })
@@ -1618,6 +1618,106 @@ test('admin 2FA: setup, login challenge, recovery codes, disable and admin gate'
   assert.equal(simpleLogin.status, 200)
   assert.equal(simpleLogin.data.user.email, email)
   assert.equal(simpleLogin.data.twoFactorRequired, undefined)
+})
+
+test('email 2FA: enable by email code, login without authenticator app and disable', async (t) => {
+  const server = await startServer({ ADMIN_EMAILS: 'owner-mail-2fa@example.test', ADMIN_2FA_REQUIRED: '1' })
+  t.after(() => server.stop())
+  const { base } = server
+  const email = 'owner-mail-2fa@example.test'
+  const password = 'owner-mail-2fa-pass-123'
+  const owner = createClient(base)
+
+  function lastEmailCode(to, subjectPart, fromIndex = 0) {
+    const chunks = String(server.logs()).slice(fromIndex).split('[email:dev] ')
+    for (let i = chunks.length - 1; i >= 0; i -= 1) {
+      const chunk = chunks[i]
+      if (!chunk.includes(`to=${to} `) || !chunk.includes(subjectPart)) continue
+      const match = chunk.match(/Код: (\d{6})/)
+      if (match) return match[1]
+    }
+    return ''
+  }
+
+  async function waitForEmailCode(to, subjectPart, fromIndex, timeoutMs = 3000) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      const code = lastEmailCode(to, subjectPart, fromIndex)
+      if (code) return code
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    return ''
+  }
+
+  const register = await owner.request('/api/auth/register', {
+    method: 'POST',
+    json: { email, name: 'Owner Mail 2FA', password },
+  })
+  assert.equal(register.status, 200)
+
+  // Без подтверждённого email код на почту включить нельзя
+  const unverified = await owner.request('/api/me/2fa/email/setup', { method: 'POST', json: { password } })
+  assert.equal(unverified.status, 400)
+  assert.equal(unverified.data.error, 'email_not_verified')
+
+  await verifyEmailFor(server, owner, email)
+  assert.equal((await owner.request('/api/admin/overview')).status, 403)
+
+  const badPassword = await owner.request('/api/me/2fa/email/setup', { method: 'POST', json: { password: 'wrong-password' } })
+  assert.equal(badPassword.status, 400)
+  assert.equal(badPassword.data.error, 'bad_password')
+
+  const logStart = server.logs().length
+  const setup = await owner.request('/api/me/2fa/email/setup', { method: 'POST', json: { password } })
+  assert.equal(setup.status, 200)
+  assert.equal(setup.data.sent, true)
+  const setupCode = await waitForEmailCode(email, 'подключение 2FA', logStart)
+  assert.match(setupCode, /^\d{6}$/)
+
+  const badEnable = await owner.request('/api/me/2fa/email/enable', { method: 'POST', json: { code: '000000' } })
+  assert.equal(badEnable.status, 400)
+  assert.equal(badEnable.data.error, 'bad_two_factor_code')
+  const enable = await owner.request('/api/me/2fa/email/enable', { method: 'POST', json: { code: setupCode } })
+  assert.equal(enable.status, 200)
+  assert.equal(enable.data.method, 'email')
+  assert.equal(enable.data.user.twoFactorEnabled, true)
+  assert.deepEqual(await owner.request('/api/me/2fa').then((r) => r.data), { enabled: true, method: 'email', recoveryCodesLeft: 0 })
+  assert.equal((await owner.request('/api/admin/overview')).status, 200)
+
+  assert.equal((await owner.request('/api/auth/logout', { method: 'POST' })).status, 200)
+  const loginLogStart = server.logs().length
+  const login = await owner.request('/api/auth/login', { method: 'POST', json: { email, password } })
+  assert.equal(login.status, 200)
+  assert.equal(login.data.twoFactorRequired, true)
+  assert.equal(login.data.method, 'email')
+  assert.match(login.data.challengeToken, /^[a-f0-9]{64}$/)
+  assert.equal((await owner.request('/api/me')).data.user, null)
+  const loginCode = await waitForEmailCode(email, 'код для входа', loginLogStart)
+  assert.match(loginCode, /^\d{6}$/)
+
+  const wrongCode = await owner.request('/api/auth/2fa', {
+    method: 'POST',
+    json: { challengeToken: login.data.challengeToken, code: '000000' },
+  })
+  assert.equal(wrongCode.status, 401)
+  assert.equal(wrongCode.data.error, 'bad_two_factor_code')
+  const verified = await owner.request('/api/auth/2fa', {
+    method: 'POST',
+    json: { challengeToken: login.data.challengeToken, code: loginCode },
+  })
+  assert.equal(verified.status, 200)
+  assert.equal(verified.data.user.email, email)
+  assert.equal((await owner.request('/api/admin/overview')).status, 200)
+
+  const badDisable = await owner.request('/api/me/2fa/disable', { method: 'POST', json: { password: 'wrong-password' } })
+  assert.equal(badDisable.status, 400)
+  assert.equal(badDisable.data.error, 'bad_password')
+  const disable = await owner.request('/api/me/2fa/disable', { method: 'POST', json: { password } })
+  assert.equal(disable.status, 200)
+  assert.equal(disable.data.user.twoFactorEnabled, false)
+  const afterDisable = await owner.request('/api/admin/overview')
+  assert.equal(afterDisable.status, 403)
+  assert.equal(afterDisable.data.error, 'two_factor_setup_required')
 })
 
 test('share link download prohibition: settings, public meta, 403 on download/events, live SSE and restore', async (t) => {

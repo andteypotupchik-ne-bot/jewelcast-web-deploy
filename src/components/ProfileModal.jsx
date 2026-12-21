@@ -82,8 +82,9 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   const [deletePassword, setDeletePassword] = useState('')
   const [deleteBusy, setDeleteBusy] = useState(false)
   const [deleteError, setDeleteError] = useState('')
-  const [twoFactorStatus, setTwoFactorStatus] = useState({ enabled: false, recoveryCodesLeft: 0 })
+  const [twoFactorStatus, setTwoFactorStatus] = useState({ enabled: false, method: null, recoveryCodesLeft: 0 })
   const [twoFactorSetup, setTwoFactorSetup] = useState(null)
+  const [twoFactorEmailSetup, setTwoFactorEmailSetup] = useState(null)
   const [twoFactorSetupPassword, setTwoFactorSetupPassword] = useState('')
   const [twoFactorCode, setTwoFactorCode] = useState('')
   const [twoFactorRecoveryCodes, setTwoFactorRecoveryCodes] = useState([])
@@ -167,8 +168,9 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     setDeletePassword('')
     setDeleteBusy(false)
     setDeleteError('')
-    setTwoFactorStatus({ enabled: Boolean(user?.twoFactorEnabled), recoveryCodesLeft: 0 })
+    setTwoFactorStatus({ enabled: Boolean(user?.twoFactorEnabled), method: null, recoveryCodesLeft: 0 })
     setTwoFactorSetup(null)
+    setTwoFactorEmailSetup(null)
     setTwoFactorSetupPassword('')
     setTwoFactorCode('')
     setTwoFactorDisableOpen(false)
@@ -184,6 +186,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
         if (!alive || !status) return
         setTwoFactorStatus({
           enabled: Boolean(status.enabled),
+          method: status.method || null,
           recoveryCodesLeft: Number(status.recoveryCodesLeft) || 0,
         })
       })
@@ -335,10 +338,55 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
         qr = ''
       }
       setTwoFactorSetup({ ...data, qr })
+      setTwoFactorEmailSetup(null)
       setTwoFactorSetupPassword('')
       setTwoFactorCode('')
     } catch (err) {
       setTwoFactorError(err.message || 'Не удалось начать настройку 2FA')
+    } finally {
+      setTwoFactorBusy(false)
+    }
+  }
+
+  const startEmailTwoFactorSetup = async () => {
+    if (!twoFactorSetupPassword) {
+      setTwoFactorError('Введите текущий пароль, чтобы настроить 2FA')
+      return
+    }
+    setTwoFactorBusy(true)
+    setTwoFactorError('')
+    setTwoFactorMessage('')
+    try {
+      const data = await api.setupEmailTwoFactor(twoFactorSetupPassword)
+      setTwoFactorEmailSetup({ ...data, email: data?.email || user?.email || '' })
+      setTwoFactorSetup(null)
+      setTwoFactorSetupPassword('')
+      setTwoFactorCode('')
+    } catch (err) {
+      setTwoFactorError(err.message || 'Не удалось отправить код на email')
+    } finally {
+      setTwoFactorBusy(false)
+    }
+  }
+
+  const confirmEmailTwoFactor = async () => {
+    const code = twoFactorCode.trim()
+    if (!/^\d{6}$/.test(code)) {
+      setTwoFactorError('Введите 6-значный код из письма')
+      return
+    }
+    setTwoFactorBusy(true)
+    setTwoFactorError('')
+    setTwoFactorMessage('')
+    try {
+      await api.enableEmailTwoFactor(code)
+      setTwoFactorStatus({ enabled: true, method: 'email', recoveryCodesLeft: 0 })
+      setTwoFactorEmailSetup(null)
+      setTwoFactorCode('')
+      setTwoFactorMessage('Двухфакторная аутентификация по коду на email включена.')
+      await refresh()
+    } catch (err) {
+      setTwoFactorError(err.message || 'Не удалось включить 2FA')
     } finally {
       setTwoFactorBusy(false)
     }
@@ -358,8 +406,9 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       const data = await api.enableTwoFactor(code)
       const codes = Array.isArray(data?.recoveryCodes) ? data.recoveryCodes : []
       setTwoFactorRecoveryCodes(codes)
-      setTwoFactorStatus({ enabled: true, recoveryCodesLeft: codes.length })
+      setTwoFactorStatus({ enabled: true, method: 'totp', recoveryCodesLeft: codes.length })
       setTwoFactorSetup(null)
+      setTwoFactorEmailSetup(null)
       setTwoFactorCode('')
       setTwoFactorMessage('Двухфакторная аутентификация включена. Сохраните резервные коды — они показываются один раз.')
       await refresh()
@@ -371,8 +420,9 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   }
 
   const disableTwoFactor = async () => {
-    if (!twoFactorDisablePassword || !twoFactorDisableCode.trim()) {
-      setTwoFactorError('Укажите пароль и текущий код подтверждения')
+    const requiresCode = twoFactorStatus.method !== 'email'
+    if (!twoFactorDisablePassword || (requiresCode && !twoFactorDisableCode.trim())) {
+      setTwoFactorError(requiresCode ? 'Укажите пароль и текущий код подтверждения' : 'Укажите текущий пароль')
       return
     }
     setTwoFactorBusy(true)
@@ -381,9 +431,9 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     try {
       await api.disableTwoFactor({
         password: twoFactorDisablePassword,
-        code: twoFactorDisableCode.trim(),
+        code: requiresCode ? twoFactorDisableCode.trim() : '',
       })
-      setTwoFactorStatus({ enabled: false, recoveryCodesLeft: 0 })
+      setTwoFactorStatus({ enabled: false, method: null, recoveryCodesLeft: 0 })
       setTwoFactorDisableOpen(false)
       setTwoFactorDisablePassword('')
       setTwoFactorDisableCode('')
@@ -985,8 +1035,8 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               <div className="text-[11px] uppercase tracking-wider text-muted">Двухфакторная аутентификация</div>
               <div className="text-[10px] text-muted mt-1 leading-relaxed">
                 {user?.isAdmin
-                  ? 'Обязательна для доступа к админ-панели. Коды из приложения-аутентификатора (TOTP).'
-                  : 'Дополнительная защита входа кодом из приложения-аутентификатора (TOTP).'}
+                  ? 'Обязательна для доступа к админ-панели. Можно использовать код на email или приложение-аутентификатор (TOTP).'
+                  : 'Дополнительная защита входа: код на email или приложение-аутентификатор (TOTP).'}
               </div>
             </div>
             <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-full border text-[10px] ${
@@ -1022,7 +1072,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
             </div>
           )}
 
-          {!twoFactorStatus.enabled && !twoFactorSetup && (
+          {!twoFactorStatus.enabled && !twoFactorSetup && !twoFactorEmailSetup && (
             <div className="rounded-xl border border-border bg-bg/40 p-3 space-y-2.5">
               <label className="block">
                 <span className="block text-[10px] text-muted mb-1">Текущий пароль для настройки 2FA</span>
@@ -1035,15 +1085,73 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                   className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
                 />
               </label>
-              <button
-                type="button"
-                onClick={startTwoFactorSetup}
-                disabled={twoFactorBusy || !twoFactorSetupPassword || demoReadOnly}
-                className="h-11 desktop:h-9 px-3.5 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-2"
-              >
-                {twoFactorBusy && <Spinner className="w-3.5 h-3.5" />}
-                Настроить 2FA
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={startEmailTwoFactorSetup}
+                  disabled={twoFactorBusy || !twoFactorSetupPassword || demoReadOnly || !emailConfigured || !user?.emailVerified}
+                  className="h-11 desktop:h-9 px-3.5 rounded-lg bg-silver text-bg text-xs desktop:text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center gap-2"
+                >
+                  {twoFactorBusy && <Spinner className="w-3.5 h-3.5" />}
+                  Код на email
+                </button>
+                <button
+                  type="button"
+                  onClick={startTwoFactorSetup}
+                  disabled={twoFactorBusy || !twoFactorSetupPassword || demoReadOnly}
+                  className="h-11 desktop:h-9 px-3.5 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-2"
+                >
+                  {twoFactorBusy && <Spinner className="w-3.5 h-3.5" />}
+                  Приложение (TOTP)
+                </button>
+              </div>
+              {(!emailConfigured || !user?.emailVerified) && (
+                <div className="text-[11px] text-muted leading-relaxed">
+                  {!emailConfigured
+                    ? 'Код на email недоступен: отправка писем не настроена.'
+                    : 'Чтобы включить код на email, сначала подтвердите email в профиле.'}
+                </div>
+              )}
+            </div>
+          )}
+
+          {!twoFactorStatus.enabled && twoFactorEmailSetup && (
+            <div className="rounded-xl border border-border bg-bg/40 p-3 space-y-3">
+              <div className="text-xs text-text/90 leading-relaxed">
+                Код подтверждения отправлен на <span className="text-silver break-all">{twoFactorEmailSetup.email || user?.email}</span>.
+                Введите 6 цифр из письма. Код действует 10 минут.
+              </div>
+              <label className="block">
+                <span className="block text-[10px] text-muted mb-1">Код из письма</span>
+                <input
+                  value={twoFactorCode}
+                  onChange={(event) => { setTwoFactorCode(event.target.value); setTwoFactorError('') }}
+                  placeholder="6 цифр"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/50 outline-none focus:border-silver/60 transition tracking-[0.16em]"
+                />
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={confirmEmailTwoFactor}
+                  disabled={twoFactorBusy || !twoFactorCode.trim()}
+                  className="h-11 desktop:h-9 px-3.5 rounded-lg bg-silver text-bg text-xs desktop:text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center gap-2"
+                >
+                  {twoFactorBusy && <Spinner className="w-3.5 h-3.5" />}
+                  Подтвердить и включить
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setTwoFactorEmailSetup(null); setTwoFactorCode(''); setTwoFactorError('') }}
+                  disabled={twoFactorBusy}
+                  className="h-11 desktop:h-9 px-3.5 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40"
+                >
+                  Отмена
+                </button>
+              </div>
             </div>
           )}
 
@@ -1103,7 +1211,9 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
           {twoFactorStatus.enabled && (
             <div className="space-y-2.5">
               <div className="text-[11px] text-muted">
-                Резервных кодов осталось: <span className="text-silver font-medium">{twoFactorStatus.recoveryCodesLeft}</span>
+                {twoFactorStatus.method === 'email'
+                  ? 'Способ: код на email.'
+                  : <>Резервных кодов осталось: <span className="text-silver font-medium">{twoFactorStatus.recoveryCodesLeft}</span></>}
               </div>
               {!twoFactorDisableOpen ? (
                 <button
@@ -1117,7 +1227,9 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               ) : (
                 <div className="rounded-xl border border-danger/30 bg-danger/[0.06] p-3 space-y-2.5">
                   <div className="text-[11px] text-muted leading-relaxed">
-                    Для отключения подтвердите пароль и текущий код из приложения (или резервный код).
+                    {twoFactorStatus.method === 'email'
+                      ? 'Для отключения подтвердите текущий пароль.'
+                      : 'Для отключения подтвердите пароль и текущий код из приложения (или резервный код).'}
                   </div>
                   <div className="grid sm:grid-cols-2 gap-3">
                     <input
@@ -1128,20 +1240,22 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                       autoComplete="current-password"
                       className="h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-danger/60 transition"
                     />
-                    <input
-                      value={twoFactorDisableCode}
-                      onChange={(event) => setTwoFactorDisableCode(event.target.value)}
-                      placeholder="Код 2FA или резервный"
-                      autoComplete="one-time-code"
-                      maxLength={32}
-                      className="h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-danger/60 transition"
-                    />
+                    {twoFactorStatus.method !== 'email' && (
+                      <input
+                        value={twoFactorDisableCode}
+                        onChange={(event) => setTwoFactorDisableCode(event.target.value)}
+                        placeholder="Код 2FA или резервный"
+                        autoComplete="one-time-code"
+                        maxLength={32}
+                        className="h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-danger/60 transition"
+                      />
+                    )}
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       onClick={disableTwoFactor}
-                      disabled={twoFactorBusy || !twoFactorDisablePassword || !twoFactorDisableCode.trim()}
+                      disabled={twoFactorBusy || !twoFactorDisablePassword || (twoFactorStatus.method !== 'email' && !twoFactorDisableCode.trim())}
                       className="h-11 desktop:h-9 px-3.5 rounded-lg bg-danger text-white text-xs desktop:text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center gap-2"
                     >
                       {twoFactorBusy && <Spinner className="w-3.5 h-3.5" />}

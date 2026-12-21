@@ -243,7 +243,7 @@ export function publicUser(user) {
     notifyEmail: user.notifyEmail !== false,
     createdAt: user.createdAt,
     emailVerified: Boolean(user.emailVerified),
-    twoFactorEnabled: Boolean(user.twoFactorEnabledAt && user.twoFactorSecret),
+    twoFactorEnabled: Boolean(user.twoFactorEnabledAt && (user.twoFactorMethod === 'email' || user.twoFactorSecret)),
     isAdmin: isAdminUser(user),
     isOwner: isOwnerUser(user),
     isDemo: isDemoUser(user),

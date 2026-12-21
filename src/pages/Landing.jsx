@@ -69,7 +69,7 @@ export default function Landing() {
       if (twoFactorChallenge) {
         const code = twoFactorCode.trim()
         if (!code) {
-          setError('Введите код из приложения-аутентификатора или резервный код')
+          setError(twoFactorChallenge.method === 'email' ? 'Введите 6-значный код из письма' : 'Введите код из приложения-аутентификатора или резервный код')
           return
         }
         const result = await verifyTwoFactor({ challengeToken: twoFactorChallenge.challengeToken, code })
@@ -195,21 +195,27 @@ export default function Landing() {
                     <div className="text-center">
                       <div className="text-sm font-semibold text-white">Подтверждение входа</div>
                       <p className="text-xs text-muted mt-1.5 leading-relaxed">
-                        Введите 6-значный код из приложения-аутентификатора или один из резервных кодов для{' '}
-                        <span className="text-silver break-all">{form.email}</span>.
+                        {twoFactorChallenge.method === 'email' ? (
+                          <>Код подтверждения отправлен на <span className="text-silver break-all">{form.email}</span>. Введите 6 цифр из письма.</>
+                        ) : (
+                          <>Введите 6-значный код из приложения-аутентификатора или один из резервных кодов для{' '}
+                          <span className="text-silver break-all">{form.email}</span>.</>
+                        )}
                       </p>
                     </div>
                     <label className="block">
-                      <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">Код подтверждения</span>
+                      <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">
+                        {twoFactorChallenge.method === 'email' ? 'Код из письма' : 'Код подтверждения'}
+                      </span>
                       <input
                         value={twoFactorCode}
                         onChange={(event) => setTwoFactorCode(event.target.value)}
-                        placeholder="123456 или резервный код"
-                        inputMode="text"
+                        placeholder={twoFactorChallenge.method === 'email' ? '6 цифр' : '123456 или резервный код'}
+                        inputMode={twoFactorChallenge.method === 'email' ? 'numeric' : 'text'}
                         autoComplete="one-time-code"
-                        autoCapitalize="characters"
+                        autoCapitalize={twoFactorChallenge.method === 'email' ? 'off' : 'characters'}
                         spellCheck={false}
-                        maxLength={32}
+                        maxLength={twoFactorChallenge.method === 'email' ? 6 : 32}
                         autoFocus
                         className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition tracking-[0.08em]"
                       />
