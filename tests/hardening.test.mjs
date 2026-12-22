@@ -716,21 +716,8 @@ test('hardening: portfolio gallery, email validation, blocked reset, TOTP, STL, 
     const modelId = upload.data.model.id
     const share = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
     assert.equal(share.status, 200)
-    assert.equal(share.data.shareDownloadsDisabled, true)
+    assert.equal(share.data.shareDownloadsDisabled, false)
     const token = share.data.token
-
-    const blocked = await browserFetch(`${base}/api/public/${token}/model?download=1`, {
-      headers: { 'x-visitor-id': visitor },
-    })
-    assert.equal(blocked.status, 403)
-    assert.equal((await blocked.json()).error, 'downloads_disabled')
-
-    const allowed = await owner.request(`/api/models/${modelId}/share`, {
-      method: 'PATCH',
-      json: { downloadsDisabled: false },
-    })
-    assert.equal(allowed.status, 200)
-    assert.equal(allowed.data.shareDownloadsDisabled, false)
 
     const download = await browserFetch(`${base}/api/public/${token}/model?download=1&shrinkPct=4`, {
       headers: { 'x-visitor-id': visitor },

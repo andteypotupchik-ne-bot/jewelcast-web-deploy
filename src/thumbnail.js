@@ -3,9 +3,11 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
 export const TURNTABLE_FRAMES = 16
-export const TURNTABLE_WIDTH = 480
-export const TURNTABLE_HEIGHT = 360
+export const TURNTABLE_WIDTH = 800
+export const TURNTABLE_HEIGHT = 600
 export const TURNTABLE_AXES = ['y', 'x', 'z']
+export const TURNTABLE_ORBIT_YAW = 12
+export const TURNTABLE_ORBIT_PITCH = 5
 
 function seededRandom(seed) {
   let state = (Number(seed) >>> 0) || 0x9e3779b9
@@ -44,25 +46,25 @@ function drawProtectedFrame(ctx, sourceCanvas, width, height, seed, index) {
   }
 
   ctx.save()
-  ctx.globalAlpha = 0.1
+  ctx.globalAlpha = 0.06
   ctx.fillStyle = '#ffffff'
-  ctx.font = '700 12px Arial, sans-serif'
+  ctx.font = '700 13px Arial, sans-serif'
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
   ctx.translate(width / 2, height / 2)
   ctx.rotate(-Math.PI / 6)
-  for (let row = -4; row <= 4; row += 1) {
-    for (let col = -3; col <= 3; col += 1) {
-      ctx.fillText('JewelCast - VIEW ONLY', col * 230 + (Math.abs(row) % 2 ? 115 : 0), row * 62)
+  for (let row = -5; row <= 5; row += 1) {
+    for (let col = -4; col <= 4; col += 1) {
+      ctx.fillText('JewelCast - VIEW ONLY', col * 270 + (Math.abs(row) % 2 ? 135 : 0), row * 86)
     }
   }
   ctx.restore()
 
   ctx.save()
   ctx.globalCompositeOperation = 'source-atop'
-  ctx.strokeStyle = 'rgba(255,255,255,0.05)'
-  ctx.lineWidth = 0.6
-  const gap = 17
+  ctx.strokeStyle = 'rgba(255,255,255,0.03)'
+  ctx.lineWidth = 0.7
+  const gap = 24
   for (let x = -height; x < width + height; x += gap) {
     ctx.beginPath()
     ctx.moveTo(x, 0)
@@ -72,12 +74,12 @@ function drawProtectedFrame(ctx, sourceCanvas, width, height, seed, index) {
   ctx.restore()
 
   ctx.save()
-  ctx.globalAlpha = 0.32
+  ctx.globalAlpha = 0.3
   ctx.fillStyle = '#ffffff'
-  ctx.font = '600 13px Arial, sans-serif'
+  ctx.font = '600 16px Arial, sans-serif'
   ctx.textAlign = 'right'
   ctx.textBaseline = 'bottom'
-  ctx.fillText(`JewelCast - VIEW ONLY - ${index + 1}`, width - 12, height - 10)
+  ctx.fillText(`JewelCast - VIEW ONLY - ${index + 1}`, width - 16, height - 14)
   ctx.restore()
 
   try {
@@ -86,10 +88,10 @@ function drawProtectedFrame(ctx, sourceCanvas, width, height, seed, index) {
     const noise = seededRandom(seed ^ 0x5bf03635)
     for (let i = 0; i < data.length; i += 4) {
       if (data[i + 3] === 0) continue
-      const base = (noise() - 0.5) * 16
-      data[i] = Math.max(0, Math.min(255, data[i] + base + (noise() - 0.5) * 6))
-      data[i + 1] = Math.max(0, Math.min(255, data[i + 1] + base + (noise() - 0.5) * 6))
-      data[i + 2] = Math.max(0, Math.min(255, data[i + 2] + base + (noise() - 0.5) * 6))
+      const base = (noise() - 0.5) * 10
+      data[i] = Math.max(0, Math.min(255, data[i] + base + (noise() - 0.5) * 4))
+      data[i + 1] = Math.max(0, Math.min(255, data[i + 1] + base + (noise() - 0.5) * 4))
+      data[i + 2] = Math.max(0, Math.min(255, data[i + 2] + base + (noise() - 0.5) * 4))
     }
     ctx.putImageData(imageData, 0, 0)
   } catch {
@@ -121,7 +123,7 @@ function renderTurntableSets(geometry, color, options, axes) {
     renderer.setSize(width, height)
     renderer.setClearColor(0x000000, 0)
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.2
+    renderer.toneMappingExposure = 1.35
 
     pmrem = new THREE.PMREMGenerator(renderer)
     roomEnvironment = new RoomEnvironment()
@@ -137,8 +139,8 @@ function renderTurntableSets(geometry, color, options, axes) {
     const size = new THREE.Vector3()
     bb.getSize(size)
     const maxSide = Math.max(size.x, size.y, size.z) || 1
-    // 1.5 (а не 1.8) — чтобы модель не обрезалась при наклоне/повороте по X и Z.
-    base.scale(1.5 / maxSide, 1.5 / maxSide, 1.5 / maxSide)
+    // 1.65 — крупнее и читаемее, но при наклоне/повороте по X, Z и в свободном обзоре не обрезается.
+    base.scale(1.65 / maxSide, 1.65 / maxSide, 1.65 / maxSide)
     geo = toCreasedNormals(base, THREE.MathUtils.degToRad(60))
     geo.computeBoundingBox()
 
@@ -151,9 +153,12 @@ function renderTurntableSets(geometry, color, options, axes) {
     const mesh = new THREE.Mesh(geo, material)
     scene.add(mesh)
 
-    const key = new THREE.DirectionalLight(0xffffff, 2.2)
+    const key = new THREE.DirectionalLight(0xffffff, 2.4)
     key.position.set(3, 4, 2)
     scene.add(key)
+    const fill = new THREE.DirectionalLight(0xbfd0e6, 0.9)
+    fill.position.set(-3, 1, -2)
+    scene.add(fill)
 
     camera.position.set(2.7, 1.95, 3.45)
     camera.lookAt(0, 0, 0)
@@ -173,6 +178,29 @@ function renderTurntableSets(geometry, color, options, axes) {
 
     const result = {}
     for (const axis of axes) {
+      if (axis === 'orbit') {
+        const yawCount = Math.max(8, Math.min(16, Math.floor(Number(options.yawCount) || TURNTABLE_ORBIT_YAW)))
+        const pitchCount = Math.max(3, Math.min(7, Math.floor(Number(options.pitchCount) || TURNTABLE_ORBIT_PITCH)))
+        const frames = []
+        const yawQuat = new THREE.Quaternion()
+        const pitchQuat = new THREE.Quaternion()
+        for (let pitchIndex = 0; pitchIndex < pitchCount; pitchIndex += 1) {
+          const pitchAngle = ((pitchIndex / (pitchCount - 1)) - 0.5) * ((Math.PI * 2) / 3)
+          pitchQuat.setFromAxisAngle(axisVectors.x, pitchAngle)
+          for (let yawIndex = 0; yawIndex < yawCount; yawIndex += 1) {
+            const yawAngle = (Math.PI * 2 * yawIndex) / yawCount
+            yawQuat.setFromAxisAngle(axisVectors.y, yawAngle)
+            mesh.quaternion.copy(pitchQuat).multiply(yawQuat)
+            renderer.render(scene, camera)
+            const seed = hashSeed(baseSeed, 'orbit', pitchIndex, yawIndex)
+            drawProtectedFrame(ctx, renderer.domElement, width, height, seed, frames.length)
+            frames.push(outCanvas.toDataURL('image/webp', 0.72))
+          }
+        }
+        result.orbit = frames
+        result.orbitMeta = { yaw: yawCount, pitch: pitchCount }
+        continue
+      }
       const axisVector = axisVectors[axis] || axisVectors.y
       const frames = []
       for (let index = 0; index < count; index += 1) {
@@ -180,7 +208,7 @@ function renderTurntableSets(geometry, color, options, axes) {
         renderer.render(scene, camera)
         const seed = hashSeed(baseSeed, axis, index, count)
         drawProtectedFrame(ctx, renderer.domElement, width, height, seed, index)
-        frames.push(outCanvas.toDataURL('image/webp', 0.74))
+        frames.push(outCanvas.toDataURL('image/webp', 0.72))
       }
       result[axis] = frames
     }
@@ -217,6 +245,12 @@ export function makeTurntableProjections(geometry, color = '#C0C5CE', options = 
   return renderTurntableSets(geometry, color, options, TURNTABLE_AXES)
 }
 
+// Полный набор строгого просмотра: три проекции + сетка свободного обзора (yaw × pitch),
+// позволяющая крутить модель по двум осям одновременно.
+export function makeTurntableAllFrames(geometry, color = '#C0C5CE', options = {}) {
+  return renderTurntableSets(geometry, color, options, [...TURNTABLE_AXES, 'orbit'])
+}
+
 export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height = 420) {
   let renderer = null
   let roomEnvironment = null
@@ -234,7 +268,7 @@ export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height =
     renderer.setSize(width, height)
     renderer.setClearColor(0x000000, 0)
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.2
+    renderer.toneMappingExposure = 1.35
 
     pmrem = new THREE.PMREMGenerator(renderer)
     roomEnvironment = new RoomEnvironment()

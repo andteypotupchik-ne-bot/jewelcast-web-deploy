@@ -1333,22 +1333,23 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(portfolioAfterLegacy.models, undefined)
     assert.equal(portfolioAfterLegacy.works.length, 1)
 
-    // ?????? ?? ?????? ??-???????? ????????, ?? ????? ?????? ?? ????????? ??? ??????????
+    // Демо-ссылка разрешает скачивание по умолчанию
     const share = await designer.request(`/api/models/${hiddenId}/share`, { method: 'POST' })
     assert.equal(share.status, 200)
-    assert.equal(share.data.shareDownloadsDisabled, true)
-    const shareDownloadBlocked = await fetch(`${base}/api/public/${share.data.token}/model?download=1`)
-    assert.equal(shareDownloadBlocked.status, 403)
-    const allowShareDownload = await designer.request(`/api/models/${hiddenId}/share`, {
-      method: 'PATCH',
-      json: { downloadsDisabled: false },
-    })
-    assert.equal(allowShareDownload.status, 200)
+    assert.equal(share.data.shareDownloadsDisabled, false)
     const shareDownload = await fetch(`${base}/api/public/${share.data.token}/model?download=1`)
     assert.equal(shareDownload.status, 200)
     assert.match(shareDownload.headers.get('content-disposition') || '', /^attachment;/)
     const shareDownloadBytes = Buffer.from(await shareDownload.arrayBuffer())
     assertPublicWatermark(shareDownload.headers, shareDownloadBytes, 'test-default-visitor-0001', share.data.token)
+    const blockShareDownload = await designer.request(`/api/models/${hiddenId}/share`, {
+      method: 'PATCH',
+      json: { downloadsDisabled: true },
+    })
+    assert.equal(blockShareDownload.status, 200)
+    const shareDownloadBlocked = await fetch(`${base}/api/public/${share.data.token}/model?download=1`)
+    assert.equal(shareDownloadBlocked.status, 403)
+    assert.equal((await shareDownloadBlocked.json()).error, 'downloads_disabled')
   })
 
   await t.test('admin panel: access control, analytics, moderation and audit', async () => {
@@ -1670,13 +1671,21 @@ test('public demo account is read-only in protected mode', async (t) => {
   assert.equal(demoStrictMeta.viewerToken, undefined)
   assert.equal(demoStrictMeta.model?.name, 'JewelCast · строгий 2D')
   assert.equal(demoStrictMeta.model?.fileUrl, undefined)
-  assert.equal(demoStrictMeta.model?.viewFrames?.count, 48)
+  assert.equal(demoStrictMeta.model?.viewFrames?.count, 108)
   assert.deepEqual(demoStrictMeta.model?.viewFrames?.axes, ['y', 'x', 'z'])
   assert.deepEqual(demoStrictMeta.model?.viewFrames?.projections, {
     y: { offset: 0, count: 16 },
     x: { offset: 16, count: 16 },
     z: { offset: 32, count: 16 },
   })
+  assert.deepEqual(demoStrictMeta.model?.viewFrames?.orbit, {
+    offset: 48,
+    count: 60,
+    yaw: 12,
+    pitch: 5,
+  })
+  assert.equal(demoStrictMeta.model?.viewFrames?.width, 800)
+  assert.equal(demoStrictMeta.model?.viewFrames?.height, 600)
   const demoStrictModel = await fetch(`${base}/api/public/demo-strict/model`)
   assert.equal(demoStrictModel.status, 403)
   assert.equal((await demoStrictModel.json()).error, 'strict_mode')
@@ -1685,6 +1694,9 @@ test('public demo account is read-only in protected mode', async (t) => {
   assert.equal(demoStrictFrame.headers.get('content-type'), 'image/webp')
   const demoStrictFrameBytes = Buffer.from(await demoStrictFrame.arrayBuffer())
   assert.equal(demoStrictFrameBytes.subarray(0, 4).toString('ascii'), 'RIFF')
+  const demoStrictOrbitFrame = await fetch(`${base}/api/public/demo-strict/view/107`)
+  assert.equal(demoStrictOrbitFrame.status, 200)
+  await demoStrictOrbitFrame.arrayBuffer()
   const demoStrictRequest = await fetch(`${base}/api/public/demo-strict/request-3d`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -2141,24 +2153,26 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   })
   assert.equal(upload.status, 200)
   const modelId = upload.data.model.id
-  assert.equal(upload.data.model.shareDownloadsDisabled, true)
+  assert.equal(upload.data.model.shareDownloadsDisabled, false)
 
   const share = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
   assert.equal(share.status, 200)
-  assert.equal(share.data.shareDownloadsDisabled, true, 'new link is created with downloads disabled by default')
+  assert.equal(share.data.shareDownloadsDisabled, false, 'new link allows downloads by default')
   const token = share.data.token
   const visitor = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
   const publicMeta = (headers = {}) => fetch(`${base}/api/public/${token}`, { headers: { 'x-visitor-id': visitor, ...headers } })
 
-  // Новая ссылка сразу запрещает скачивание и события скачивания
+  // Новая ссылка по умолчанию разрешает скачивание STL
   const firstMeta = await publicMeta().then((r) => r.json())
-  assert.equal(firstMeta.model.downloadsDisabled, true)
+  assert.equal(firstMeta.model.downloadsDisabled, false)
   assert.match(firstMeta.viewerToken, /^[a-f0-9]{48}$/)
-  const defaultBlocked = await fetch(`${base}/api/public/${token}/model?download=1`, {
+  const defaultDownload = await fetch(`${base}/api/public/${token}/model?download=1`, {
     headers: { 'x-visitor-id': visitor },
   })
-  assert.equal(defaultBlocked.status, 403)
-  assert.equal((await defaultBlocked.json()).error, 'downloads_disabled')
+  assert.equal(defaultDownload.status, 200)
+  assert.match(defaultDownload.headers.get('content-disposition') || '', /^attachment;/)
+  const defaultDownloadBytes = Buffer.from(await defaultDownload.arrayBuffer())
+  assertPublicWatermark(defaultDownload.headers, defaultDownloadBytes, visitor, token)
   const headlessDownload = await rawFetch(`${base}/api/public/${token}/model?download=1`, {
     headers: { 'x-visitor-id': visitor },
   })
@@ -2197,13 +2211,12 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   const garbledGeometry = Buffer.from(await viewerGeometry.arrayBuffer())
   assert.notDeepEqual(garbledGeometry, tinyBinaryStl())
   assertPreviewGeometry(garbledGeometry, firstMeta.viewerToken, tinyBinaryStl())
-  const defaultBlockedEvent = await fetch(`${base}/api/public/${token}/events`, {
+  const defaultAllowedEvent = await fetch(`${base}/api/public/${token}/events`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
     body: JSON.stringify({ visitorId: visitor, type: 'download-model' }),
   })
-  assert.equal(defaultBlockedEvent.status, 403)
-  assert.equal((await defaultBlockedEvent.json()).error, 'downloads_disabled')
+  assert.equal(defaultAllowedEvent.status, 200)
   const measureEvent = await fetch(`${base}/api/public/${token}/events`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
@@ -2211,7 +2224,7 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   })
   assert.equal(measureEvent.status, 200)
   const exported = await owner.request('/api/me/export')
-  assert.equal(exported.data.models.find((m) => m.id === modelId).share.downloadsDisabled, true)
+  assert.equal(exported.data.models.find((m) => m.id === modelId).share.downloadsDisabled, false)
 
   // Невалидное значение не должно менять срок/настройку
   const futureIso = new Date(Date.now() + 60 * 60 * 1000).toISOString()
@@ -2223,20 +2236,42 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   assert.equal(badPatch.data.error, 'bad_request')
   const afterBad = await owner.request(`/api/models/${modelId}`)
   assert.equal(afterBad.data.model.shareExpiresAt, null)
-  assert.equal(afterBad.data.model.shareDownloadsDisabled, true)
+  assert.equal(afterBad.data.model.shareDownloadsDisabled, false)
 
   const stream = await openSSE(`${base}/api/public/${token}/stream`, { 'x-visitor-id': visitor })
   assert.equal(stream.response.status, 200)
   assert.ok(await stream.waitFor((frame) => frame.kind === 'connected'))
 
-  // Разрешение скачивания в настройках открытой ссылки и live-обновление вкладки клиента
+  // Запрет скачивания в настройках открытой ссылки и live-обновление вкладки клиента
+  const disable = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { downloadsDisabled: true },
+  })
+  assert.equal(disable.status, 200)
+  assert.equal(disable.data.shareDownloadsDisabled, true)
+  assert.ok(await stream.waitFor((frame) => frame.kind === 'model-updated'), 'open public viewer must get model-updated on setting change')
+  assert.equal((await owner.request(`/api/models/${modelId}`)).data.model.shareDownloadsDisabled, true)
+  assert.equal((await publicMeta().then((r) => r.json())).model.downloadsDisabled, true)
+  const blockedDownload = await fetch(`${base}/api/public/${token}/model?download=1`, {
+    headers: { 'x-visitor-id': visitor },
+  })
+  assert.equal(blockedDownload.status, 403)
+  assert.equal((await blockedDownload.json()).error, 'downloads_disabled')
+  const blockedEvent = await fetch(`${base}/api/public/${token}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
+    body: JSON.stringify({ visitorId: visitor, type: 'download-model' }),
+  })
+  assert.equal(blockedEvent.status, 403)
+  assert.equal((await blockedEvent.json()).error, 'downloads_disabled')
+
+  // Разрешение скачивания обратно в настройках открытой ссылки
   const enable = await owner.request(`/api/models/${modelId}/share`, {
     method: 'PATCH',
     json: { downloadsDisabled: false },
   })
   assert.equal(enable.status, 200)
   assert.equal(enable.data.shareDownloadsDisabled, false)
-  assert.ok(await stream.waitFor((frame) => frame.kind === 'model-updated'), 'open public viewer must get model-updated on setting change')
   assert.equal((await owner.request(`/api/models/${modelId}`)).data.model.shareDownloadsDisabled, false)
   assert.equal((await publicMeta().then((r) => r.json())).model.downloadsDisabled, false)
   const allowedDownload = await fetch(`${base}/api/public/${token}/model?download=1`, {
@@ -2259,29 +2294,16 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   assert.equal(activeAgain.status, 200)
   assert.equal(activeAgain.data.token, token)
   assert.equal(activeAgain.data.shareDownloadsDisabled, false)
-
-  // Запрет снова включается в настройках и блокирует скачивание
-  const disable = await owner.request(`/api/models/${modelId}/share`, {
-    method: 'PATCH',
-    json: { downloadsDisabled: true },
-  })
-  assert.equal(disable.status, 200)
-  assert.equal(disable.data.shareDownloadsDisabled, true)
-  const blockedDownload = await fetch(`${base}/api/public/${token}/model?download=1`, {
-    headers: { 'x-visitor-id': visitor },
-  })
-  assert.equal(blockedDownload.status, 403)
-  assert.equal((await blockedDownload.json()).error, 'downloads_disabled')
   stream.close()
 
-  // Новая ссылка после отзыва снова создаётся с запретом скачивания по умолчанию
+  // Новая ссылка после отзыва снова создаётся с разрешённым скачиванием по умолчанию
   await owner.request(`/api/models/${modelId}/share/revoke`, { method: 'POST' })
   const fresh = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
   assert.equal(fresh.status, 200)
   assert.notEqual(fresh.data.token, token)
-  assert.equal(fresh.data.shareDownloadsDisabled, true)
+  assert.equal(fresh.data.shareDownloadsDisabled, false)
   const freshPublic = await fetch(`${base}/api/public/${fresh.data.token}`, { headers: { 'x-visitor-id': visitor } }).then((r) => r.json())
-  assert.equal(freshPublic.model.downloadsDisabled, true)
+  assert.equal(freshPublic.model.downloadsDisabled, false)
   const foreign = createClient(base)
   await foreign.request('/api/auth/register', {
     method: 'POST',
@@ -2706,6 +2728,42 @@ test('strict mode: 2D turntable, no geometry, request 3D edits and switch back',
   assert.equal(zFrame.status, 200)
   assert.equal(zFrame.headers.get('content-type'), 'image/png')
   await zFrame.arrayBuffer()
+
+  // Свободный обзор (сетка yaw × pitch) для одновременного поворота и наклона.
+  const toggledOrbit = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: {
+      frames: Array(32).fill(png),
+      projections: { y: 8 },
+      orbit: { yaw: 8, pitch: 3 },
+      width: 800,
+      height: 600,
+    },
+  })
+  assert.equal(toggledOrbit.status, 200)
+  const orbitSummary = toggledOrbit.data.viewFrames
+  assert.equal(orbitSummary.count, 32)
+  assert.equal(orbitSummary.width, 800)
+  assert.equal(orbitSummary.height, 600)
+  assert.deepEqual(orbitSummary.projections, { y: { offset: 0, count: 8 } })
+  assert.deepEqual(orbitSummary.orbit, { offset: 8, count: 24, yaw: 8, pitch: 3 })
+  const badOrbit = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: {
+      frames: Array(32).fill(png),
+      projections: { y: 8 },
+      orbit: { yaw: 4, pitch: 3 },
+      width: 800,
+      height: 600,
+    },
+  })
+  assert.equal(badOrbit.status, 400)
+  assert.equal(badOrbit.data.error, 'bad_frames')
+  const orbitOnly = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(24).fill(png), orbit: { yaw: 8, pitch: 3 }, width: 800, height: 600 },
+  })
+  assert.equal(orbitOnly.status, 400)
 })
 
 test('existing unverified owner account is approved once by startup migration', async (t) => {

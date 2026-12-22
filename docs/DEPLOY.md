@@ -24,7 +24,8 @@
 2. Выложить на хостинг изменённые `server/*.mjs` (и короткую точку входа
    `server/index.js`; старые `server/*.js`, кроме `index.js`, удалить — nginx на HB.BY
    отдаёт существующие `.js` из docroot напрямую), `server/demo-strict-frames/*.bin`
-   (48 предрендеренных кадров постоянной демо-ссылки `/v/demo-strict`), новые/изменённые
+   (108 предрендеренных кадров постоянной демо-ссылки `/v/demo-strict`: 3×16 проекций +
+   12×5 свободного обзора), новые/изменённые
    `scripts/*.mjs` и
    **весь** `dist/`: `dist/index.html`, `dist/assets/*` (ленивые чанки Vite), `manifest.webmanifest`,
    `sw.js`, иконки, `og-cover.png`, `logo-mark.*`, шрифты, `robots.txt`. Нельзя оставлять

@@ -18,7 +18,8 @@ const DEMO_STRICT_STORED_NAME = 'demo-strict-model.stl'
 const DEMO_STRICT_SHARE_TOKEN = 'demo-strict'
 const DEMO_STRICT_FRAMES_DIR = path.join(__dirname, 'demo-strict-frames')
 const DEMO_STRICT_PROJECTION_COUNTS = { y: 16, x: 16, z: 16 }
-const DEMO_STRICT_FRAME_TOTAL = DEMO_STRICT_PROJECTION_COUNTS.y + DEMO_STRICT_PROJECTION_COUNTS.x + DEMO_STRICT_PROJECTION_COUNTS.z
+const DEMO_STRICT_ORBIT = { yaw: 12, pitch: 5 }
+const DEMO_STRICT_FRAME_TOTAL = DEMO_STRICT_PROJECTION_COUNTS.y + DEMO_STRICT_PROJECTION_COUNTS.x + DEMO_STRICT_PROJECTION_COUNTS.z + (DEMO_STRICT_ORBIT.yaw * DEMO_STRICT_ORBIT.pitch)
 const DEMO_STATS = {
   volume: 16009.524386637995,
   bbox: { x: 59.65543746948242, y: 9, z: 88.28696823120117 },
@@ -174,10 +175,11 @@ function demoStrictModelFields(user, buffer, frames, now) {
     shareStrictMode: true,
     strictModeRequestedAt: null,
     viewFrames: {
-      width: 480,
-      height: 360,
+      width: 800,
+      height: 600,
       updatedAt: now,
       projectionCounts: { ...DEMO_STRICT_PROJECTION_COUNTS },
+      orbit: { ...DEMO_STRICT_ORBIT },
       files: frames.map(({ storedName, size, mime }) => ({ storedName, size, mime })),
     },
     deletedAt: null,
@@ -201,12 +203,12 @@ function demoStrictModelRecord(user, buffer, frames) {
 function readDemoStrictFrames() {
   if (!fs.existsSync(DEMO_STRICT_FRAMES_DIR)) return []
   const names = fs.readdirSync(DEMO_STRICT_FRAMES_DIR)
-    .filter((name) => /^frame-\d{2}\.bin$/.test(name))
+    .filter((name) => /^frame-\d{3}\.bin$/.test(name))
     .sort()
   if (names.length !== DEMO_STRICT_FRAME_TOTAL) return []
   const frames = []
   for (let index = 0; index < names.length; index += 1) {
-    const expected = `frame-${String(index).padStart(2, '0')}.bin`
+    const expected = `frame-${String(index).padStart(3, '0')}.bin`
     if (names[index] !== expected) return []
     let buffer
     try {

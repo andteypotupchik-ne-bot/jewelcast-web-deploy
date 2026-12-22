@@ -9,9 +9,11 @@ import { api, formatDate } from '../api'
 import {
   TURNTABLE_FRAMES,
   TURNTABLE_AXES,
+  TURNTABLE_ORBIT_YAW,
+  TURNTABLE_ORBIT_PITCH,
   TURNTABLE_WIDTH,
   TURNTABLE_HEIGHT,
-  makeTurntableProjections,
+  makeTurntableAllFrames,
 } from '../thumbnail'
 import { CopyIcon, CheckIcon, LinkIcon, ChevronDownIcon, DownloadIcon, EyeIcon, ShieldIcon } from './ui/icons'
 import { linkPasswordError, generateLinkPassword } from '../linkPassword'
@@ -128,7 +130,7 @@ export default function ShareModal({
   sharePassword = '',
   sharePasswordOneTime = false,
   sharePasswordRotatedAt = null,
-  shareDownloadsDisabled = true,
+  shareDownloadsDisabled = false,
   shareStrictMode = false,
   viewFrames = null,
   strictModeRequestedAt = null,
@@ -159,7 +161,7 @@ export default function ShareModal({
   const [passwordOneTime, setPasswordOneTime] = useState(false)
   const [currentPassword, setCurrentPassword] = useState('')
   const [rotatedAt, setRotatedAt] = useState(null)
-  const [downloadsDisabled, setDownloadsDisabled] = useState(true)
+  const [downloadsDisabled, setDownloadsDisabled] = useState(false)
   const [strictMode, setStrictMode] = useState(false)
   const [framesInfo, setFramesInfo] = useState(null)
   const [framesBusy, setFramesBusy] = useState(false)
@@ -172,7 +174,7 @@ export default function ShareModal({
   const [minExpiresAt, setMinExpiresAt] = useState(() => toLocalInput(new Date()))
   const aliveRef = useRef(true)
   const sessionRef = useRef(0)
-  const initialSettingsRef = useRef({ expiresAt: '', downloadsDisabled: true, strictMode: false, passwordOneTime: false })
+  const initialSettingsRef = useRef({ expiresAt: '', downloadsDisabled: false, strictMode: false, passwordOneTime: false })
   const framesBusyRef = useRef(false)
   const copyTimerRef = useRef(null)
   const copyTextTimerRef = useRef(null)
@@ -266,7 +268,7 @@ export default function ShareModal({
     framesBusyRef.current = false
     setCloseConfirmOpen(false)
     if (!open) return
-    const downloadsDefault = shareDownloadsDisabled ?? true
+    const downloadsDefault = shareDownloadsDisabled ?? false
     const initialExpiresAt = toLocalInput(shareExpiresAt)
     const initialStrictMode = Boolean(shareStrictMode)
     const initialOneTime = Boolean(sharePasswordOneTime)
@@ -367,7 +369,7 @@ export default function ShareModal({
     ]
     const expiryLabel = formatExpiryForText(expiresAt)
     if (expiryLabel) parts.push(`Ссылка действует до ${expiryLabel}.`)
-    if (strictMode) parts.push('Модель открывается в строгом 2D-режиме: только 2D-проекции (оборот, наклон, поворот), без 3D-геометрии.')
+    if (strictMode) parts.push('Модель открывается в строгом 2D-режиме: проекции и свободный обзор, без 3D-геометрии.')
     if (hasPassword || password.trim() || passwordOneTime) {
       parts.push(effectiveOneTime
         ? 'Для входа понадобится одноразовый пароль — пришлю его отдельным сообщением; после входа он сменится.'
@@ -390,7 +392,7 @@ export default function ShareModal({
     ]
     const expiryLabel = formatExpiryForText(expiresAt)
     if (expiryLabel) parts.push(`Ссылка действует до ${expiryLabel}.`)
-    if (strictMode) parts.push('Модель открывается в строгом 2D-режиме: только 2D-проекции (оборот, наклон, поворот), без 3D-геометрии.')
+    if (strictMode) parts.push('Модель открывается в строгом 2D-режиме: проекции и свободный обзор, без 3D-геометрии.')
     if (hasPassword || password.trim() || passwordOneTime) {
       parts.push(effectiveOneTime
         ? 'Для входа понадобится одноразовый пароль — пришлю его отдельным сообщением; после входа он сменится.'
@@ -452,15 +454,15 @@ export default function ShareModal({
     setFramesBusy(true)
     setFramesError('')
     setSettingsError('')
-    setSettingsMessage('Готовим 2D-проекции: рендерим кадры в браузере…')
+    setSettingsMessage('Готовим 2D-проекции и свободный обзор: рендерим кадры в браузере…')
     try {
       const response = await fetch(`/api/models/${encodeURIComponent(modelId)}/model`, { credentials: 'include' })
       if (!response.ok) throw new Error('Не удалось прочитать файл модели для 2D-проекций')
       const buffer = await response.arrayBuffer()
       const geometry = new STLLoader().parse(buffer)
-      let projectionSets = {}
+      let frameSets = {}
       try {
-        projectionSets = makeTurntableProjections(geometry, '#C0C5CE', {
+        frameSets = makeTurntableAllFrames(geometry, '#C0C5CE', {
           count: TURNTABLE_FRAMES,
           width: TURNTABLE_WIDTH,
           height: TURNTABLE_HEIGHT,
@@ -471,18 +473,31 @@ export default function ShareModal({
       const frames = []
       const projections = {}
       for (const axis of TURNTABLE_AXES) {
-        const list = Array.isArray(projectionSets?.[axis]) ? projectionSets[axis] : []
+        const list = Array.isArray(frameSets?.[axis]) ? frameSets[axis] : []
         if (list.length < 8) throw new Error('Браузер не смог отрисовать 2D-проекции (проверьте WebGL)')
         projections[axis] = list.length
         frames.push(...list)
       }
+      const orbitFrames = Array.isArray(frameSets?.orbit) ? frameSets.orbit : []
+      const orbitYaw = Number(frameSets?.orbitMeta?.yaw) || TURNTABLE_ORBIT_YAW
+      const orbitPitch = Number(frameSets?.orbitMeta?.pitch) || TURNTABLE_ORBIT_PITCH
+      if (orbitFrames.length !== orbitYaw * orbitPitch) {
+        throw new Error('Браузер не смог отрисовать свободный обзор (проверьте WebGL)')
+      }
+      frames.push(...orbitFrames)
       if (!frames.length) {
         throw new Error('Браузер не смог отрисовать 2D-проекции (проверьте WebGL)')
       }
-      setSettingsMessage('Сохраняем 2D-проекции на сервере…')
+      setSettingsMessage('Сохраняем 2D-проекции и свободный обзор на сервере…')
       const result = await api.request(`/api/models/${encodeURIComponent(modelId)}/view-frames`, {
         method: 'POST',
-        body: { frames, projections, width: TURNTABLE_WIDTH, height: TURNTABLE_HEIGHT },
+        body: {
+          frames,
+          projections,
+          orbit: { yaw: orbitYaw, pitch: orbitPitch },
+          width: TURNTABLE_WIDTH,
+          height: TURNTABLE_HEIGHT,
+        },
       })
       const next = result?.viewFrames || null
       if (!next?.count) throw new Error('Сервер не сохранил кадры 2D-проекций')
@@ -1094,11 +1109,11 @@ export default function ShareModal({
                 className="w-6 h-6 mt-0.5 accent-silver shrink-0"
               />
               <span className="min-w-0">
-                <span className="block text-xs font-medium text-silver">Строгий режим — 2D-проекции (3 ракурса), без 3D-геометрии</span>
+                <span className="block text-xs font-medium text-silver">Строгий режим — 2D-проекции и свободный обзор, без 3D-геометрии</span>
                 <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
                   Клиент увидит три проекции по {TURNTABLE_FRAMES} кадров: «Оборот» (вокруг вертикали), «Наклон» (вверх-вниз)
-                  и «Поворот» (в плоскости экрана), сможет переключать их и вращать мышью или пальцем. Кадры защищены
-                  водяными знаками, диагональной сеткой и шумом от ИИ-распознавания. STL, камни и 3D-геометрия не передаются,
+                  и «Поворот» (в плоскости экрана), а также режим «Свободный» — поворот и наклон одновременно одним движением.
+                  Кадры защищены водяными знаками, сеткой и шумом от ИИ-распознавания. STL, камни и 3D-геометрия не передаются,
                   правки точками недоступны. Если клиенту понадобятся правки, он нажмёт «Запросить 3D-правки» — вы получите
                   запрос и снимете эту галочку, чтобы вернуть интерактивный 3D и правки по этой же ссылке.
                 </span>
@@ -1108,7 +1123,7 @@ export default function ShareModal({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-[11px] text-silver">
                   {framesInfo?.count
-                    ? `2D-проекции готовы: ${framesInfo.count} кадров${framesInfo.axes?.length > 1 ? ' · 3 проекции' : ''}${framesInfo.updatedAt ? ` · ${formatDate(framesInfo.updatedAt)}` : ''}`
+                    ? `2D-проекции готовы: ${framesInfo.count} кадров${framesInfo.orbit ? ' · свободный обзор' : ''}${framesInfo.axes?.length > 1 ? ' · 3 проекции' : ''}${framesInfo.updatedAt ? ` · ${formatDate(framesInfo.updatedAt)}` : ''}`
                     : '2D-проекции ещё не сгенерированы'}
                 </div>
                 <button

@@ -6,6 +6,11 @@ import { CheckIcon, MessageIcon, TrashIcon } from '../ui/icons'
 
 const DRAG_STEP_PX = 18
 const AXIS_ORDER = ['y', 'x', 'z']
+const ORBIT_META = {
+  label: 'Свободный',
+  hint: 'Поворот и наклон одновременно: тяните в сторону и вверх/вниз',
+  dragHint: 'Тяните в сторону и вверх/вниз одновременно или используйте ← → ↑ ↓',
+}
 const AXIS_META = {
   y: {
     label: 'Оборот',
@@ -76,19 +81,50 @@ export default function StrictPublicView({
     const legacyCount = Math.max(0, Number(model?.viewFrames?.count) || 0)
     return legacyCount ? { y: { offset: 0, count: legacyCount } } : {}
   }, [model])
+  const orbit = useMemo(() => {
+    const raw = model?.viewFrames?.orbit
+    if (!raw || typeof raw !== 'object') return null
+    const yaw = Math.floor(Number(raw.yaw) || 0)
+    const pitch = Math.floor(Number(raw.pitch) || 0)
+    const count = Math.floor(Number(raw.count) || 0)
+    const offset = Math.max(0, Math.floor(Number(raw.offset) || 0))
+    if (yaw < 2 || pitch < 2 || count !== yaw * pitch) return null
+    return { offset, count, yaw, pitch }
+  }, [model])
   const axes = useMemo(() => AXIS_ORDER.filter((axis) => projections[axis]?.count > 0), [projections])
-  const totalCount = useMemo(() => axes.reduce((sum, axis) => sum + (projections[axis]?.count || 0), 0), [axes, projections])
-  const [activeAxis, setActiveAxis] = useState('y')
+  const modes = useMemo(() => {
+    const list = []
+    if (orbit) list.push('orbit')
+    for (const axis of axes) list.push(axis)
+    return list
+  }, [orbit, axes])
+  const totalCount = Math.max(
+    0,
+    Number(model?.viewFrames?.count) || (
+      axes.reduce((sum, axis) => sum + (projections[axis]?.count || 0), 0) + (orbit?.count || 0)
+    ),
+  )
+  const [activeMode, setActiveMode] = useState('orbit')
   useEffect(() => {
-    if (!axes.length) return
-    if (!axes.includes(activeAxis)) setActiveAxis(axes.includes('y') ? 'y' : axes[0])
-  }, [axes, activeAxis])
-  const effectiveAxis = axes.includes(activeAxis) ? activeAxis : (axes.includes('y') ? 'y' : axes[0] || 'y')
-  const activeProjection = projections[effectiveAxis] || null
+    if (!modes.length) return
+    if (!modes.includes(activeMode)) setActiveMode(modes[0])
+  }, [modes, activeMode])
+  const effectiveMode = modes.includes(activeMode) ? activeMode : (modes[0] || 'y')
+  const isOrbit = effectiveMode === 'orbit' && Boolean(orbit)
+  const activeProjection = isOrbit ? orbit : (projections[effectiveMode] || null)
   const count = Math.max(0, Number(activeProjection?.count) || 0)
   const offset = Math.max(0, Number(activeProjection?.offset) || 0)
-  const preloadKey = `${token}:${effectiveAxis}:${offset}:${count}:${updatedAt}`
+  const orbitYaw = orbit?.yaw || 1
+  const orbitPitch = orbit?.pitch || 1
   const [frameIndex, setFrameIndex] = useState(0)
+  const [orbitYawIndex, setOrbitYawIndex] = useState(0)
+  const [orbitPitchIndex, setOrbitPitchIndex] = useState(() => Math.floor((orbit?.pitch || 1) / 2))
+  const activeIndex = isOrbit
+    ? offset
+      + Math.min(orbitPitch - 1, Math.max(0, orbitPitchIndex)) * orbitYaw
+      + Math.min(orbitYaw - 1, Math.max(0, orbitYawIndex))
+    : offset + frameIndex
+  const preloadKey = `${token}:${effectiveMode}:${offset}:${count}:${updatedAt}`
   const [preloadedKey, setPreloadedKey] = useState('')
   const preloaded = Boolean(count) && preloadedKey === preloadKey
   const [frameError, setFrameError] = useState('')
@@ -96,15 +132,20 @@ export default function StrictPublicView({
   const [requesting, setRequesting] = useState(false)
   const [requestedLocal, setRequestedLocal] = useState(Boolean(requested))
   const [requestError, setRequestError] = useState('')
+  const [demoRequestNotice, setDemoRequestNotice] = useState(false)
   const [confirmFinishOpen, setConfirmFinishOpen] = useState(false)
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false)
   const dragRef = useRef(null)
   const frameRef = useRef(0)
+  const orbitYawRef = useRef(0)
+  const orbitPitchRef = useRef(Math.floor((orbit?.pitch || 1) / 2))
   const imageCacheRef = useRef(new Map())
   const canvasRef = useRef(null)
   const noiseCanvasRef = useRef(null)
   const sessionSeedRef = useRef(Math.floor(Math.random() * 0xffffffff))
   frameRef.current = frameIndex
+  orbitYawRef.current = orbitYawIndex
+  orbitPitchRef.current = orbitPitchIndex
 
   useEffect(() => {
     setRequestedLocal(Boolean(requested))
@@ -112,7 +153,9 @@ export default function StrictPublicView({
 
   useEffect(() => {
     setFrameIndex(0)
-  }, [token, effectiveAxis, offset, updatedAt])
+    setOrbitYawIndex(0)
+    setOrbitPitchIndex(Math.floor((orbit?.pitch || 1) / 2))
+  }, [token, effectiveMode, offset, updatedAt, orbit?.pitch])
 
   useEffect(() => {
     imageCacheRef.current = new Map()
@@ -126,7 +169,7 @@ export default function StrictPublicView({
   }, [token, updatedAt])
 
   useEffect(() => {
-    if (!count || !effectiveAxis) {
+    if (!count) {
       setPreloadedKey('')
       return undefined
     }
@@ -167,7 +210,7 @@ export default function StrictPublicView({
     return () => {
       cancelled = true
     }
-  }, [count, offset, effectiveAxis, frameUrl, preloadKey])
+  }, [count, offset, effectiveMode, frameUrl, preloadKey])
 
   const getNoiseCanvas = useCallback(() => {
     if (noiseCanvasRef.current) return noiseCanvasRef.current
@@ -191,36 +234,36 @@ export default function StrictPublicView({
   }, [])
 
   const drawFrame = useCallback(() => {
-    if (!preloaded || !effectiveAxis) return
+    if (!preloaded) return
     const canvas = canvasRef.current
-    const image = imageCacheRef.current.get(offset + frameIndex)
+    const image = imageCacheRef.current.get(activeIndex)
     if (!canvas || !image || !image.complete || !image.naturalWidth) return
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     ctx.clearRect(0, 0, width, height)
-    const rnd = seededRandom((sessionSeedRef.current ^ Math.imul(offset + frameIndex + 1, 2654435761)) >>> 0)
-    const angle = (rnd() - 0.5) * 0.012
-    const dx = (rnd() - 0.5) * 2.4
-    const dy = (rnd() - 0.5) * 2.4
-    // Случайный микросдвиг/наклон и шум на сессию: скриншоты и кадры у разных
-    // зрителей отличаются, что мешает пакетному ИИ-распознаванию и скрейпингу.
+    const rnd = seededRandom((sessionSeedRef.current ^ Math.imul(activeIndex + 1, 2654435761)) >>> 0)
+    const angle = (rnd() - 0.5) * 0.008
+    const dx = (rnd() - 0.5) * 1.6
+    const dy = (rnd() - 0.5) * 1.6
+    // Лёгкий случайный сдвиг/наклон и шум на сессию: скриншоты и кадры у разных
+    // зрителей отличаются, но модель остаётся чёткой и хорошо читаемой.
     ctx.save()
     ctx.translate(width / 2 + dx, height / 2 + dy)
     ctx.rotate(angle)
-    ctx.scale(1.035, 1.035)
+    ctx.scale(1.02, 1.02)
     ctx.drawImage(image, -width / 2, -height / 2, width, height)
     ctx.restore()
     const noise = getNoiseCanvas()
     if (noise) {
       ctx.save()
       ctx.globalCompositeOperation = 'source-atop'
-      ctx.globalAlpha = 0.11 + rnd() * 0.05
+      ctx.globalAlpha = 0.045 + rnd() * 0.025
       ctx.imageSmoothingEnabled = false
       ctx.drawImage(noise, 0, 0, width, height)
       ctx.restore()
     }
     ctx.save()
-    ctx.globalAlpha = 0.075
+    ctx.globalAlpha = 0.04
     ctx.fillStyle = '#ffffff'
     ctx.font = '700 11px Arial, sans-serif'
     ctx.textAlign = 'center'
@@ -229,7 +272,7 @@ export default function StrictPublicView({
     ctx.rotate(-Math.PI / 7)
     ctx.fillText('JewelCast - ANTI-AI VIEW - DO NOT COPY', (rnd() - 0.5) * 36, (rnd() - 0.5) * 44)
     ctx.restore()
-  }, [preloaded, effectiveAxis, offset, frameIndex, width, height, getNoiseCanvas])
+  }, [preloaded, activeIndex, width, height, getNoiseCanvas])
 
   useEffect(() => {
     drawFrame()
@@ -239,15 +282,26 @@ export default function StrictPublicView({
     if (!autoRotate || count <= 1) return undefined
     const timer = window.setInterval(() => {
       if (dragRef.current) return
-      setFrameIndex((value) => (value + 1) % count)
+      if (isOrbit) setOrbitYawIndex((value) => (value + 1) % orbitYaw)
+      else setFrameIndex((value) => (value + 1) % count)
     }, 280)
     return () => window.clearInterval(timer)
-  }, [autoRotate, count])
+  }, [autoRotate, count, isOrbit, orbitYaw])
 
   const shiftFrame = useCallback((delta) => {
+    if (isOrbit) {
+      if (orbitYaw <= 1) return
+      setOrbitYawIndex((value) => ((value + delta) % orbitYaw + orbitYaw) % orbitYaw)
+      return
+    }
     if (count <= 1) return
     setFrameIndex((value) => ((value + delta) % count + count) % count)
-  }, [count])
+  }, [isOrbit, orbitYaw, count])
+
+  const shiftPitch = useCallback((delta) => {
+    if (!isOrbit) return
+    setOrbitPitchIndex((value) => Math.min(orbitPitch - 1, Math.max(0, value + delta)))
+  }, [isOrbit, orbitPitch])
 
   const handlePointerDown = (event) => {
     if (count <= 1 || event.button > 0) return
@@ -256,6 +310,8 @@ export default function StrictPublicView({
       startX: event.clientX,
       startY: event.clientY,
       startIndex: frameRef.current,
+      startYaw: orbitYawRef.current,
+      startPitch: orbitPitchRef.current,
       moved: false,
     }
     try {
@@ -268,9 +324,16 @@ export default function StrictPublicView({
   const handlePointerMove = (event) => {
     const drag = dragRef.current
     if (!drag || drag.pointerId !== event.pointerId) return
-    const delta = effectiveAxis === 'x'
-      ? Math.round((drag.startY - event.clientY) / DRAG_STEP_PX)
-      : Math.round((drag.startX - event.clientX) / DRAG_STEP_PX)
+    const dx = Math.round((drag.startX - event.clientX) / DRAG_STEP_PX)
+    const dy = Math.round((drag.startY - event.clientY) / DRAG_STEP_PX)
+    if (isOrbit) {
+      if (!dx && !dy) return
+      drag.moved = true
+      if (dx) setOrbitYawIndex(((drag.startYaw + dx) % orbitYaw + orbitYaw) % orbitYaw)
+      if (dy) setOrbitPitchIndex(Math.min(orbitPitch - 1, Math.max(0, drag.startPitch + dy)))
+      return
+    }
+    const delta = effectiveMode === 'x' ? dy : dx
     if (delta === 0) return
     drag.moved = true
     setFrameIndex(((drag.startIndex + delta) % count + count) % count)
@@ -294,16 +357,36 @@ export default function StrictPublicView({
       return
     }
     if (count <= 1) return
-    if (event.key === 'ArrowLeft' || (effectiveAxis === 'x' && event.key === 'ArrowUp')) {
+    if (isOrbit) {
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault()
+        shiftFrame(-1)
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault()
+        shiftFrame(1)
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault()
+        shiftPitch(1)
+      } else if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        shiftPitch(-1)
+      }
+      return
+    }
+    if (event.key === 'ArrowLeft' || (effectiveMode === 'x' && event.key === 'ArrowUp')) {
       event.preventDefault()
       shiftFrame(-1)
-    } else if (event.key === 'ArrowRight' || (effectiveAxis === 'x' && event.key === 'ArrowDown')) {
+    } else if (event.key === 'ArrowRight' || (effectiveMode === 'x' && event.key === 'ArrowDown')) {
       event.preventDefault()
       shiftFrame(1)
     }
   }
 
   const request3d = async () => {
+    if (demoLink) {
+      setDemoRequestNotice(true)
+      return
+    }
     if (!onRequest3d || requesting || requestedLocal) return
     setRequesting(true)
     setRequestError('')
@@ -333,7 +416,7 @@ export default function StrictPublicView({
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-400/10 px-2.5 py-1 text-[10px] font-medium text-amber-100">
-            Строгий режим · {axes.length > 1 ? '2D · 3 проекции' : '2D-оборот'}
+            Строгий режим · {orbit ? '2D · свободный обзор' : axes.length > 1 ? '2D · 3 проекции' : '2D-оборот'}
           </span>
           <Logo compact />
         </div>
@@ -353,11 +436,13 @@ export default function StrictPublicView({
       <div className="flex-1 min-h-0 overflow-y-auto">
         <div className="mx-auto w-full max-w-5xl px-3 sm:px-5 py-4 space-y-4">
           <div className="rounded-2xl border border-amber-400/25 bg-amber-400/5 px-3.5 py-3 text-[11px] leading-relaxed text-amber-100/90">
-            <b className="text-amber-100">Строгий просмотр.</b> Клиенту передаются только 2D-проекции из {totalCount || count || 16} кадров
+            <b className="text-amber-100">Строгий просмотр.</b> Клиенту передаются только 2D-кадры ({totalCount || count || 16} шт.)
             с водяными знаками, шумом и защитой от ИИ-распознавания — без STL, камней и 3D-геометрии.
-            {axes.length > 1
-              ? ' Доступны три проекции: «Оборот», «Наклон» и «Поворот» — переключайте вкладки и вращайте кадры мышью или пальцем.'
-              : ' Кадры можно листать мышью или пальцем.'}
+            {orbit
+              ? ' В режиме «Свободный» крутите модель по двум осям одновременно: тяните в сторону и вверх/вниз. Также доступны отдельные проекции «Оборот», «Наклон» и «Поворот».'
+              : axes.length > 1
+                ? ' Доступны три проекции: «Оборот», «Наклон» и «Поворот» — переключайте вкладки и вращайте кадры мышью или пальцем.'
+                : ' Кадры можно листать мышью или пальцем.'}
             {' '}Линейка, сечение и правки точками в этом режиме недоступны.
           </div>
 
@@ -385,18 +470,18 @@ export default function StrictPublicView({
             </div>
           ) : (
             <div className="rounded-2xl border border-border bg-panel overflow-hidden shadow-2xl">
-              {axes.length > 1 && (
-                <div role="group" aria-label="Проекция 2D-модели" className="flex flex-wrap items-center gap-1.5 border-b border-border bg-bg/40 px-3 py-2">
-                  {axes.map((axis) => {
-                    const meta = AXIS_META[axis] || { label: axis }
-                    const active = axis === effectiveAxis
+              {modes.length > 1 && (
+                <div role="group" aria-label="Режим просмотра 2D-модели" className="flex flex-wrap items-center gap-1.5 border-b border-border bg-bg/40 px-3 py-2">
+                  {modes.map((mode) => {
+                    const meta = mode === 'orbit' ? ORBIT_META : (AXIS_META[mode] || { label: mode })
+                    const active = mode === effectiveMode
                     return (
                       <button
-                        key={axis}
+                        key={mode}
                         type="button"
                         aria-pressed={active}
                         title={meta.hint}
-                        onClick={() => setActiveAxis(axis)}
+                        onClick={() => setActiveMode(mode)}
                         className={`min-h-11 px-3 rounded-xl border text-xs font-medium transition ${
                           active
                             ? 'border-silver bg-silver text-bg'
@@ -408,13 +493,13 @@ export default function StrictPublicView({
                     )
                   })}
                   <span className="ml-auto hidden sm:inline text-[10px] text-muted">
-                    {AXIS_META[effectiveAxis]?.hint}
+                    {(effectiveMode === 'orbit' ? ORBIT_META.hint : AXIS_META[effectiveMode]?.hint)}
                   </span>
                 </div>
               )}
               <div
                 role="group"
-                aria-label={`2D-проекция «${AXIS_META[effectiveAxis]?.label || 'Оборот'}» модели «${model?.name || 'Модель'}». ${AXIS_META[effectiveAxis]?.dragHint || 'Тяните мышью или пальцем.'}`}
+                aria-label={`2D-просмотр «${effectiveMode === 'orbit' ? ORBIT_META.label : (AXIS_META[effectiveMode]?.label || 'Оборот')}» модели «${model?.name || 'Модель'}». ${effectiveMode === 'orbit' ? ORBIT_META.dragHint : (AXIS_META[effectiveMode]?.dragHint || 'Тяните мышью или пальцем.')}`}
                 tabIndex={0}
                 onKeyDown={handleKeyDown}
                 onPointerDown={handlePointerDown}
@@ -422,12 +507,12 @@ export default function StrictPublicView({
                 onPointerUp={endDrag}
                 onPointerCancel={endDrag}
                 onContextMenu={(event) => event.preventDefault()}
-                className="relative w-full bg-[radial-gradient(circle_at_50%_35%,#262a33_0%,#121418_62%,#0b0c0f_100%)] select-none touch-none outline-none focus-visible:ring-2 focus-visible:ring-silver/60 cursor-grab active:cursor-grabbing"
+                className="relative w-full bg-[radial-gradient(circle_at_50%_35%,#404756_0%,#222731_62%,#12151b_100%)] select-none touch-none outline-none focus-visible:ring-2 focus-visible:ring-silver/60 cursor-grab active:cursor-grabbing"
                 style={{ aspectRatio: `${width} / ${height}` }}
               >
                 {!preloaded && !frameError && (
                   <div className="absolute inset-0 flex items-center justify-center text-xs text-muted gap-2" role="status">
-                    <Spinner className="w-5 h-5" label="" /> Загружаем 2D-проекции…
+                    <Spinner className="w-5 h-5" label="" /> Загружаем 2D-кадры…
                   </div>
                 )}
                 {frameError && (
@@ -450,7 +535,7 @@ export default function StrictPublicView({
                     width={width}
                     height={height}
                     role="img"
-                    aria-label={`${model?.name || 'Модель'} — ${AXIS_META[effectiveAxis]?.label || 'Оборот'}, кадр ${frameIndex + 1} из ${count}`}
+                    aria-label={`${model?.name || 'Модель'} — ${effectiveMode === 'orbit' ? ORBIT_META.label : (AXIS_META[effectiveMode]?.label || 'Оборот')}, кадр ${isOrbit ? `${orbitYawIndex + 1}/${orbitYaw}, наклон ${orbitPitchIndex + 1}/${orbitPitch}` : `${frameIndex + 1} из ${count}`}`}
                     className={`block w-full h-full object-contain pointer-events-none transition-opacity duration-200 ${preloaded ? 'opacity-100' : 'opacity-0'}`}
                   />
                 )}
@@ -461,7 +546,11 @@ export default function StrictPublicView({
                 </div>
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/70 to-transparent px-3 pb-3 pt-8 text-[11px] text-silver/90">
                   <span>{model?.ownerName ? `Дизайнер: ${model.ownerName}` : 'JewelCast'}</span>
-                  <span className="tabular-nums">{frameIndex + 1} / {count}</span>
+                  <span className="tabular-nums text-right">
+                    {isOrbit
+                      ? `Оборот ${orbitYawIndex + 1}/${orbitYaw} · Наклон ${orbitPitchIndex + 1}/${orbitPitch}`
+                      : `${frameIndex + 1} / ${count}`}
+                  </span>
                 </div>
               </div>
 
@@ -487,6 +576,30 @@ export default function StrictPublicView({
                   >
                     <ChevronIcon direction="right" />
                   </button>
+                  {isOrbit && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => shiftPitch(1)}
+                        disabled={orbitPitchIndex >= orbitPitch - 1}
+                        aria-label="Наклонить выше"
+                        title="Наклонить выше (вид сверху)"
+                        className="w-11 h-11 rounded-xl border border-border text-silver hover:border-silver/50 transition disabled:opacity-40 flex items-center justify-center"
+                      >
+                        <ChevronIcon direction="left" className="w-5 h-5 rotate-90" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => shiftPitch(-1)}
+                        disabled={orbitPitchIndex <= 0}
+                        aria-label="Наклонить ниже"
+                        title="Наклонить ниже"
+                        className="w-11 h-11 rounded-xl border border-border text-silver hover:border-silver/50 transition disabled:opacity-40 flex items-center justify-center"
+                      >
+                        <ChevronIcon direction="left" className="w-5 h-5 -rotate-90" />
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => setAutoRotate((value) => !value)}
@@ -500,7 +613,9 @@ export default function StrictPublicView({
                   </button>
                 </div>
                 <div className="text-[10px] text-muted leading-relaxed text-right">
-                  {AXIS_META[effectiveAxis]?.dragHint || 'Тяните мышью/пальцем или используйте ← →'}
+                  {effectiveMode === 'orbit'
+                    ? ORBIT_META.dragHint
+                    : (AXIS_META[effectiveMode]?.dragHint || 'Тяните мышью/пальцем или используйте ← →')}
                 </div>
               </div>
             </div>
@@ -520,22 +635,31 @@ export default function StrictPublicView({
             </div>
           )}
 
-          {!readOnlyPreview && demoLink && (
-            <div className="rounded-2xl border border-border bg-panel p-4 text-xs text-muted leading-relaxed">
-              Это демо-ссылка строгого просмотра: доступны три 2D-проекции («Оборот», «Наклон», «Поворот»)
-              с защитой кадров от ИИ-распознавания. Запрос 3D-правок и закрытие ссылки в демо отключены,
-              чтобы пример оставался доступен всем.
-            </div>
-          )}
-
-          {!readOnlyPreview && !demoLink && onRequest3d && (
+          {!readOnlyPreview && (demoLink || onRequest3d) && (
             <div className="rounded-2xl border border-border bg-panel p-4">
               <div className="text-sm font-semibold text-white">Нужны правки на модели?</div>
               <p className="mt-1.5 text-xs text-muted leading-relaxed">
                 В строгом режиме 3D-геометрия не передаётся, поэтому оставить правку точкой нельзя.
-                Нажмите кнопку — дизайнер получит запрос и включит интерактивный 3D-режим с правками по этой же ссылке.
+                Нажмите кнопку — дизайнер получит запрос в кабинете и в Telegram (с кнопкой «Включить 3D-правки») и включит
+                интерактивный 3D-режим с правками по этой же ссылке.
               </p>
-              {requestedLocal ? (
+              {demoLink ? (
+                demoRequestNotice ? (
+                  <div role="status" className="mt-3 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-2.5 text-xs text-amber-100 leading-relaxed">
+                    Это демо-ссылка: запрос 3D-правок в ней отключён, чтобы пример оставался доступен всем.
+                    На рабочей строгой ссылке эта кнопка отправляет запрос дизайнеру — он приходит в кабинет и Telegram
+                    с кнопкой возврата 3D по той же ссылке.
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={request3d}
+                    className="mt-3 min-h-11 h-11 px-4 rounded-xl border border-sky-400/40 bg-sky-400/10 text-sky-100 text-xs font-semibold hover:bg-sky-400/15 transition inline-flex items-center justify-center gap-2"
+                  >
+                    <MessageIcon className="w-4 h-4" /> Запросить 3D-правки
+                  </button>
+                )
+              ) : requestedLocal ? (
                 <div role="status" className="mt-3 rounded-xl border border-emerald-400/30 bg-emerald-400/10 px-3 py-2.5 text-xs text-emerald-200 leading-relaxed">
                   Запрос отправлен дизайнеру. Когда он включит 3D-правки, страница обновится автоматически.
                 </div>

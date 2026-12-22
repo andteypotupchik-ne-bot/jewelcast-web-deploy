@@ -14,31 +14,33 @@ import {
 import {
   TURNTABLE_FRAMES,
   TURNTABLE_AXES,
+  TURNTABLE_ORBIT_YAW,
+  TURNTABLE_ORBIT_PITCH,
   TURNTABLE_WIDTH,
   TURNTABLE_HEIGHT,
-  makeTurntableProjections,
+  makeTurntableAllFrames,
 } from '../thumbnail'
 import { linkPasswordError, generateLinkPassword } from '../linkPassword'
 import { UploadIcon, PlusIcon, TrashIcon, ChevronDownIcon, ShieldIcon } from './ui/icons'
 
 const SECURITY_PRESETS = [
   {
+    id: 'open',
+    label: '3D + скачивание',
+    hint: 'По умолчанию',
+    desc: '3D-просмотр и скачивание STL/техкарты. Обычная ссылка для клиента.',
+  },
+  {
     id: 'edits',
     label: '3D без скачивания',
-    hint: 'По умолчанию',
+    hint: '',
     desc: 'Интерактивный 3D и правки точками. Скачивание STL и техкарты запрещено.',
   },
   {
     id: 'strict',
     label: 'Максимальная защита',
     hint: 'Строгий 2D',
-    desc: 'Три 2D-проекции без 3D и скачивания. Одноразовый пароль, ссылка на 7 дней.',
-  },
-  {
-    id: 'open',
-    label: 'Полный доступ',
-    hint: '',
-    desc: '3D-просмотр и скачивание STL/техкарты. Для доверенных клиентов.',
+    desc: 'Три 2D-проекции и свободный обзор без 3D и скачивания. Одноразовый пароль, 7 дней.',
   },
 ]
 
@@ -120,7 +122,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
   const [storage, setStorage] = useState(null)
   const [progress, setProgress] = useState(null)
   const [strictMode, setStrictMode] = useState(false)
-  const [allowDownloads, setAllowDownloads] = useState(false)
+  const [allowDownloads, setAllowDownloads] = useState(true)
   const [passwordMode, setPasswordMode] = useState('none')
   const [linkPassword, setLinkPassword] = useState('')
   const [showLinkPassword, setShowLinkPassword] = useState(false)
@@ -179,7 +181,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
       setProgress(null)
       setStorage(null)
       setStrictMode(false)
-      setAllowDownloads(false)
+      setAllowDownloads(true)
       setPasswordMode('none')
       setLinkPassword('')
       setShowLinkPassword(false)
@@ -286,7 +288,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     if (stillCurrent()) setPhase('Создаём ссылку для клиента…')
     await api.request(`/api/models/${encodeURIComponent(modelId)}/share`, { method: 'POST', signal })
     if (strictMode) {
-      if (stillCurrent()) setPhase('Готовим 2D-проекции для строгого режима…')
+      if (stillCurrent()) setPhase('Готовим 2D-проекции и свободный обзор для строгого режима…')
       const file = prepared?.file
       if (!file) throw new Error('Файл модели недоступен для 2D-проекций')
       let buffer
@@ -301,9 +303,9 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
         throw aborted
       }
       const geometry = new STLLoader().parse(buffer)
-      let projectionSets = {}
+      let frameSets = {}
       try {
-        projectionSets = makeTurntableProjections(geometry, '#C0C5CE', {
+        frameSets = makeTurntableAllFrames(geometry, '#C0C5CE', {
           count: TURNTABLE_FRAMES,
           width: TURNTABLE_WIDTH,
           height: TURNTABLE_HEIGHT,
@@ -314,15 +316,28 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
       const frames = []
       const projections = {}
       for (const axis of TURNTABLE_AXES) {
-        const list = Array.isArray(projectionSets?.[axis]) ? projectionSets[axis] : []
+        const list = Array.isArray(frameSets?.[axis]) ? frameSets[axis] : []
         if (list.length < 8) throw new Error('Браузер не смог отрисовать 2D-проекции (проверьте WebGL)')
         projections[axis] = list.length
         frames.push(...list)
       }
-      if (stillCurrent()) setPhase('Сохраняем 2D-проекции на сервере…')
+      const orbitFrames = Array.isArray(frameSets?.orbit) ? frameSets.orbit : []
+      const orbitYaw = Number(frameSets?.orbitMeta?.yaw) || TURNTABLE_ORBIT_YAW
+      const orbitPitch = Number(frameSets?.orbitMeta?.pitch) || TURNTABLE_ORBIT_PITCH
+      if (orbitFrames.length !== orbitYaw * orbitPitch) {
+        throw new Error('Браузер не смог отрисовать свободный обзор (проверьте WebGL)')
+      }
+      frames.push(...orbitFrames)
+      if (stillCurrent()) setPhase('Сохраняем 2D-проекции и свободный обзор на сервере…')
       await api.request(`/api/models/${encodeURIComponent(modelId)}/view-frames`, {
         method: 'POST',
-        body: { frames, projections, width: TURNTABLE_WIDTH, height: TURNTABLE_HEIGHT },
+        body: {
+          frames,
+          projections,
+          orbit: { yaw: orbitYaw, pitch: orbitPitch },
+          width: TURNTABLE_WIDTH,
+          height: TURNTABLE_HEIGHT,
+        },
         signal,
       })
     }
@@ -1150,9 +1165,9 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
                   className="w-6 h-6 mt-0.5 accent-silver shrink-0"
                 />
                 <span className="min-w-0">
-                  <span className="block text-xs font-medium text-silver">Строгий 2D-режим (3 проекции)</span>
+                  <span className="block text-xs font-medium text-silver">Строгий 2D-режим (3 проекции + свободный обзор)</span>
                   <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
-                    Три набора по {TURNTABLE_FRAMES} кадров: оборот, наклон и поворот. 3D-геометрия и STL не передаются, кадры защищены водяными знаками и шумом от ИИ-распознавания.
+                    Три набора по {TURNTABLE_FRAMES} кадров и свободный обзор по двум осям. 3D-геометрия и STL не передаются, кадры защищены водяными знаками и шумом от ИИ-распознавания.
                   </span>
                 </span>
               </label>
@@ -1293,7 +1308,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
             <div role="note" className="rounded-lg border border-emerald-400/25 bg-emerald-400/5 px-3 py-2.5 text-[11px] text-silver leading-relaxed">
               <span className="font-semibold text-emerald-200">Что увидит клиент: </span>
               {strictMode
-                ? `только 3 проекции 2D (по ${TURNTABLE_FRAMES} защищённых кадров: оборот, наклон, поворот), без 3D-геометрии и STL.`
+                ? `только 3 проекции 2D и свободный обзор (по ${TURNTABLE_FRAMES} защищённых кадров на проекцию + сетка ракурсов), без 3D-геометрии и STL.`
                 : 'интерактивный 3D-просмотр и правки точками.'}
               {' '}
               {allowDownloads && !strictMode ? 'Скачивание STL и техкарты разрешено.' : 'Скачивание STL и техкарты запрещено.'}

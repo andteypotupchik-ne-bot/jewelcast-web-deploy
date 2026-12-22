@@ -1917,8 +1917,12 @@ function modelReferencesDirectKey(key) {
 const VIEW_FRAME_AXES = ['y', 'x', 'z']
 const VIEW_FRAME_MIN_PER_AXIS = 8
 const VIEW_FRAME_MAX_PER_AXIS = 24
-const VIEW_FRAME_MAX_TOTAL = 72
+const VIEW_FRAME_MAX_TOTAL = 200
 const VIEW_FRAME_MAX_TOTAL_BYTES = 20_000_000
+const VIEW_FRAME_ORBIT_YAW_MIN = 8
+const VIEW_FRAME_ORBIT_YAW_MAX = 16
+const VIEW_FRAME_ORBIT_PITCH_MIN = 3
+const VIEW_FRAME_ORBIT_PITCH_MAX = 7
 
 function modelViewFramesSummary(model) {
   const frames = model?.viewFrames
@@ -1938,6 +1942,22 @@ function modelViewFramesSummary(model) {
       offset += count
     }
   }
+  let orbitSummary = null
+  const rawOrbit = frames?.orbit
+  if (rawCounts && rawOrbit && typeof rawOrbit === 'object' && Object.keys(projections).length) {
+    const yaw = Number(rawOrbit.yaw)
+    const pitch = Number(rawOrbit.pitch)
+    if (
+      Number.isInteger(yaw) && yaw >= VIEW_FRAME_ORBIT_YAW_MIN && yaw <= VIEW_FRAME_ORBIT_YAW_MAX
+      && Number.isInteger(pitch) && pitch >= VIEW_FRAME_ORBIT_PITCH_MIN && pitch <= VIEW_FRAME_ORBIT_PITCH_MAX
+    ) {
+      const orbitCount = yaw * pitch
+      if (offset + orbitCount <= files.length) {
+        orbitSummary = { offset, count: orbitCount, yaw, pitch }
+        offset += orbitCount
+      }
+    }
+  }
   if (!Object.keys(projections).length) {
     // Старые модели и одиночный оборот: один набор кадров «оборот».
     projections.y = { offset: 0, count: files.length }
@@ -1952,6 +1972,7 @@ function modelViewFramesSummary(model) {
     updatedAt: frames.updatedAt || null,
     axes,
     projections,
+    ...(orbitSummary ? { orbit: orbitSummary } : {}),
   }
 }
 
@@ -4387,7 +4408,7 @@ async function createModel(req, res) {
       sharePasswordValue: null,
       sharePasswordOneTime: false,
       sharePasswordRotatedAt: null,
-      shareDownloadsDisabled: true,
+      shareDownloadsDisabled: false,
       shareStrictMode: false,
       strictModeRequestedAt: null,
       viewFrames: null,
@@ -4669,7 +4690,7 @@ app.post('/api/models/:id/duplicate', requireUser, async (req, res) => {
       sharePasswordValue: null,
       sharePasswordOneTime: false,
       sharePasswordRotatedAt: null,
-      shareDownloadsDisabled: true,
+      shareDownloadsDisabled: false,
       shareStrictMode: false,
       strictModeRequestedAt: null,
       viewFrames: null,
@@ -4728,8 +4749,13 @@ app.post('/api/models/:id/view-frames', requireUser, jsonFrames, async (req, res
   }
   const frames = req.body?.frames
   const rawProjections = req.body?.projections
+  const rawOrbit = req.body?.orbit
   let projectionCounts
+  let orbit = null
   if (rawProjections === undefined || rawProjections === null) {
+    if (rawOrbit !== undefined && rawOrbit !== null) {
+      return res.status(400).json({ error: 'bad_frames', message: 'Свободный обзор требует проекции y, x и z' })
+    }
     if (!Array.isArray(frames) || frames.length < VIEW_FRAME_MIN_PER_AXIS || frames.length > VIEW_FRAME_MAX_PER_AXIS) {
       return res.status(400).json({ error: 'bad_frames', message: 'Нужно от 8 до 24 кадров 2D-оборота (или проекции y/x/z по 8–24 кадра)' })
     }
@@ -4752,8 +4778,24 @@ app.post('/api/models/:id/view-frames', requireUser, jsonFrames, async (req, res
       counts[axis] = rawCount
       total += rawCount
     }
+    if (rawOrbit !== undefined && rawOrbit !== null) {
+      if (typeof rawOrbit !== 'object' || Array.isArray(rawOrbit)) {
+        return res.status(400).json({ error: 'bad_frames', message: 'Некорректное описание свободного обзора' })
+      }
+      const yaw = Number(rawOrbit.yaw)
+      const pitch = Number(rawOrbit.pitch)
+      if (!Number.isInteger(yaw) || yaw < VIEW_FRAME_ORBIT_YAW_MIN || yaw > VIEW_FRAME_ORBIT_YAW_MAX
+        || !Number.isInteger(pitch) || pitch < VIEW_FRAME_ORBIT_PITCH_MIN || pitch > VIEW_FRAME_ORBIT_PITCH_MAX) {
+        return res.status(400).json({ error: 'bad_frames', message: 'Свободный обзор: yaw 8–16, pitch 3–7' })
+      }
+      orbit = { yaw, pitch }
+      total += yaw * pitch
+    }
     if (total > VIEW_FRAME_MAX_TOTAL || !Array.isArray(frames) || frames.length !== total) {
-      return res.status(400).json({ error: 'bad_frames', message: 'Количество кадров не совпадает с проекциями (порядок: y, x, z)' })
+      return res.status(400).json({
+        error: 'bad_frames',
+        message: 'Количество кадров не совпадает с проекциями (порядок: y, x, z, затем свободный обзор)',
+      })
     }
     projectionCounts = {
       y: Number.isInteger(counts.y) ? counts.y : 0,
@@ -4806,6 +4848,7 @@ app.post('/api/models/:id/view-frames', requireUser, jsonFrames, async (req, res
       height,
       updatedAt: new Date().toISOString(),
       projectionCounts,
+      ...(orbit ? { orbit } : {}),
       files,
     }
     model.updatedAt = model.viewFrames.updatedAt
@@ -5217,8 +5260,8 @@ app.post('/api/models/:id/share', requireUser, (req, res) => {
     model.shareRevokedAt = null
     model.shareFinishedAt = null
     if (isLinkExpired(model)) model.shareExpiresAt = null
-    // Новая ссылка по умолчанию создаётся без возможности скачивания STL и техкарты
-    model.shareDownloadsDisabled = true
+    // Новая ссылка по умолчанию разрешает скачивание STL и техкарты
+    model.shareDownloadsDisabled = false
   }
   model.updatedAt = new Date().toISOString()
   save()
