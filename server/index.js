@@ -3127,6 +3127,7 @@ function requireViewerSession(req, res, model, visitorId, kind = 'model') {
     modelId: model.id,
     accessToken: req.params.token,
     visitorId: visitorId || '',
+    userAgent: req.headers['user-agent'] || '',
     kind,
     cookieSecret,
     consume: true,
@@ -3151,11 +3152,12 @@ app.get('/api/public/:token', async (req, res) => {
   const portfolioView = isPortfolioToken(req.params.token)
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
-  if (!preview && !portfolioView && rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
   if (preview || portfolioView) {
     const cookieSecret = crypto.randomBytes(16).toString('hex')
-    const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'model', cookieSecret })
-    const stonesToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'stones', cookieSecret })
+    const userAgent = req.headers['user-agent'] || ''
+    const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId, userAgent, kind: 'model', cookieSecret })
+    const stonesToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId, userAgent, kind: 'stones', cookieSecret })
     setViewCookie(res, req.params.token, cookieSecret)
     return res.json({
       deleted: false,
@@ -3208,8 +3210,9 @@ app.get('/api/public/:token', async (req, res) => {
     saveSoon()
   }
   const cookieSecret = crypto.randomBytes(16).toString('hex')
-  const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'model', cookieSecret })
-  const stonesToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'stones', cookieSecret })
+  const userAgent = req.headers['user-agent'] || ''
+  const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId, userAgent, kind: 'model', cookieSecret })
+  const stonesToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId, userAgent, kind: 'stones', cookieSecret })
   setViewCookie(res, req.params.token, cookieSecret)
   res.json({
     deleted: false,

@@ -25,6 +25,7 @@ async function fetch(url, options = {}) {
   if (!href.includes('/api/public/')) return rawFetch(url, options)
   const headers = new Headers(options.headers || {})
   if (!headers.has('sec-fetch-site')) headers.set('sec-fetch-site', 'same-origin')
+  if (!headers.has('x-visitor-id')) headers.set('x-visitor-id', 'test-default-visitor-0001')
   const existingCookie = headers.get('cookie') || ''
   const viewCookies = [...viewCookieJar.entries()].map(([name, value]) => `${name}=${value}`).join('; ')
   if (viewCookies) headers.set('cookie', existingCookie ? `${existingCookie}; ${viewCookies}` : viewCookies)

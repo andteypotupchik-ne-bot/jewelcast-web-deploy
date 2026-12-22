@@ -24,13 +24,14 @@ export function viewCookieName(accessToken) {
   return `jcv_${digest(accessToken).toString('hex').slice(0, 16)}`
 }
 
-export function createViewerSession({ modelId, accessToken, visitorId = '', kind = 'model', cookieSecret = '' }) {
+export function createViewerSession({ modelId, accessToken, visitorId = '', userAgent = '', kind = 'model', cookieSecret = '' }) {
   prune()
   const viewerToken = crypto.randomBytes(24).toString('hex')
   viewSessions.set(viewerToken, {
     modelId: String(modelId || ''),
     accessTokenHash: digest(accessToken).toString('hex'),
     visitorId: String(visitorId || ''),
+    userAgentHash: digest(userAgent).toString('hex'),
     kind: kind === 'stones' ? 'stones' : 'model',
     cookieHash: cookieSecret ? digest(cookieSecret).toString('hex') : '',
     expiresAt: Date.now() + VIEW_SESSION_TTL_MS,
@@ -38,7 +39,7 @@ export function createViewerSession({ modelId, accessToken, visitorId = '', kind
   return viewerToken
 }
 
-export function verifyViewerSession(viewerToken, { modelId, accessToken, visitorId = '', kind = 'model', cookieSecret = '', consume = false }) {
+export function verifyViewerSession(viewerToken, { modelId, accessToken, visitorId = '', userAgent = '', kind = 'model', cookieSecret = '', consume = false }) {
   if (typeof viewerToken !== 'string' || !/^[a-f0-9]{48}$/.test(viewerToken)) return false
   const item = viewSessions.get(viewerToken)
   if (!item) return false
@@ -48,7 +49,8 @@ export function verifyViewerSession(viewerToken, { modelId, accessToken, visitor
   }
   if (item.modelId !== String(modelId || '')) return false
   if (item.kind !== (kind === 'stones' ? 'stones' : 'model')) return false
-  if (item.visitorId && item.visitorId !== String(visitorId || '')) return false
+  if (!item.visitorId || item.visitorId !== String(visitorId || '')) return false
+  if (item.userAgentHash !== digest(userAgent).toString('hex')) return false
   if (item.cookieHash) {
     if (!cookieSecret) return false
     const actualCookie = digest(cookieSecret).toString('hex')
