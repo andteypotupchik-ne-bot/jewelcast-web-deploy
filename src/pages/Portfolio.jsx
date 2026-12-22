@@ -1,15 +1,33 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import { api, formatBytes, formatDate } from '../api'
+import { resizeAvatar } from '../avatar'
+import { PortfolioLinkIcon, portfolioLinkMeta } from '../portfolioLinks'
 import Logo from '../components/ui/Logo'
 import { Spinner } from '../components/ui/Bits'
 import UploadModal from '../components/UploadModal'
-import ProfileModal from '../components/ProfileModal'
 import ConfirmDialog from '../components/ui/ConfirmDialog'
 import {
-  CubeIcon, LinkIcon, UserIcon, UploadIcon, PlusIcon, TrashIcon, EyeIcon, ShieldIcon, CopyIcon, CheckIcon,
+  CubeIcon, LinkIcon, UserIcon, UploadIcon, PlusIcon, TrashIcon, EyeIcon, ShieldIcon, CopyIcon, CheckIcon, CloseIcon,
 } from '../components/ui/icons'
+
+const PORTFOLIO_LINK_PRESETS = ['Instagram', 'Telegram', 'WhatsApp', 'VK', 'Behance', 'Dribbble', 'Kwork', 'FL.ru', 'Freelancehunt', 'Etsy', 'Личный сайт']
+
+let portfolioLinkCounter = 0
+function newPortfolioLinkRow(label = '', url = '') {
+  portfolioLinkCounter += 1
+  return { key: `pl_${portfolioLinkCounter}`, label, url }
+}
+
+function normalizePortfolioLinkUrl(raw) {
+  let url = String(raw || '').trim()
+  if (!url) return ''
+  if (!/^https?:\/\//i.test(url)) url = `https://${url}`
+  const parsed = new URL(url)
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('bad_protocol')
+  return url
+}
 
 function worksLabel(count) {
   const n10 = count % 10
@@ -28,16 +46,23 @@ function portfolioLinksOf(designer) {
 
 export default function Portfolio() {
   const { userId } = useParams()
-  const { user } = useAuth()
+  const { user, updateProfile } = useAuth()
   const isOwner = Boolean(user && user.id === userId)
   const [state, setState] = useState({ loading: true, error: '', data: null })
-  const [profileOpen, setProfileOpen] = useState(false)
   const [uploadOpen, setUploadOpen] = useState(false)
   const [manageBusy, setManageBusy] = useState('')
   const [manageError, setManageError] = useState('')
   const [manageNotice, setManageNotice] = useState('')
   const [removeTarget, setRemoveTarget] = useState(null)
   const [copiedLink, setCopiedLink] = useState(false)
+  const [editingProfile, setEditingProfile] = useState(false)
+  const [profileName, setProfileName] = useState('')
+  const [profileBio, setProfileBio] = useState('')
+  const [profileAvatar, setProfileAvatar] = useState(null)
+  const [profileLinks, setProfileLinks] = useState([])
+  const [profileBusy, setProfileBusy] = useState(false)
+  const [profileError, setProfileError] = useState('')
+  const avatarInputRef = useRef(null)
 
   const copyPortfolioLink = async () => {
     const url = window.location.href
@@ -77,6 +102,108 @@ export default function Portfolio() {
       alive = false
     }
   }, [userId])
+
+  const startEditingProfile = () => {
+    const designerData = state.data?.designer || {}
+    setProfileName(user?.name || designerData.name || '')
+    setProfileAvatar(user?.avatar || designerData.avatar || null)
+    setProfileBio(user?.portfolio ?? designerData.portfolio ?? '')
+    const sourceLinks = Array.isArray(user?.portfolioLinks) && user.portfolioLinks.length
+      ? user.portfolioLinks
+      : portfolioLinksOf(designerData)
+    setProfileLinks(sourceLinks.map((item) => newPortfolioLinkRow(item?.label || '', item?.url || '')))
+    setProfileError('')
+    setManageError('')
+    setManageNotice('')
+    setEditingProfile(true)
+  }
+
+  const cancelEditingProfile = () => {
+    setEditingProfile(false)
+    setProfileError('')
+  }
+
+  const pickProfileAvatar = async (event) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    try {
+      const dataUrl = await resizeAvatar(file)
+      setProfileAvatar(dataUrl)
+      setProfileError('')
+    } catch (err) {
+      setProfileError(err.message || 'Не удалось загрузить фото')
+    }
+  }
+
+  const patchProfileLink = (key, patch) => {
+    setProfileLinks((current) => current.map((row) => (row.key === key ? { ...row, ...patch } : row)))
+  }
+
+  const addProfileLink = () => {
+    setProfileLinks((current) => (current.length >= 8 ? current : [...current, newPortfolioLinkRow()]))
+  }
+
+  const removeProfileLink = (key) => {
+    setProfileLinks((current) => current.filter((row) => row.key !== key))
+  }
+
+  const saveProfile = async (event) => {
+    event.preventDefault()
+    const cleanName = profileName.trim()
+    if (cleanName.length < 2) {
+      setProfileError('Имя должно быть не короче 2 символов')
+      return
+    }
+    const cleanLinks = []
+    for (const row of profileLinks) {
+      const label = String(row.label || '').trim().slice(0, 40)
+      const rawUrl = String(row.url || '').trim()
+      if (!rawUrl) {
+        if (label) {
+          setProfileError(`Укажите ссылку для «${label}» или удалите строку`)
+          return
+        }
+        continue
+      }
+      let url
+      try {
+        url = normalizePortfolioLinkUrl(rawUrl)
+      } catch {
+        setProfileError(`Ссылка «${rawUrl}» должна начинаться с http:// или https://`)
+        return
+      }
+      if (url.length > 500) {
+        setProfileError('Ссылка слишком длинная (максимум 500 символов)')
+        return
+      }
+      cleanLinks.push({ label, url })
+    }
+    if (cleanLinks.length > 8) {
+      setProfileError('Можно добавить не больше 8 ссылок')
+      return
+    }
+    setProfileBusy(true)
+    setProfileError('')
+    setManageError('')
+    setManageNotice('')
+    try {
+      await updateProfile({
+        name: cleanName,
+        avatar: profileAvatar || null,
+        portfolio: profileBio.trim().slice(0, 2000),
+        portfolioLinks: cleanLinks,
+        portfolioLink: cleanLinks[0]?.url || '',
+      })
+      setEditingProfile(false)
+      await refetch()
+      setManageNotice('Профиль портфолио обновлён')
+    } catch (err) {
+      setProfileError(err.message || 'Не удалось сохранить профиль портфолио')
+    } finally {
+      setProfileBusy(false)
+    }
+  }
 
   const removeFromPortfolio = async (model) => {
     setManageBusy(model.id)
@@ -158,12 +285,12 @@ export default function Portfolio() {
                       <div className="min-w-0">
                         <div className="text-sm font-semibold text-white">Это ваше публичное портфолио</div>
                         <p className="text-[11px] md:text-xs text-muted leading-relaxed mt-1 max-w-2xl">
-                          Гости видят работы только в 3D: скачивание STL и техкарты отключено. Новые модели,
-                          загруженные здесь, сразу появляются на этой странице.
+                          Оформите шапку как профиль в Instagram: фото, имя, описание и ссылки с иконками площадок.
+                          Гости видят работы только в 3D — скачивание STL и техкарты отключено.
                         </p>
                       </div>
                     </div>
-                    <div className="flex flex-col xs:flex-row gap-2 shrink-0">
+                    <div className="flex flex-col xs:flex-row flex-wrap gap-2 shrink-0">
                       <button
                         type="button"
                         onClick={copyPortfolioLink}
@@ -174,11 +301,12 @@ export default function Portfolio() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setProfileOpen(true)}
-                        className="h-11 px-4 rounded-xl border border-border text-xs font-semibold text-silver hover:border-silver/50 transition inline-flex items-center justify-center gap-2"
+                        onClick={startEditingProfile}
+                        disabled={editingProfile}
+                        className="h-11 px-4 rounded-xl border border-border text-xs font-semibold text-silver hover:border-silver/50 transition inline-flex items-center justify-center gap-2 disabled:opacity-50"
                       >
-                        <LinkIcon className="w-4 h-4" />
-                        Редактировать портфолио
+                        <UserIcon className="w-4 h-4" />
+                        {editingProfile ? 'Редактирование профиля' : 'Заполнить портфолио'}
                       </button>
                       <button
                         type="button"
@@ -190,9 +318,9 @@ export default function Portfolio() {
                       </button>
                     </div>
                   </div>
-                  {!designer?.portfolio && (
+                  {!designer?.portfolio && !editingProfile && (
                     <div className="text-[11px] text-muted bg-bg/40 border border-border/70 rounded-xl px-3.5 py-2.5 leading-relaxed">
-                      В портфолио пока нет описания — нажмите «Редактировать портфолио», чтобы добавить текст о себе и ссылки на соцсети или фриланс-профили.
+                      Профиль пока не заполнен — нажмите «Заполнить портфолио», чтобы добавить фото, имя, описание и ссылки с иконками площадок.
                     </div>
                   )}
                 </div>
@@ -211,8 +339,183 @@ export default function Portfolio() {
               </div>
             )}
 
+            {isOwner && editingProfile ? (
+              <section className="brand-glass mt-8 md:mt-10 rounded-2xl border border-silver/25 p-4 md:p-6">
+                <form onSubmit={saveProfile} className="space-y-5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <h2 className="text-base md:text-lg font-bold text-white">Профиль портфолио</h2>
+                      <p className="text-[11px] md:text-xs text-muted mt-1 leading-relaxed">
+                        Заполните как профиль в Instagram — это увидят гости на публичной странице.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={cancelEditingProfile}
+                      disabled={profileBusy}
+                      aria-label="Закрыть редактирование"
+                      className="w-11 h-11 -mt-2 -mr-2 rounded-xl text-muted hover:text-white hover:bg-panelLight flex items-center justify-center transition-colors shrink-0 disabled:opacity-40"
+                    >
+                      <CloseIcon className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-4 sm:items-center">
+                    <div className="flex items-center gap-3 shrink-0">
+                      <div className="w-20 h-20 rounded-full overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-2xl font-bold shrink-0">
+                        {profileAvatar ? (
+                          <img src={profileAvatar} alt="Фото профиля" className="w-full h-full object-cover" />
+                        ) : profileName.trim() ? (
+                          <span className="uppercase">{profileName.trim()[0]}</span>
+                        ) : (
+                          <UserIcon className="w-8 h-8 text-muted" />
+                        )}
+                      </div>
+                      <div className="flex flex-col gap-2">
+                        <button
+                          type="button"
+                          onClick={() => avatarInputRef.current?.click()}
+                          className="h-11 px-3 rounded-lg border border-border text-xs font-medium text-silver hover:border-silver/50 transition"
+                        >
+                          Загрузить фото
+                        </button>
+                        {profileAvatar && (
+                          <button
+                            type="button"
+                            onClick={() => setProfileAvatar(null)}
+                            className="h-11 px-3 rounded-lg border border-border text-xs text-muted hover:text-danger hover:border-danger/40 transition inline-flex items-center justify-center gap-1.5"
+                          >
+                            <TrashIcon className="w-3.5 h-3.5" />
+                            Удалить фото
+                          </button>
+                        )}
+                        <input ref={avatarInputRef} type="file" accept="image/*" className="hidden" onChange={pickProfileAvatar} />
+                      </div>
+                    </div>
+                    <label className="block flex-1 min-w-0">
+                      <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">Имя / ник</span>
+                      <input
+                        value={profileName}
+                        onChange={(event) => { setProfileName(event.target.value); setProfileError('') }}
+                        maxLength={60}
+                        disabled={profileBusy}
+                        placeholder="Например, Анна Ювелир"
+                        className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition disabled:opacity-50"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="block">
+                    <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">О себе</span>
+                    <textarea
+                      value={profileBio}
+                      onChange={(event) => { setProfileBio(event.target.value); setProfileError('') }}
+                      rows={4}
+                      maxLength={2000}
+                      disabled={profileBusy}
+                      placeholder="Расскажите о себе: стиль, материалы, опыт, с какими задачами обращаться…"
+                      className="w-full bg-bg border border-border rounded-lg px-3.5 py-2.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition resize-y disabled:opacity-50"
+                    />
+                    <span className="block text-[10px] text-muted text-right mt-1">{profileBio.length}/2000</span>
+                  </label>
+
+                  <div>
+                    <div className="flex flex-wrap items-end justify-between gap-3">
+                      <div>
+                        <div className="text-[11px] uppercase tracking-wider text-muted">Ссылки</div>
+                        <div className="text-[10px] text-muted mt-0.5">До 8 ссылок — иконка площадки подставится автоматически</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={addProfileLink}
+                        disabled={profileBusy || profileLinks.length >= 8}
+                        className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center gap-1.5 disabled:opacity-40"
+                      >
+                        <PlusIcon className="w-3.5 h-3.5" />
+                        Добавить ссылку
+                      </button>
+                    </div>
+                    <div className="mt-3 space-y-2">
+                      {profileLinks.length === 0 && (
+                        <div className="text-[11px] text-muted border border-dashed border-border rounded-xl px-3.5 py-3">
+                          Ссылок пока нет. Добавьте Instagram, Telegram, Behance, Kwork или свой сайт — в шапке портфолио они появятся с понятными иконками.
+                        </div>
+                      )}
+                      {profileLinks.map((row) => {
+                        const meta = portfolioLinkMeta(row.url, row.label)
+                        return (
+                          <div key={row.key} className="grid grid-cols-[44px_minmax(0,1fr)_44px] sm:grid-cols-[44px_minmax(0,150px)_minmax(0,1fr)_44px] gap-2 items-center">
+                            <span className="w-11 h-11 rounded-lg border border-border bg-bg text-silver flex items-center justify-center" title={meta.name}>
+                              <PortfolioLinkIcon url={row.url} label={row.label} className="w-4 h-4" />
+                            </span>
+                            <input
+                              value={row.label}
+                              onChange={(event) => patchProfileLink(row.key, { label: event.target.value })}
+                              list="portfolio-link-presets"
+                              maxLength={40}
+                              disabled={profileBusy}
+                              placeholder="Площадка"
+                              aria-label="Название площадки"
+                              className="h-11 bg-bg border border-border rounded-lg px-3 text-base desktop:text-xs text-text placeholder:text-muted/50 outline-none focus:border-silver/60 transition disabled:opacity-50"
+                            />
+                            <input
+                              value={row.url}
+                              onChange={(event) => patchProfileLink(row.key, { url: event.target.value })}
+                              inputMode="url"
+                              maxLength={500}
+                              disabled={profileBusy}
+                              placeholder="https://instagram.com/…"
+                              aria-label="Ссылка"
+                              className="col-span-2 sm:col-span-1 h-11 bg-bg border border-border rounded-lg px-3 text-base desktop:text-xs text-text placeholder:text-muted/50 outline-none focus:border-silver/60 transition disabled:opacity-50"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => removeProfileLink(row.key)}
+                              disabled={profileBusy}
+                              title="Удалить ссылку"
+                              aria-label="Удалить ссылку"
+                              className="w-11 h-11 rounded-lg border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center disabled:opacity-40"
+                            >
+                              <TrashIcon className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )
+                      })}
+                      <datalist id="portfolio-link-presets">
+                        {PORTFOLIO_LINK_PRESETS.map((label) => <option key={label} value={label} />)}
+                      </datalist>
+                    </div>
+                  </div>
+
+                  {profileError && (
+                    <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3.5 py-2.5 leading-relaxed">
+                      {profileError}
+                    </div>
+                  )}
+
+                  <div className="flex flex-col xs:flex-row gap-2">
+                    <button
+                      type="submit"
+                      disabled={profileBusy}
+                      className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                    >
+                      {profileBusy && <Spinner className="w-4 h-4" />}
+                      {profileBusy ? 'Сохраняем…' : 'Сохранить профиль'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={cancelEditingProfile}
+                      disabled={profileBusy}
+                      className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
+                    >
+                      Отмена
+                    </button>
+                  </div>
+                </form>
+              </section>
+            ) : (
             <section className="mt-10 md:mt-14 flex flex-col md:flex-row md:items-start gap-6 border-b border-border pb-10">
-              <div className="brand-avatar w-24 h-24 md:w-28 md:h-28 rounded-2xl overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-4xl font-bold uppercase shrink-0">
+              <div className="brand-avatar w-24 h-24 md:w-28 md:h-28 rounded-full overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-4xl font-bold uppercase shrink-0">
                 {designer.avatar ? (
                   <img src={designer.avatar} alt={designer.name} className="w-full h-full object-cover" />
                 ) : initial ? (
@@ -224,31 +527,51 @@ export default function Portfolio() {
               <div className="min-w-0 flex-1">
                 <div className="brand-metal-text text-3xl md:text-4xl font-bold tracking-tight">{designer.name}</div>
                 <div className="text-xs uppercase tracking-[0.18em] text-muted mt-2">Ювелирный 3D-дизайнер</div>
-                {designer.portfolio && (
+                {designer.portfolio ? (
                   <p className="text-sm md:text-base text-silver/90 mt-4 whitespace-pre-wrap leading-relaxed max-w-3xl">
                     {designer.portfolio}
                   </p>
-                )}
+                ) : isOwner ? (
+                  <p className="text-xs md:text-sm text-muted mt-4">Добавьте описание о себе — гости увидят его здесь.</p>
+                ) : null}
                 {links.length > 0 && (
                   <div className="mt-4 flex flex-wrap gap-2">
-                    {links.map((link, index) => (
-                      <a
-                        key={`${link.url}-${index}`}
-                        href={link.url}
-                        target="_blank"
-                        rel="noopener noreferrer nofollow"
-                        title={link.url}
-                        className="inline-flex items-center gap-2 min-h-11 desktop:min-h-9 px-3.5 rounded-xl border border-border bg-panel/60 text-xs text-silver hover:border-silver/50 hover:text-white transition-colors max-w-full"
-                      >
-                        <LinkIcon className="w-3.5 h-3.5 text-muted shrink-0" />
-                        <span className="font-medium truncate">{link.label}</span>
-                        <span className="text-[10px] text-muted" aria-hidden="true">↗</span>
-                      </a>
-                    ))}
+                    {links.map((link, index) => {
+                      const meta = portfolioLinkMeta(link.url, link.label)
+                      const label = link.label && link.label.toLowerCase() !== 'портфолио' ? link.label : meta.name
+                      return (
+                        <a
+                          key={`${link.url}-${index}`}
+                          href={link.url}
+                          target="_blank"
+                          rel="noopener noreferrer nofollow"
+                          title={link.url}
+                          className="inline-flex items-center gap-2 min-h-11 desktop:min-h-9 px-3 py-1 rounded-xl border border-border bg-panel/60 text-xs text-silver hover:border-silver/50 hover:text-white transition-colors max-w-full"
+                        >
+                          <PortfolioLinkIcon url={link.url} label={link.label} className="w-4 h-4 text-silver shrink-0" />
+                          <span className="flex flex-col min-w-0 text-left leading-tight">
+                            <span className="font-medium truncate">{label}</span>
+                            {meta.host && <span className="text-[10px] text-muted truncate max-w-[180px]">{meta.host}</span>}
+                          </span>
+                          <span className="text-[10px] text-muted shrink-0" aria-hidden="true">↗</span>
+                        </a>
+                      )
+                    })}
                   </div>
+                )}
+                {isOwner && links.length === 0 && !editingProfile && (
+                  <button
+                    type="button"
+                    onClick={startEditingProfile}
+                    className="mt-4 inline-flex items-center gap-1.5 text-xs text-silver underline decoration-silver/30 underline-offset-4 hover:text-white transition-colors"
+                  >
+                    <LinkIcon className="w-3.5 h-3.5" />
+                    Добавить ссылки на соцсети и профили
+                  </button>
                 )}
               </div>
             </section>
+            )}
 
             <section className="mt-8">
               <div className="flex flex-wrap items-end justify-between gap-4">
@@ -393,25 +716,16 @@ export default function Portfolio() {
       <div className="safe-bottom-spacer" aria-hidden="true" />
 
       {isOwner && (
-        <>
-          <ProfileModal
-            open={profileOpen}
-            onClose={() => {
-              setProfileOpen(false)
-              refetch()
-            }}
-          />
-          <UploadModal
-            open={uploadOpen}
-            portfolioDefault
-            onClose={() => setUploadOpen(false)}
-            onUploaded={() => {
-              setManageError('')
-              setManageNotice('Модель добавлена в портфолио')
-              refetch()
-            }}
-          />
-        </>
+        <UploadModal
+          open={uploadOpen}
+          portfolioDefault
+          onClose={() => setUploadOpen(false)}
+          onUploaded={() => {
+            setManageError('')
+            setManageNotice('Модель добавлена в портфолио')
+            refetch()
+          }}
+        />
       )}
       <ConfirmDialog
         open={Boolean(removeTarget)}

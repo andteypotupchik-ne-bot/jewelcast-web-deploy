@@ -11,7 +11,7 @@ import Tutorial from '../components/Tutorial'
 import { Badge, Spinner } from '../components/ui/Bits'
 import {
   UploadIcon, PlusIcon, LinkIcon, TrashIcon, EyeIcon, DownloadIcon, MessageIcon,
-  CubeIcon, LogoutIcon, UserIcon, SearchIcon, ChevronDownIcon, CloseIcon, ClockIcon, TelegramIcon, ShieldIcon, BellIcon,
+  CubeIcon, LogoutIcon, UserIcon, SearchIcon, ChevronDownIcon, CloseIcon, ClockIcon, TelegramIcon, ShieldIcon, BellIcon, PortfolioIcon,
 } from '../components/ui/icons'
 
 const TOUR_KEY = 'jewelcast_tour_v1'
@@ -493,6 +493,16 @@ export default function Library() {
             </button>
             <button
               type="button"
+              onClick={() => navigate(`/p/${user.id}`)}
+              title="Моё публичное портфолио"
+              aria-label="Моё публичное портфолио"
+              className="hidden desktop:inline-flex h-11 min-w-11 px-3 desktop:h-9 desktop:px-3 rounded-xl desktop:rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition items-center justify-center gap-1.5 shrink-0"
+            >
+              <PortfolioIcon className="w-4 h-4" />
+              <span className="hidden xl:inline text-xs font-semibold">Портфолио</span>
+            </button>
+            <button
+              type="button"
               data-tour="upload"
               onClick={() => (isDemo ? goRegister() : setUploadOpen(true))}
               title={isDemo ? 'Создать свой кабинет' : 'Загрузить модель'}
@@ -569,6 +579,16 @@ export default function Library() {
                       >
                         <UserIcon className="w-4 h-4 text-muted shrink-0" />
                         Профиль
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => { setProfileMenuOpen(false); navigate(`/p/${user.id}`) }}
+                        className="flex min-h-12 w-full items-center gap-2.5 rounded-xl px-3 text-left text-sm text-silver hover:bg-panelLight transition-colors"
+                      >
+                        <PortfolioIcon className="w-4 h-4 text-muted shrink-0" />
+                        <span className="flex-1">Портфолио</span>
+                        <span className="text-[10px] text-muted">публичное</span>
                       </button>
                       <button
                         type="button"
@@ -667,6 +687,16 @@ export default function Library() {
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
           <div>
             <h1 className="brand-metal-text text-2xl md:text-3xl font-bold tracking-tight">Библиотека моделей</h1>
+            {!isDemo && (
+              <button
+                type="button"
+                onClick={() => navigate(`/p/${user.id}`)}
+                className="desktop:hidden mt-3 h-11 px-4 rounded-xl border border-silver/30 bg-panel text-xs font-semibold text-silver hover:border-silver/60 transition inline-flex items-center gap-2"
+              >
+                <PortfolioIcon className="w-4 h-4" />
+                Моё портфолио
+              </button>
+            )}
           </div>
           <div data-tour="stats" className="grid grid-cols-4 gap-2 md:gap-3 rounded-xl">
             {stats.map((stat) => (

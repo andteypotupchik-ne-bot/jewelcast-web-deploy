@@ -30,6 +30,13 @@ export const LinkIcon = (props) => (
     <path d="M14 11a5 5 0 0 0-7.07 0L4.8 13.12a5 5 0 0 0 7.07 7.07l1.2-1.2" />
   </svg>
 )
+export const PortfolioIcon = (props) => (
+  <svg {...base} {...props}>
+    <rect x="3" y="3" width="18" height="18" rx="4" />
+    <circle cx="12" cy="10" r="2.6" />
+    <path d="M7 18c.8-2.2 2.7-3.4 5-3.4s4.2 1.2 5 3.4" />
+  </svg>
+)
 export const TrashIcon = (props) => (
   <svg {...base} {...props}>
     <path d="M3 6h18" /><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
