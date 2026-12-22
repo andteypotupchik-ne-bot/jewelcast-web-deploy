@@ -4,6 +4,11 @@ import http from 'node:http'
 import {
   buildCommentNotification,
   buildNoEditsNotification,
+  buildRequest3dNotification,
+  buildPasswordNotification,
+  buildLinkSettingsMessage,
+  buildModelListMessage,
+  buildPasswordListMessage,
   decodeSketchImage,
   escapeHtml,
   sendTelegramPhoto,
@@ -107,6 +112,107 @@ test('comment notification compacts overlong escaped text before Telegram limit'
   assert.ok(built.html.length <= 4000)
   assert.ok(built.html.includes('…'))
   assert.ok(!built.html.includes('&amp;amp;'))
+})
+
+test('request-3d notification has one-tap mode switch, password and settings controls', () => {
+  const built = buildRequest3dNotification({
+    model: {
+      id: 'model-42',
+      name: 'Кольцо <script>',
+      shareToken: 'tok42',
+      shareRevokedAt: null,
+      shareStrictMode: true,
+      sharePasswordHash: 'hash',
+      sharePasswordValue: 'One-Time-1234',
+      sharePasswordOneTime: true,
+    },
+    visitorLabel: 'Гость <7>',
+    appUrl: 'https://example.com/',
+  })
+  assert.ok(built.html.includes('3D-правки'))
+  assert.ok(built.html.includes('Кольцо &lt;script&gt;'))
+  assert.ok(built.html.includes('Гость &lt;7&gt;'))
+  assert.ok(!built.html.includes('<script>'))
+  const flat = JSON.stringify(built.replyMarkup)
+  assert.ok(flat.includes('"callback_data":"mode:off:model-42"'))
+  assert.ok(flat.includes('"callback_data":"pw:show:model-42"'))
+  assert.ok(flat.includes('"callback_data":"info:model-42"'))
+  assert.ok(flat.includes('https://example.com/#/model/model-42'))
+  assert.ok(flat.includes('https://example.com/v/tok42'))
+  const callbacks = built.replyMarkup.inline_keyboard.flat().map((button) => button.callback_data).filter(Boolean)
+  assert.ok(callbacks.every((value) => Buffer.byteLength(value, 'utf8') <= 64))
+})
+
+test('password notifications include new password for rotation and hide it when removed', () => {
+  const model = {
+    id: 'model-7',
+    name: 'Печатка &amp; кольцо',
+    shareToken: 'tok7',
+    shareRevokedAt: null,
+    shareStrictMode: false,
+    sharePasswordHash: 'hash',
+    sharePasswordValue: '<New-Pass-9>',
+    sharePasswordOneTime: true,
+  }
+  const used = buildPasswordNotification({ model, password: '<New-Pass-9>', reason: 'used', appUrl: 'https://example.com' })
+  assert.ok(used.html.includes('Одноразовый пароль использован'))
+  assert.ok(used.html.includes('&lt;New-Pass-9&gt;'))
+  assert.ok(!used.html.includes('<New-Pass-9>'))
+  assert.ok(used.html.includes('одноразов'))
+  const usedFlat = JSON.stringify(used.replyMarkup)
+  assert.ok(usedFlat.includes('"callback_data":"pw:new:model-7"'))
+  assert.ok(usedFlat.includes('"callback_data":"pw:one:0:model-7"'))
+  assert.ok(usedFlat.includes('"callback_data":"mode:on:model-7"'))
+
+  const removed = buildPasswordNotification({
+    model: { ...model, sharePasswordHash: null, sharePasswordValue: null, sharePasswordOneTime: false },
+    password: '',
+    reason: 'removed',
+    appUrl: 'https://example.com',
+  })
+  assert.ok(removed.html.includes('Пароль снят'))
+  assert.ok(!removed.html.includes('New-Pass-9'))
+  const removedFlat = JSON.stringify(removed.replyMarkup)
+  assert.ok(removedFlat.includes('"callback_data":"mode:on:model-7"'))
+  assert.ok(!removedFlat.includes('pw:new:'))
+})
+
+test('link settings, model list and password list messages expose controls safely', () => {
+  const model = {
+    id: 'model-9',
+    name: 'Серьги <b>',
+    shareToken: 'tok9',
+    shareRevokedAt: null,
+    shareStrictMode: true,
+    shareDownloadsDisabled: true,
+    shareExpiresAt: '2026-12-31T10:00:00.000Z',
+    sharePasswordHash: 'hash',
+    sharePasswordValue: 'p<&>',
+    sharePasswordOneTime: true,
+  }
+  const card = buildLinkSettingsMessage({ model, appUrl: 'https://example.com' })
+  assert.ok(card.html.includes('Серьги &lt;b&gt;'))
+  assert.ok(card.html.includes('p&lt;&amp;&gt;'))
+  assert.ok(card.html.includes('строгий 2D'))
+  assert.ok(card.html.includes('одноразовый'))
+  const cardFlat = JSON.stringify(card.replyMarkup)
+  assert.ok(cardFlat.includes('"callback_data":"mode:off:model-9"'))
+  assert.ok(cardFlat.includes('"callback_data":"pw:new:model-9"'))
+  assert.ok(cardFlat.includes('"callback_data":"pw:one:0:model-9"'))
+
+  const list = buildModelListMessage({ models: [model, { id: 'm2', name: 'Без ссылки' }] })
+  assert.ok(list.html.includes('Режим 3D / 2D'))
+  const listButtons = list.replyMarkup.inline_keyboard.flat()
+  assert.equal(listButtons.length, 2)
+  assert.equal(listButtons[0].callback_data, 'info:model-9')
+  assert.ok(listButtons[0].text.includes('2D'))
+  assert.equal(listButtons[1].callback_data, 'info:m2')
+  assert.ok(listButtons[1].text.includes('без ссылки'))
+
+  const passwords = buildPasswordListMessage({ models: [model] })
+  assert.ok(passwords.html.includes('p&lt;&amp;&gt;'))
+  assert.ok(passwords.html.includes('одноразовый'))
+  assert.equal(passwords.replyMarkup.inline_keyboard[0][0].callback_data, 'info:model-9')
 })
 
 test('sendTelegramPhoto uploads multipart photo with caption', async (t) => {

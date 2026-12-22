@@ -437,6 +437,7 @@ export default function Library() {
         else if (ev.type === 'download-card') text = `${who} скачал техкарту «${modelName}»`
         else if (ev.type === 'comment') text = `${who} оставил правку в «${modelName}»`
         else if (ev.type === 'no-edits') text = `${who}: всё готово — ссылка закрыта («${modelName}»)`
+        else if (ev.type === 'request-3d') text = `${who} просит 3D-правки в «${modelName}» — откройте настройки ссылки`
         if (!text) return
         deliver({
           id: ev.id || `${Date.now()}-${Math.random()}`,
@@ -446,6 +447,9 @@ export default function Library() {
           token: payload.token || null,
           kind: ev.type,
         })
+        if (ev.type === 'request-3d' && payload.modelId) {
+          setToastAction({ label: 'Открыть', modelId: payload.modelId })
+        }
       } else if (payload.kind === 'comment-added' && payload.authorType === 'client') {
         const modelName = payload.modelName || 'модель'
         deliver({
@@ -627,7 +631,13 @@ export default function Library() {
             shareFinishedAt: null,
             shareExpiresAt: result.shareExpiresAt ?? null,
             shareHasPassword: Boolean(result.shareHasPassword),
+            sharePassword: result.sharePassword || null,
+            sharePasswordOneTime: Boolean(result.sharePasswordOneTime),
+            sharePasswordRotatedAt: result.sharePasswordRotatedAt || null,
             shareDownloadsDisabled: Boolean(result.shareDownloadsDisabled),
+            shareStrictMode: Boolean(result.shareStrictMode),
+            strictModeRequestedAt: result.strictModeRequestedAt || null,
+            viewFrames: result.viewFrames ?? null,
             shareAlive: true,
           } : m)),
         })
@@ -1804,7 +1814,13 @@ export default function Library() {
         modelName={share.modelName}
         shareExpiresAt={shareModel?.shareExpiresAt}
         shareHasPassword={shareModel?.shareHasPassword}
+        sharePassword={shareModel?.sharePassword || ''}
+        sharePasswordOneTime={Boolean(shareModel?.sharePasswordOneTime)}
+        sharePasswordRotatedAt={shareModel?.sharePasswordRotatedAt || null}
         shareDownloadsDisabled={shareModel?.shareDownloadsDisabled}
+        shareStrictMode={Boolean(shareModel?.shareStrictMode)}
+        viewFrames={shareModel?.viewFrames || null}
+        strictModeRequestedAt={shareModel?.strictModeRequestedAt || null}
         shareFinishedAt={shareModel?.shareFinishedAt}
         shareRevokedAt={shareModel?.shareRevokedAt}
         shareAlive={shareModel?.shareAlive}
@@ -1815,13 +1831,20 @@ export default function Library() {
             ...prev,
             models: prev.models.map((m) => {
               if (m.id !== share.id) return m
-              const nextExpiresAt = settings.shareExpiresAt ?? null
+              const has = (key) => Object.prototype.hasOwnProperty.call(settings || {}, key)
+              const nextExpiresAt = has('shareExpiresAt') ? (settings.shareExpiresAt ?? null) : (m.shareExpiresAt ?? null)
               const expired = Boolean(nextExpiresAt && new Date(nextExpiresAt).getTime() < Date.now())
               return {
                 ...m,
                 shareExpiresAt: nextExpiresAt,
-                shareHasPassword: Boolean(settings.shareHasPassword),
-                shareDownloadsDisabled: Boolean(settings.shareDownloadsDisabled),
+                shareHasPassword: has('shareHasPassword') ? Boolean(settings.shareHasPassword) : Boolean(m.shareHasPassword),
+                sharePassword: has('sharePassword') ? (settings.sharePassword || null) : (m.sharePassword ?? null),
+                sharePasswordOneTime: has('sharePasswordOneTime') ? Boolean(settings.sharePasswordOneTime) : Boolean(m.sharePasswordOneTime),
+                sharePasswordRotatedAt: has('sharePasswordRotatedAt') ? (settings.sharePasswordRotatedAt || null) : (m.sharePasswordRotatedAt ?? null),
+                shareDownloadsDisabled: has('shareDownloadsDisabled') ? Boolean(settings.shareDownloadsDisabled) : Boolean(m.shareDownloadsDisabled),
+                shareStrictMode: has('shareStrictMode') ? Boolean(settings.shareStrictMode) : Boolean(m.shareStrictMode),
+                strictModeRequestedAt: has('strictModeRequestedAt') ? (settings.strictModeRequestedAt || null) : (m.strictModeRequestedAt || null),
+                viewFrames: has('viewFrames') ? (settings.viewFrames || null) : (m.viewFrames ?? null),
                 shareAlive: Boolean(m.shareToken && !m.shareRevokedAt && !m.shareFinishedAt && !expired),
               }
             }),

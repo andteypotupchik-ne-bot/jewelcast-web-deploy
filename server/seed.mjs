@@ -120,7 +120,12 @@ function newDemoModel(user, buffer) {
     shareExpiresAt: null,
     sharePasswordSalt: null,
     sharePasswordHash: null,
+    sharePasswordValue: null,
+    sharePasswordOneTime: false,
+    sharePasswordRotatedAt: null,
     shareDownloadsDisabled: false,
+    shareStrictMode: false,
+    strictModeRequestedAt: null,
     createdAt: now,
     updatedAt: now,
     comments: [],
@@ -195,7 +200,12 @@ export async function seedDemo() {
     model.shareExpiresAt = null
     model.sharePasswordSalt = null
     model.sharePasswordHash = null
+    model.sharePasswordValue = null
+    model.sharePasswordOneTime = false
+    model.sharePasswordRotatedAt = null
     model.shareDownloadsDisabled = false
+    model.shareStrictMode = false
+    model.strictModeRequestedAt = null
     model.deletedAt = null
     model.updatedAt = new Date().toISOString()
     if (!model.createdAt) model.createdAt = model.updatedAt

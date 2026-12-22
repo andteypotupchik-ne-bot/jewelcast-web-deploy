@@ -546,7 +546,13 @@ export default function ModelWorkspace() {
             shareFinishedAt: null,
             shareExpiresAt: result.shareExpiresAt ?? null,
             shareHasPassword: Boolean(result.shareHasPassword),
+            sharePassword: result.sharePassword || null,
+            sharePasswordOneTime: Boolean(result.sharePasswordOneTime),
+            sharePasswordRotatedAt: result.sharePasswordRotatedAt || null,
             shareDownloadsDisabled: Boolean(result.shareDownloadsDisabled),
+            shareStrictMode: Boolean(result.shareStrictMode),
+            strictModeRequestedAt: result.strictModeRequestedAt || null,
+            viewFrames: result.viewFrames ?? null,
             shareAlive: true,
           },
         } : prev)
@@ -1550,6 +1556,9 @@ export default function ModelWorkspace() {
         modelName={model.name}
         shareExpiresAt={model.shareExpiresAt}
         shareHasPassword={model.shareHasPassword}
+        sharePassword={model.sharePassword || ''}
+        sharePasswordOneTime={Boolean(model.sharePasswordOneTime)}
+        sharePasswordRotatedAt={model.sharePasswordRotatedAt || null}
         shareDownloadsDisabled={model.shareDownloadsDisabled}
         shareStrictMode={model.shareStrictMode}
         viewFrames={model.viewFrames}
@@ -1573,6 +1582,15 @@ export default function ModelWorkspace() {
                 shareHasPassword: has('shareHasPassword')
                   ? Boolean(settings.shareHasPassword)
                   : prev.model.shareHasPassword,
+                sharePassword: has('sharePassword')
+                  ? (settings.sharePassword || null)
+                  : (prev.model.sharePassword ?? null),
+                sharePasswordOneTime: has('sharePasswordOneTime')
+                  ? Boolean(settings.sharePasswordOneTime)
+                  : Boolean(prev.model.sharePasswordOneTime),
+                sharePasswordRotatedAt: has('sharePasswordRotatedAt')
+                  ? (settings.sharePasswordRotatedAt || null)
+                  : (prev.model.sharePasswordRotatedAt ?? null),
                 shareDownloadsDisabled: has('shareDownloadsDisabled')
                   ? Boolean(settings.shareDownloadsDisabled)
                   : prev.model.shareDownloadsDisabled,

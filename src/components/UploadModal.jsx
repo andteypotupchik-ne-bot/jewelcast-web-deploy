@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
 import Modal from './ui/Modal'
 import { Spinner } from './ui/Bits'
 import { api, formatBytes } from '../api'
@@ -10,7 +11,48 @@ import {
   MAX_MODEL_TOTAL_BYTES,
   MAX_MODEL_PARTS,
 } from '../upload'
-import { UploadIcon, PlusIcon, TrashIcon, ChevronDownIcon } from './ui/icons'
+import {
+  TURNTABLE_FRAMES,
+  TURNTABLE_WIDTH,
+  TURNTABLE_HEIGHT,
+  makeTurntableFrames,
+} from '../thumbnail'
+import { linkPasswordError, generateLinkPassword } from '../linkPassword'
+import { UploadIcon, PlusIcon, TrashIcon, ChevronDownIcon, ShieldIcon } from './ui/icons'
+
+const SECURITY_PRESETS = [
+  {
+    id: 'strict',
+    label: 'Максимальная защита',
+    hint: 'Рекомендуется',
+    desc: 'Только 2D-оборот, без 3D и скачивания. Одноразовый пароль, ссылка на 7 дней.',
+  },
+  {
+    id: 'edits',
+    label: '3D без скачивания',
+    hint: 'По умолчанию',
+    desc: 'Интерактивный 3D и правки точками. Скачивание STL и техкарты запрещено.',
+  },
+  {
+    id: 'open',
+    label: 'Полный доступ',
+    hint: '',
+    desc: '3D-просмотр и скачивание STL/техкарты. Для доверенных клиентов.',
+  },
+]
+
+const PASSWORD_MODES = [
+  { id: 'none', label: 'Без пароля' },
+  { id: 'static', label: 'Обычный' },
+  { id: 'oneTime', label: 'Одноразовый' },
+]
+
+const EXPIRY_OPTIONS = [
+  { days: 1, label: '1 день' },
+  { days: 7, label: '7 дней' },
+  { days: 30, label: '30 дней' },
+  { days: null, label: 'Бессрочно' },
+]
 
 function isStlFile(file) {
   return typeof file?.name === 'string' && file.name.toLowerCase().endsWith('.stl')
@@ -76,6 +118,13 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
   const [configAttempt, setConfigAttempt] = useState(0)
   const [storage, setStorage] = useState(null)
   const [progress, setProgress] = useState(null)
+  const [strictMode, setStrictMode] = useState(false)
+  const [allowDownloads, setAllowDownloads] = useState(false)
+  const [passwordMode, setPasswordMode] = useState('none')
+  const [linkPassword, setLinkPassword] = useState('')
+  const [showLinkPassword, setShowLinkPassword] = useState(false)
+  const [expiryDays, setExpiryDays] = useState(null)
+  const [postUpload, setPostUpload] = useState(null)
   const mainInputRef = useRef(null)
   const partsInputRef = useRef(null)
   const aliveRef = useRef(true)
@@ -88,6 +137,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
   const uploadSeqRef = useRef(0)
   const abortRef = useRef(null)
   const directKeysRef = useRef(new Map())
+  const createdModelRef = useRef(null)
 
   useEffect(() => {
     aliveRef.current = true
@@ -127,6 +177,14 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
       setDragging(false)
       setProgress(null)
       setStorage(null)
+      setStrictMode(false)
+      setAllowDownloads(false)
+      setPasswordMode('none')
+      setLinkPassword('')
+      setShowLinkPassword(false)
+      setExpiryDays(null)
+      setPostUpload(null)
+      createdModelRef.current = null
     }
   }, [open])
 
@@ -181,6 +239,168 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     ? Math.max(0, quota.maxBytes - quota.usedBytes)
     : null
   const overQuota = Boolean(prepared && freeBytes != null && selectedBytes > freeBytes)
+  const activePreset = strictMode && !allowDownloads && passwordMode === 'oneTime' && expiryDays === 7
+    ? 'strict'
+    : (!strictMode && !allowDownloads && passwordMode === 'none' && expiryDays === null
+      ? 'edits'
+      : (!strictMode && allowDownloads && passwordMode === 'none' && expiryDays === null
+        ? 'open'
+        : 'custom'))
+
+  const clearPostUploadMessage = () => {
+    setError('')
+    setNotice('')
+  }
+
+  const applySecurityPreset = (presetId) => {
+    if (busy || partsBusy) return
+    clearPostUploadMessage()
+    if (presetId === 'strict') {
+      setStrictMode(true)
+      setAllowDownloads(false)
+      setPasswordMode('oneTime')
+      setExpiryDays(7)
+      setLinkPassword('')
+      setShowLinkPassword(false)
+    } else if (presetId === 'edits') {
+      setStrictMode(false)
+      setAllowDownloads(false)
+      setPasswordMode('none')
+      setExpiryDays(null)
+      setLinkPassword('')
+      setShowLinkPassword(false)
+    } else if (presetId === 'open') {
+      setStrictMode(false)
+      setAllowDownloads(true)
+      setPasswordMode('none')
+      setExpiryDays(null)
+      setLinkPassword('')
+      setShowLinkPassword(false)
+    }
+  }
+
+  const finalizeSecuritySetup = async (model, signal, stillCurrent) => {
+    const modelId = model?.id
+    if (!modelId) throw new Error('Модель не создана')
+    if (stillCurrent()) setPhase('Создаём ссылку для клиента…')
+    await api.request(`/api/models/${encodeURIComponent(modelId)}/share`, { method: 'POST', signal })
+    if (strictMode) {
+      if (stillCurrent()) setPhase('Готовим 2D-оборот для строгого режима…')
+      const file = prepared?.file
+      if (!file) throw new Error('Файл модели недоступен для 2D-оборота')
+      let buffer
+      try {
+        buffer = await file.arrayBuffer()
+      } catch {
+        throw new Error('Не удалось прочитать файл для 2D-оборота')
+      }
+      if (signal?.aborted) {
+        const aborted = new Error('Операция отменена')
+        aborted.name = 'AbortError'
+        throw aborted
+      }
+      const geometry = new STLLoader().parse(buffer)
+      let frames = []
+      try {
+        frames = makeTurntableFrames(geometry, '#C0C5CE', {
+          count: TURNTABLE_FRAMES,
+          width: TURNTABLE_WIDTH,
+          height: TURNTABLE_HEIGHT,
+        })
+      } finally {
+        geometry?.dispose?.()
+      }
+      if (!Array.isArray(frames) || frames.length === 0) {
+        throw new Error('Браузер не смог отрисовать 2D-оборот (проверьте WebGL)')
+      }
+      if (stillCurrent()) setPhase('Сохраняем 2D-кадры на сервере…')
+      await api.request(`/api/models/${encodeURIComponent(modelId)}/view-frames`, {
+        method: 'POST',
+        body: { frames, width: TURNTABLE_WIDTH, height: TURNTABLE_HEIGHT },
+        signal,
+      })
+    }
+    const payload = {
+      downloadsDisabled: !allowDownloads,
+      strictMode: Boolean(strictMode),
+    }
+    if (expiryDays != null) {
+      payload.expiresAt = new Date(Date.now() + expiryDays * 24 * 60 * 60 * 1000).toISOString()
+    }
+    if (passwordMode !== 'none') {
+      payload.passwordOneTime = passwordMode === 'oneTime'
+      const custom = linkPassword.trim()
+      if (custom) payload.password = custom
+      else payload.generatePassword = true
+    }
+    if (stillCurrent()) setPhase('Сохраняем настройки безопасности ссылки…')
+    return api.request(`/api/models/${encodeURIComponent(modelId)}/share`, {
+      method: 'PATCH',
+      body: payload,
+      signal,
+    })
+  }
+
+  const applyPostUploadSecurity = async (model, signal, stillCurrent, { notifyCreated = false } = {}) => {
+    if (notifyCreated) {
+      createdModelRef.current = model
+      if (aliveRef.current && model) onUploaded?.(model)
+    }
+    try {
+      await finalizeSecuritySetup(model, signal, stillCurrent)
+      if (!aliveRef.current || !stillCurrent()) return { ok: false, stale: true }
+      createdModelRef.current = null
+      setPostUpload(null)
+      if (aliveRef.current && model) onUploaded?.(model)
+      return { ok: true }
+    } catch (err) {
+      if (!aliveRef.current || !stillCurrent()) return { ok: false, stale: true }
+      if (isAbortError(err) || signal?.aborted) {
+        setNotice('Модель загружена, но настройка защиты ссылки отменена. Нажмите «Повторить настройку» или настройте ссылку вручную.')
+        setPostUpload({ id: model.id, name: model.name })
+        return { ok: false, aborted: true }
+      }
+      setNotice('')
+      setError(`Модель загружена, но не удалось применить защиту ссылки: ${describeRequestError(err, 'ошибка настройки')}. Нажмите «Повторить настройку» или закройте окно и настройте ссылку вручную.`)
+      setPostUpload({ id: model.id, name: model.name })
+      return { ok: false, error: err }
+    }
+  }
+
+  const retrySecurity = async () => {
+    if (!postUpload || busy || uploadLockRef.current) return
+    const customPassword = linkPassword.trim()
+    if (passwordMode !== 'none' && customPassword) {
+      const issue = linkPasswordError(customPassword)
+      if (issue) {
+        setError(issue)
+        return
+      }
+    }
+    const seq = ++uploadSeqRef.current
+    uploadLockRef.current = true
+    const controller = new AbortController()
+    abortRef.current = controller
+    const signal = controller.signal
+    const stillCurrent = () => aliveRef.current && openRef.current && seq === uploadSeqRef.current
+    setBusy(true)
+    setError('')
+    setNotice('')
+    setPhase(strictMode ? 'Готовим 2D-оборот и защиту ссылки…' : 'Настраиваем защиту ссылки…')
+    try {
+      const outcome = await applyPostUploadSecurity(postUpload, signal, stillCurrent)
+      if (outcome.ok && stillCurrent()) onClose?.()
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null
+      if (seq === uploadSeqRef.current) {
+        uploadLockRef.current = false
+        if (aliveRef.current && openRef.current) {
+          setBusy(false)
+          setPhase('')
+        }
+      }
+    }
+  }
 
   const pickInitial = async (files) => {
     if (pickLockRef.current || partsLockRef.current || uploadLockRef.current) return
@@ -395,6 +615,13 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
       setError('Недостаточно места в хранилище: выбранные файлы не помещаются в оставшийся лимит')
       return
     }
+    if (passwordMode !== 'none' && linkPassword.trim()) {
+      const passwordIssue = linkPasswordError(linkPassword)
+      if (passwordIssue) {
+        setError(passwordIssue)
+        return
+      }
+    }
     const seq = ++uploadSeqRef.current
     uploadLockRef.current = true
     const controller = new AbortController()
@@ -523,8 +750,9 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
           if (stillCurrent()) setPhase('Сохраняем модель в библиотеке…')
           try {
             const data = await api.request('/api/models', { method: 'POST', body: payload, signal })
-            if (aliveRef.current && data?.model) onUploaded?.(data.model)
-            if (stillCurrent()) onClose?.()
+            if (!data?.model) throw new Error('Сервер не вернул данные модели')
+            const outcome = await applyPostUploadSecurity(data.model, signal, stillCurrent, { notifyCreated: true })
+            if (outcome.ok && stillCurrent()) onClose?.()
             return
           } catch (err) {
             if (isAbortError(err) || signal.aborted) throw err
@@ -612,8 +840,9 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
         }
         if (stillCurrent()) setPhase('Сохраняем модель в библиотеке…')
         const data = await api.request('/api/models', { method: 'POST', body: payload, signal })
-        if (aliveRef.current && data?.model) onUploaded?.(data.model)
-        if (stillCurrent()) onClose?.()
+        if (!data?.model) throw new Error('Сервер не вернул данные модели')
+        const outcome = await applyPostUploadSecurity(data.model, signal, stillCurrent, { notifyCreated: true })
+        if (outcome.ok && stillCurrent()) onClose?.()
       }
     } catch (err) {
       if (!stillCurrent()) return
@@ -637,7 +866,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
   }
 
   const resetPicked = () => {
-    if (busy || partsBusy) return
+    if (busy || partsBusy || postUpload) return
     directKeysRef.current.clear()
     setPrepared(null)
     setParts([])
@@ -645,19 +874,6 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     setNotice('')
     setProgress(null)
   }
-
-  const smoothingNote = (
-    <div className="flex items-start gap-3 bg-panelLight/40 border border-border rounded-xl p-3">
-      <div className="w-2 h-2 rounded-full bg-silver mt-1.5 shrink-0" />
-      <div>
-        <div className="text-xs font-semibold text-text">Сглаживание автоматическое</div>
-        <div className="text-[11px] text-muted mt-0.5 leading-relaxed">
-          По углу между гранями: сфера и кольцо будут плавными, камни, коробка и другие
-          острые рёбра останутся гранёными. Для всей сборки и деталей сразу.
-        </div>
-      </div>
-    </div>
-  )
 
   return (
     <Modal
@@ -671,13 +887,17 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
         <div className="flex gap-2">
           <button
             type="button"
-            onClick={upload}
-            disabled={!prepared || busy || partsBusy || directUpload === null || overQuota}
+            onClick={postUpload ? retrySecurity : upload}
+            disabled={postUpload ? busy : (!prepared || busy || partsBusy || directUpload === null || overQuota)}
             className="flex-1 min-w-0 h-11 px-3 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center justify-center gap-2"
           >
             {busy && <Spinner className="w-4 h-4 shrink-0" />}
             <span className="truncate">
-              {busy ? phase || 'Загрузка…' : `Добавить в библиотеку${parts.length ? ` · ${parts.length} дет.` : ''}`}
+              {busy
+                ? phase || 'Загрузка…'
+                : postUpload
+                  ? 'Повторить настройку'
+                  : `Добавить в библиотеку${parts.length ? ` · ${parts.length} дет.` : ''}`}
             </span>
           </button>
           {busy || partsBusy ? (
@@ -686,7 +906,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
               onClick={cancelActive}
               className="h-11 px-4 rounded-lg border border-danger/40 text-danger text-sm hover:bg-danger/10 transition shrink-0 inline-flex items-center justify-center"
             >
-              Отменить загрузку
+              Отменить
             </button>
           ) : (
             <button
@@ -694,15 +914,13 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
               onClick={onClose}
               className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition shrink-0"
             >
-              Отмена
+              {postUpload ? 'Закрыть' : 'Отмена'}
             </button>
           )}
         </div>
       }
     >
       <div className="space-y-4">
-        {smoothingNote}
-
         {quota && (
           <div className="rounded-xl border border-border bg-bg/50 px-3.5 py-2.5 text-[11px] text-muted leading-relaxed">
             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
@@ -725,6 +943,12 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
                 {overQuota ? ' — не помещается в оставшееся место. Уберите детали или освободите место в библиотеке.' : ''}
               </div>
             )}
+          </div>
+        )}
+
+        {postUpload && (
+          <div role="status" className="rounded-xl border border-amber-400/30 bg-amber-400/10 px-3.5 py-2.5 text-xs text-amber-100 leading-relaxed">
+            Модель «{postUpload.name}» уже загружена в библиотеку. Проверьте настройки безопасности ниже и нажмите «Повторить настройку» — ссылка и защита будут созданы без повторной загрузки файла.
           </div>
         )}
 
@@ -860,11 +1084,222 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
               <button
                 type="button"
                 onClick={resetPicked}
-                disabled={busy || partsBusy}
+                disabled={busy || partsBusy || Boolean(postUpload)}
                 className="min-h-11 desktop:min-h-6 inline-flex items-center text-xs desktop:text-[11px] text-muted hover:text-silver underline underline-offset-2 transition-colors disabled:opacity-40"
               >
                 Выбрать другую сборку
               </button>
+            </div>
+          </div>
+        )}
+
+        {prepared && (
+          <div className="rounded-xl border border-border bg-bg/40 p-3.5 space-y-3">
+            <div className="flex items-start gap-2.5">
+              <ShieldIcon className="w-4 h-4 text-silver mt-0.5 shrink-0" />
+              <div>
+                <div className="text-xs font-semibold text-text">Безопасность ссылки для клиента</div>
+                <div className="text-[11px] text-muted mt-0.5 leading-relaxed">
+                  Настройте защиту сразу при загрузке. Ссылка, пароль и режим потом доступны в «Ссылка клиенту» и в Telegram.
+                </div>
+              </div>
+            </div>
+            <div className="grid sm:grid-cols-3 gap-2">
+              {SECURITY_PRESETS.map((preset) => {
+                const active = activePreset === preset.id
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => applySecurityPreset(preset.id)}
+                    disabled={busy || partsBusy}
+                    aria-pressed={active}
+                    className={`min-h-11 rounded-xl border px-3 py-2.5 text-left transition disabled:opacity-40 ${
+                      active
+                        ? 'border-silver bg-silver/10 text-silver shadow-[inset_0_0_0_1px_rgba(192,197,206,0.25)]'
+                        : 'border-border bg-panel/30 text-silver hover:border-silver/50'
+                    }`}
+                  >
+                    <span className="flex items-center justify-between gap-1.5">
+                      <span className="text-xs font-semibold">{preset.label}</span>
+                      {preset.hint && <span className="text-[9px] uppercase tracking-wide text-muted">{preset.hint}</span>}
+                    </span>
+                    <span className="block text-[10px] text-muted mt-1 leading-relaxed">{preset.desc}</span>
+                  </button>
+                )
+              })}
+            </div>
+            <div className="grid sm:grid-cols-2 gap-2">
+              <label className="flex items-start gap-2.5 rounded-lg border border-border bg-panel/30 px-3 py-2.5 min-h-11 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={strictMode}
+                  disabled={busy || partsBusy}
+                  onChange={(event) => {
+                    const checked = event.target.checked
+                    setStrictMode(checked)
+                    if (checked) setAllowDownloads(false)
+                    clearPostUploadMessage()
+                  }}
+                  className="w-6 h-6 mt-0.5 accent-silver shrink-0"
+                />
+                <span className="min-w-0">
+                  <span className="block text-xs font-medium text-silver">Строгий 2D-режим</span>
+                  <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
+                    Только {TURNTABLE_FRAMES} кадров оборота с водяным знаком. 3D-геометрия и STL не передаются, правки точками недоступны.
+                  </span>
+                </span>
+              </label>
+              <label className={`flex items-start gap-2.5 rounded-lg border border-border bg-panel/30 px-3 py-2.5 min-h-11 select-none ${
+                strictMode ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+              }`}>
+                <input
+                  type="checkbox"
+                  checked={allowDownloads && !strictMode}
+                  disabled={busy || partsBusy || strictMode}
+                  onChange={(event) => {
+                    setAllowDownloads(event.target.checked)
+                    clearPostUploadMessage()
+                  }}
+                  className="w-6 h-6 mt-0.5 accent-silver shrink-0"
+                />
+                <span className="min-w-0">
+                  <span className="block text-xs font-medium text-silver">Разрешить скачивание STL и техкарты</span>
+                  <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
+                    {allowDownloads && !strictMode
+                      ? 'Клиент сможет скачать исходную геометрию (STL помечается водяным знаком).'
+                      : 'Скачивание запрещено — клиент видит модель только в просмотрщике.'}
+                  </span>
+                </span>
+              </label>
+            </div>
+            <div className="rounded-lg border border-border bg-panel/30 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-silver">Пароль на ссылку</span>
+                <div className="flex flex-wrap gap-1.5" role="group" aria-label="Режим пароля">
+                  {PASSWORD_MODES.map((mode) => {
+                    const active = passwordMode === mode.id
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        disabled={busy || partsBusy}
+                        aria-pressed={active}
+                        onClick={() => {
+                          setPasswordMode(mode.id)
+                          if (mode.id === 'none') {
+                            setLinkPassword('')
+                            setShowLinkPassword(false)
+                          }
+                          clearPostUploadMessage()
+                        }}
+                        className={`min-h-11 px-3 rounded-lg border text-xs transition disabled:opacity-40 ${
+                          active
+                            ? 'border-silver bg-silver/10 text-silver font-medium'
+                            : 'border-border text-muted hover:text-silver hover:border-silver/50'
+                        }`}
+                      >
+                        {mode.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+              {passwordMode !== 'none' && (
+                <>
+                  <label className="block">
+                    <span className="block text-[11px] text-muted mb-1">
+                      Пароль {passwordMode === 'oneTime' ? '· одноразовый' : '· обычный'}
+                    </span>
+                    <input
+                      type={showLinkPassword ? 'text' : 'password'}
+                      value={linkPassword}
+                      disabled={busy || partsBusy}
+                      minLength={8}
+                      maxLength={100}
+                      autoComplete="new-password"
+                      onChange={(event) => {
+                        setLinkPassword(event.target.value)
+                        clearPostUploadMessage()
+                      }}
+                      placeholder="Оставьте пустым — сгенерируем надёжный автоматически"
+                      className="w-full h-11 bg-bg border border-border rounded-lg px-3 text-base desktop:text-xs text-silver placeholder:text-muted/50 outline-none focus:border-silver/60 disabled:opacity-50"
+                    />
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowLinkPassword((value) => !value)}
+                      disabled={busy || partsBusy}
+                      className="min-h-11 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40"
+                      aria-pressed={showLinkPassword}
+                    >
+                      {showLinkPassword ? 'Скрыть пароль' : 'Показать пароль'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLinkPassword(generateLinkPassword())
+                        setShowLinkPassword(true)
+                        clearPostUploadMessage()
+                      }}
+                      disabled={busy || partsBusy}
+                      className="min-h-11 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40"
+                    >
+                      Сгенерировать пароль
+                    </button>
+                  </div>
+                  <div className="text-[10px] text-muted leading-relaxed">
+                    {passwordMode === 'oneTime'
+                      ? 'После входа клиента по паролю старый перестанет действовать, новый создастся автоматически и придёт в Telegram; он также появится в настройках ссылки.'
+                      : 'Пароль будет виден в настройках ссылки и придёт в Telegram при изменении. Клиент вводит его один раз — дальше работает защищённая HttpOnly-cookie.'}
+                  </div>
+                </>
+              )}
+            </div>
+            <div>
+              <div className="text-[11px] font-medium text-silver mb-1.5">Срок действия ссылки</div>
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label="Срок действия ссылки">
+                {EXPIRY_OPTIONS.map((option) => {
+                  const active = expiryDays === option.days
+                  return (
+                    <button
+                      key={option.label}
+                      type="button"
+                      disabled={busy || partsBusy}
+                      aria-pressed={active}
+                      onClick={() => {
+                        setExpiryDays(option.days)
+                        clearPostUploadMessage()
+                      }}
+                      className={`min-h-11 px-3 rounded-lg border text-xs transition disabled:opacity-40 ${
+                        active
+                          ? 'border-silver bg-silver/10 text-silver font-medium'
+                          : 'border-border text-muted hover:text-silver hover:border-silver/50'
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+            <div role="note" className="rounded-lg border border-emerald-400/25 bg-emerald-400/5 px-3 py-2.5 text-[11px] text-silver leading-relaxed">
+              <span className="font-semibold text-emerald-200">Что увидит клиент: </span>
+              {strictMode
+                ? `только 2D-оборот (${TURNTABLE_FRAMES} водяных кадров), без 3D-геометрии и STL.`
+                : 'интерактивный 3D-просмотр и правки точками.'}
+              {' '}
+              {allowDownloads && !strictMode ? 'Скачивание STL и техкарты разрешено.' : 'Скачивание STL и техкарты запрещено.'}
+              {passwordMode === 'none'
+                ? ''
+                : ` ${passwordMode === 'oneTime'
+                  ? 'Вход по одноразовому паролю: после входа он сменится, новый придёт в Telegram и появится в настройках ссылки.'
+                  : 'Вход по постоянному паролю; пароль виден в настройках ссылки и в Telegram.'}`}
+              {' '}
+              {expiryDays != null
+                ? `Ссылка будет действовать ${expiryDays === 1 ? '1 день' : `${expiryDays} дн.`}`
+                : 'Ссылка бессрочная.'}
             </div>
           </div>
         )}

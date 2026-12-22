@@ -3,7 +3,7 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
 import QRCode from 'qrcode'
 import Modal from './ui/Modal'
 import ConfirmDialog from './ui/ConfirmDialog'
-import { Badge } from './ui/Bits'
+import { Badge, Spinner } from './ui/Bits'
 import { useAuth } from '../AuthContext'
 import { api, formatDate } from '../api'
 import {
@@ -12,7 +12,8 @@ import {
   TURNTABLE_HEIGHT,
   makeTurntableFrames,
 } from '../thumbnail'
-import { CopyIcon, CheckIcon, LinkIcon, ChevronDownIcon, DownloadIcon, EyeIcon } from './ui/icons'
+import { CopyIcon, CheckIcon, LinkIcon, ChevronDownIcon, DownloadIcon, EyeIcon, ShieldIcon } from './ui/icons'
+import { linkPasswordError, generateLinkPassword } from '../linkPassword'
 
 const EXPIRY_PRESETS = [
   { label: '1 день', days: 1 },
@@ -20,26 +21,6 @@ const EXPIRY_PRESETS = [
   { label: '30 дней', days: 30 },
   { label: 'Бессрочно', days: null },
 ]
-
-const WEAK_LINK_PASSWORDS = new Set([
-  '12345678', '123456789', '1234567890', '87654321', '11111111', '00000000',
-  'password', 'password1', 'password123', 'qwerty123', 'qwertyui', 'qwerty12',
-  'letmein1', 'iloveyou', 'jewelcast', 'jewelcast1', 'admin123', 'welcome1',
-])
-
-function linkPasswordError(raw) {
-  const password = String(raw ?? '').trim()
-  if (password.length < 8) return 'Минимум 8 символов'
-  if (password.length > 100) return 'Максимум 100 символов'
-  if (WEAK_LINK_PASSWORDS.has(password.toLowerCase()) || /^(.)\1+$/.test(password)) {
-    return 'Слишком простой пароль — придумайте более надёжный'
-  }
-  const groups = [/[A-Za-zА-Яа-яЁё]/, /\d/, /[^0-9A-Za-zА-Яа-яЁё]/].filter((pattern) => pattern.test(password)).length
-  if (groups < 2 && password.length < 12) {
-    return 'Нужно 8+ символов и хотя бы две группы (буквы, цифры, символы) или 12+ символов'
-  }
-  return ''
-}
 
 function toLocalInput(value) {
   if (!value) return ''
@@ -143,6 +124,9 @@ export default function ShareModal({
   modelName,
   shareExpiresAt,
   shareHasPassword,
+  sharePassword = '',
+  sharePasswordOneTime = false,
+  sharePasswordRotatedAt = null,
   shareDownloadsDisabled = true,
   shareStrictMode = false,
   viewFrames = null,
@@ -161,13 +145,19 @@ export default function ShareModal({
   const [copyError, setCopyError] = useState('')
   const [copiedText, setCopiedText] = useState(false)
   const [copyTextError, setCopyTextError] = useState('')
+  const [copiedPassword, setCopiedPassword] = useState(false)
+  const [passwordBusy, setPasswordBusy] = useState(false)
   const [revokeArmed, setRevokeArmed] = useState(false)
   const [revoking, setRevoking] = useState(false)
   const [revokeError, setRevokeError] = useState('')
   const [qr, setQr] = useState('')
   const [expiresAt, setExpiresAt] = useState('')
   const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [removePassword, setRemovePassword] = useState(false)
+  const [passwordOneTime, setPasswordOneTime] = useState(false)
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [rotatedAt, setRotatedAt] = useState(null)
   const [downloadsDisabled, setDownloadsDisabled] = useState(true)
   const [strictMode, setStrictMode] = useState(false)
   const [framesInfo, setFramesInfo] = useState(null)
@@ -181,12 +171,14 @@ export default function ShareModal({
   const [minExpiresAt, setMinExpiresAt] = useState(() => toLocalInput(new Date()))
   const aliveRef = useRef(true)
   const sessionRef = useRef(0)
-  const initialSettingsRef = useRef({ expiresAt: '', downloadsDisabled: true, strictMode: false })
+  const initialSettingsRef = useRef({ expiresAt: '', downloadsDisabled: true, strictMode: false, passwordOneTime: false })
   const framesBusyRef = useRef(false)
   const copyTimerRef = useRef(null)
   const copyTextTimerRef = useRef(null)
+  const passwordCopyTimerRef = useRef(null)
   const revokeTimerRef = useRef(null)
   const savingRef = useRef(false)
+  const passwordBusyRef = useRef(false)
   const revokingRef = useRef(false)
 
   const origin = typeof window !== 'undefined' ? window.location.origin : ''
@@ -201,6 +193,7 @@ export default function ShareModal({
   const status = linkStatusOf({ token, shareFinishedAt, shareRevokedAt, shareExpiresAt, shareAlive })
   const statusMeta = linkStatusPresentation(status)
   const hasPassword = Boolean(shareHasPassword) && !removePassword
+  const effectiveOneTime = Boolean(passwordOneTime) && !(removePassword && !String(password || '').trim())
 
   const clearCopyTimer = () => {
     if (copyTimerRef.current) {
@@ -229,6 +222,7 @@ export default function ShareModal({
       aliveRef.current = false
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
       if (copyTextTimerRef.current) clearTimeout(copyTextTimerRef.current)
+      if (passwordCopyTimerRef.current) clearTimeout(passwordCopyTimerRef.current)
       if (revokeTimerRef.current) clearTimeout(revokeTimerRef.current)
     }
   }, [])
@@ -248,15 +242,21 @@ export default function ShareModal({
     clearCopyTimer()
     clearCopyTextTimer()
     clearRevokeTimer()
+    if (passwordCopyTimerRef.current) clearTimeout(passwordCopyTimerRef.current)
+    passwordCopyTimerRef.current = null
     setCopied(false)
     setCopyError('')
     setCopiedText(false)
     setCopyTextError('')
+    setCopiedPassword(false)
     setRevokeArmed(false)
     setRevoking(false)
     setRevokeError('')
     setPassword('')
+    setShowPassword(false)
     setRemovePassword(false)
+    setPasswordBusy(false)
+    passwordBusyRef.current = false
     setSettingsMessage('')
     setSettingsError('')
     setSavingSettings(false)
@@ -268,22 +268,42 @@ export default function ShareModal({
     const downloadsDefault = shareDownloadsDisabled ?? true
     const initialExpiresAt = toLocalInput(shareExpiresAt)
     const initialStrictMode = Boolean(shareStrictMode)
+    const initialOneTime = Boolean(sharePasswordOneTime)
     setExpiresAt(initialExpiresAt)
     setDownloadsDisabled(Boolean(downloadsDefault))
     setStrictMode(initialStrictMode)
+    setPasswordOneTime(initialOneTime)
+    setCurrentPassword(sharePassword || '')
+    setRotatedAt(sharePasswordRotatedAt || null)
     setFramesInfo(viewFrames || null)
     initialSettingsRef.current = {
       expiresAt: initialExpiresAt,
       downloadsDisabled: Boolean(downloadsDefault),
       strictMode: initialStrictMode,
+      passwordOneTime: initialOneTime,
     }
     setMinExpiresAt(toLocalInput(new Date()))
     // Настройки раскрываем только если у ссылки уже есть явные ограничения;
     // запрет скачивания по умолчанию сам по себе не должен разворачивать аккордеон.
-    setSettingsOpen(Boolean(shareExpiresAt || shareHasPassword || initialStrictMode))
+    setSettingsOpen(Boolean(shareExpiresAt || shareHasPassword || initialStrictMode || sharePasswordOneTime))
     // Обновляем поля только при открытии окна, чтобы не сбрасывать введённые значения
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
+
+  // Пока окно открыто, подхватываем изменения с сервера (например, новый пароль
+  // после одноразового входа клиента или переключение режима из Telegram).
+  useEffect(() => {
+    if (!open) return
+    setCurrentPassword(sharePassword || '')
+    setRotatedAt(sharePasswordRotatedAt || null)
+  }, [open, sharePassword, sharePasswordRotatedAt])
+
+  useEffect(() => {
+    if (!open) return
+    const next = Boolean(sharePasswordOneTime)
+    setPasswordOneTime(next)
+    initialSettingsRef.current = { ...initialSettingsRef.current, passwordOneTime: next }
+  }, [open, sharePasswordOneTime])
 
   useEffect(() => {
     let alive = true
@@ -346,10 +366,19 @@ export default function ShareModal({
     ]
     const expiryLabel = formatExpiryForText(expiresAt)
     if (expiryLabel) parts.push(`Ссылка действует до ${expiryLabel}.`)
-    if (hasPassword || password.trim()) parts.push('Для открытия понадобится пароль — пришлю его отдельным сообщением.')
-    if (downloadsDisabled) parts.push('Скачивание по ссылке отключено: модель можно смотреть в 3D и оставлять правки.')
+    if (strictMode) parts.push('Модель открывается в строгом 2D-режиме: только оборот из кадров, без 3D-геометрии.')
+    if (hasPassword || password.trim() || passwordOneTime) {
+      parts.push(effectiveOneTime
+        ? 'Для входа понадобится одноразовый пароль — пришлю его отдельным сообщением; после входа он сменится.'
+        : 'Для открытия понадобится пароль — пришлю его отдельным сообщением.')
+    }
+    if (downloadsDisabled) {
+      parts.push(strictMode
+        ? 'Скачивание STL и техкарты отключено.'
+        : 'Скачивание по ссылке отключено: модель можно смотреть в 3D и оставлять правки.')
+    }
     return parts.join(' ')
-  }, [link, modelName, expiresAt, hasPassword, password, downloadsDisabled])
+  }, [link, modelName, expiresAt, hasPassword, password, passwordOneTime, effectiveOneTime, downloadsDisabled, strictMode])
 
   const nativeShareText = useMemo(() => {
     if (!link) return ''
@@ -360,10 +389,19 @@ export default function ShareModal({
     ]
     const expiryLabel = formatExpiryForText(expiresAt)
     if (expiryLabel) parts.push(`Ссылка действует до ${expiryLabel}.`)
-    if (hasPassword || password.trim()) parts.push('Для открытия понадобится пароль — пришлю его отдельным сообщением.')
-    if (downloadsDisabled) parts.push('Скачивание по ссылке отключено: модель можно смотреть в 3D и оставлять правки.')
+    if (strictMode) parts.push('Модель открывается в строгом 2D-режиме: только оборот из кадров, без 3D-геометрии.')
+    if (hasPassword || password.trim() || passwordOneTime) {
+      parts.push(effectiveOneTime
+        ? 'Для входа понадобится одноразовый пароль — пришлю его отдельным сообщением; после входа он сменится.'
+        : 'Для открытия понадобится пароль — пришлю его отдельным сообщением.')
+    }
+    if (downloadsDisabled) {
+      parts.push(strictMode
+        ? 'Скачивание STL и техкарты отключено.'
+        : 'Скачивание по ссылке отключено: модель можно смотреть в 3D и оставлять правки.')
+    }
     return parts.join(' ')
-  }, [link, modelName, expiresAt, hasPassword, password, downloadsDisabled])
+  }, [link, modelName, expiresAt, hasPassword, password, passwordOneTime, effectiveOneTime, downloadsDisabled, strictMode])
 
   const copyClientText = async () => {
     if (!clientText) {
@@ -483,6 +521,7 @@ export default function ShareModal({
     const savedExpiresAt = expiresAt
     const savedDownloadsDisabled = Boolean(downloadsDisabled)
     const savedStrictMode = Boolean(strictMode)
+    const savedPasswordOneTime = Boolean(passwordOneTime) && !(removePassword && !normalizedPassword)
     const session = sessionRef.current
     savingRef.current = true
     setSavingSettings(true)
@@ -497,13 +536,19 @@ export default function ShareModal({
           return
         }
       }
-      const payload = { expiresAt: expiresIso, downloadsDisabled: savedDownloadsDisabled, strictMode: savedStrictMode }
+      const payload = {
+        expiresAt: expiresIso,
+        downloadsDisabled: savedDownloadsDisabled,
+        strictMode: savedStrictMode,
+        passwordOneTime: savedPasswordOneTime,
+      }
       if (removePassword) payload.password = normalizedPassword || null
       else if (normalizedPassword) payload.password = normalizedPassword
       const result = await api.updateShare(modelId, payload)
       onShareSettings?.(result)
       if (!aliveRef.current || sessionRef.current !== session) return
       setPassword('')
+      setShowPassword(false)
       setRemovePassword(false)
       const persistedDownloadsDisabled = typeof result?.shareDownloadsDisabled === 'boolean'
         ? result.shareDownloadsDisabled
@@ -515,11 +560,24 @@ export default function ShareModal({
         ? result.shareStrictMode
         : savedStrictMode
       setStrictMode(persistedStrictMode)
+      const persistedPasswordOneTime = typeof result?.sharePasswordOneTime === 'boolean'
+        ? result.sharePasswordOneTime
+        : savedPasswordOneTime
+      setPasswordOneTime(persistedPasswordOneTime)
+      if (result && Object.prototype.hasOwnProperty.call(result, 'sharePassword')) {
+        setCurrentPassword(result.sharePassword || '')
+      } else if (removePassword && !normalizedPassword) {
+        setCurrentPassword('')
+      }
+      if (result && Object.prototype.hasOwnProperty.call(result, 'sharePasswordRotatedAt')) {
+        setRotatedAt(result.sharePasswordRotatedAt || null)
+      }
       if (result?.viewFrames) setFramesInfo(result.viewFrames)
       initialSettingsRef.current = {
         expiresAt: savedExpiresAt,
         downloadsDisabled: persistedDownloadsDisabled,
         strictMode: persistedStrictMode,
+        passwordOneTime: persistedPasswordOneTime,
       }
       setSettingsMessage('Настройки ссылки сохранены')
     } catch (err) {
@@ -531,6 +589,52 @@ export default function ShareModal({
         savingRef.current = false
         if (aliveRef.current) setSavingSettings(false)
       }
+    }
+  }
+
+  const copyPassword = async () => {
+    if (!currentPassword) return
+    const ok = await copyTextToClipboard(currentPassword)
+    if (!ok || !aliveRef.current) return
+    setCopiedPassword(true)
+    if (passwordCopyTimerRef.current) clearTimeout(passwordCopyTimerRef.current)
+    passwordCopyTimerRef.current = setTimeout(() => {
+      passwordCopyTimerRef.current = null
+      if (aliveRef.current) setCopiedPassword(false)
+    }, 2200)
+  }
+
+  const rotatePassword = async () => {
+    if (!modelId || readOnly || passwordBusyRef.current || savingRef.current) return
+    const session = sessionRef.current
+    passwordBusyRef.current = true
+    setPasswordBusy(true)
+    setSettingsError('')
+    setSettingsMessage('')
+    try {
+      const result = await api.updateShare(modelId, { generatePassword: true })
+      onShareSettings?.(result)
+      if (!aliveRef.current || sessionRef.current !== session) return
+      setPassword('')
+      setShowPassword(false)
+      setRemovePassword(false)
+      if (result && Object.prototype.hasOwnProperty.call(result, 'sharePassword')) {
+        setCurrentPassword(result.sharePassword || '')
+      }
+      if (result && Object.prototype.hasOwnProperty.call(result, 'sharePasswordRotatedAt')) {
+        setRotatedAt(result.sharePasswordRotatedAt || null)
+      }
+      if (typeof result?.sharePasswordOneTime === 'boolean') {
+        setPasswordOneTime(result.sharePasswordOneTime)
+      }
+      setSettingsMessage('Новый пароль создан и отправлен в Telegram, если он подключён')
+    } catch (err) {
+      if (aliveRef.current && sessionRef.current === session) {
+        setSettingsError(describeRequestError(err, 'Не удалось создать новый пароль'))
+      }
+    } finally {
+      passwordBusyRef.current = false
+      if (aliveRef.current && sessionRef.current === session) setPasswordBusy(false)
     }
   }
 
@@ -572,6 +676,7 @@ export default function ShareModal({
     || expiresAt !== initialSettings.expiresAt
     || downloadsDisabled !== initialSettings.downloadsDisabled
     || strictMode !== initialSettings.strictMode
+    || passwordOneTime !== initialSettings.passwordOneTime
 
   const requestClose = () => {
     if (typeof onClose !== 'function') return
@@ -593,7 +698,7 @@ export default function ShareModal({
   const passwordLabel = shareHasPassword
     ? (removePassword
       ? (password ? '(новый пароль)' : '(будет снят)')
-      : '(установлен)')
+      : (sharePasswordOneTime ? '(установлен, одноразовый)' : '(установлен)'))
     : '(необязательно)'
   const qrFileName = `jewelcast-${String(token || 'qr').replace(/[^a-zA-Z0-9_-]+/g, '').slice(0, 40) || 'qr'}.png`
   const viewsValue = Number(counts?.views)
@@ -797,6 +902,54 @@ export default function ShareModal({
             </button>
             {settingsOpen && (
               <div className="space-y-3">
+            {shareHasPassword && !removePassword && (
+              <div className="rounded-xl border border-border bg-bg/40 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-silver">
+                    <ShieldIcon className="w-3.5 h-3.5" /> Текущий пароль ссылки
+                  </span>
+                  {sharePasswordOneTime && <Badge tone="gold">одноразовый</Badge>}
+                </div>
+                {currentPassword ? (
+                  <div className="flex items-center gap-2">
+                    <code className="min-w-0 flex-1 rounded-lg border border-border bg-bg px-2.5 py-2 text-sm text-silver break-all select-all">
+                      {currentPassword}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={copyPassword}
+                      className="w-11 h-11 rounded-lg border border-border text-silver hover:border-silver/50 transition inline-flex items-center justify-center shrink-0"
+                      title="Скопировать пароль"
+                      aria-label="Скопировать пароль"
+                    >
+                      {copiedPassword ? <CheckIcon className="w-4 h-4" /> : <CopyIcon className="w-4 h-4" />}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-muted leading-relaxed">
+                    Пароль установлен, но не сохранён в открытом виде. Нажмите «Новый пароль», чтобы создать и увидеть его.
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => { void rotatePassword() }}
+                    disabled={passwordBusy || savingSettings || framesBusy}
+                    className="min-h-11 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-1.5"
+                  >
+                    {passwordBusy ? <Spinner className="w-3.5 h-3.5" /> : <ShieldIcon className="w-3.5 h-3.5" />}
+                    {passwordBusy ? 'Создаём…' : 'Новый пароль'}
+                  </button>
+                  {rotatedAt && <span className="text-[10px] text-muted">Изменён {formatDate(rotatedAt)}</span>}
+                  {copiedPassword && <span className="text-[10px] text-emerald-300">Скопировано</span>}
+                </div>
+                <div className="text-[10px] text-muted leading-relaxed">
+                  {sharePasswordOneTime
+                    ? 'Одноразовый режим: после входа клиента по паролю старый перестанет действовать, новый автоматически создастся и придёт в Telegram (и появится здесь).'
+                    : 'Новый пароль также отправляется в Telegram, если он подключён. Включите «Одноразовый пароль», чтобы он менялся после каждого входа.'}
+                </div>
+              </div>
+            )}
             <div className="grid sm:grid-cols-2 gap-3">
               <div>
                 <label className="block">
@@ -828,32 +981,78 @@ export default function ShareModal({
                 </div>
                 <span className="block text-[10px] text-muted mt-1">Местное время. Пустое поле — бессрочно.</span>
               </div>
-              <label className="block">
-                <span className="block text-[11px] text-muted mb-1">
-                  Пароль {passwordLabel}
-                </span>
-                <input
-                  type="password"
-                  value={password}
-                  disabled={hasPassword}
-                  minLength={8}
-                  maxLength={100}
-                  autoComplete="new-password"
-                  onChange={(event) => {
-                    setPassword(event.target.value)
-                    setSettingsMessage('')
-                    setSettingsError('')
-                  }}
-                  placeholder={hasPassword ? '••••••' : (removePassword ? 'Оставьте пустым, чтобы снять' : '8+ символов, буквы и цифры/символы')}
-                  className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-2.5 text-base desktop:text-xs text-silver placeholder:text-muted/50 outline-none focus:border-silver/60 disabled:opacity-50"
-                />
+              <div>
+                <label className="block">
+                  <span className="block text-[11px] text-muted mb-1">
+                    Пароль {passwordLabel}
+                  </span>
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    disabled={hasPassword}
+                    minLength={8}
+                    maxLength={100}
+                    autoComplete="new-password"
+                    onChange={(event) => {
+                      setPassword(event.target.value)
+                      setSettingsMessage('')
+                      setSettingsError('')
+                    }}
+                    placeholder={hasPassword ? '••••••' : (removePassword ? 'Оставьте пустым, чтобы снять' : '8+ символов, буквы и цифры/символы')}
+                    className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-2.5 text-base desktop:text-xs text-silver placeholder:text-muted/50 outline-none focus:border-silver/60 disabled:opacity-50"
+                  />
+                </label>
+                {!hasPassword && (
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((value) => !value)}
+                      className="min-h-11 desktop:min-h-8 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40"
+                      aria-pressed={showPassword}
+                    >
+                      {showPassword ? 'Скрыть пароль' : 'Показать пароль'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPassword(generateLinkPassword())
+                        setShowPassword(true)
+                        setSettingsMessage('')
+                        setSettingsError('')
+                      }}
+                      disabled={savingSettings}
+                      className="min-h-11 desktop:min-h-8 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40"
+                    >
+                      Сгенерировать пароль
+                    </button>
+                  </div>
+                )}
                 {!hasPassword && !removePassword && (
                   <span className="block text-[10px] text-muted mt-1 leading-relaxed">
-                    Минимум 8 символов и хотя бы две группы (буквы, цифры, символы) или 12+ символов; простые пароли вроде 12345678 не подойдут. Клиент вводит пароль один раз — далее используется защищённая HttpOnly-cookie, сам сайт не хранит пароль в localStorage/sessionStorage.
+                    Минимум 8 символов и хотя бы две группы (буквы, цифры, символы) или 12+ символов; простые пароли вроде 12345678 не подойдут. Клиент вводит пароль один раз — далее используется защищённая HttpOnly-cookie, сам сайт не хранит пароль в localStorage/sessionStorage. Пароль виден в настройках ссылки и приходит в Telegram при изменении.
                   </span>
                 )}
-              </label>
+              </div>
             </div>
+            <label className="flex items-start gap-3 rounded-xl border border-amber-400/25 bg-amber-400/5 px-3 py-2.5 min-h-11 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={Boolean(passwordOneTime)}
+                disabled={removePassword && !password.trim()}
+                onChange={(event) => {
+                  setPasswordOneTime(event.target.checked)
+                  setSettingsMessage('')
+                  setSettingsError('')
+                }}
+                className="w-6 h-6 mt-0.5 accent-silver shrink-0"
+              />
+              <span className="min-w-0">
+                <span className="block text-xs font-medium text-silver">Одноразовый пароль — менять после каждого входа</span>
+                <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
+                  После успешного входа клиента по паролю старый пароль перестаёт действовать, а новый автоматически создаётся и приходит в Telegram (и появляется в настройках ссылки). Если пароля ещё нет, он будет создан при сохранении. Клиент, который уже вошёл, продолжает работу по защищённой cookie.
+                </span>
+              </span>
+            </label>
             <label className="flex items-start gap-3 rounded-xl border border-border bg-bg/40 px-3 py-2.5 min-h-11 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -938,6 +1137,7 @@ export default function ShareModal({
                   onClick={() => {
                     setRemovePassword(true)
                     setPassword('')
+                    setPasswordOneTime(false)
                     setSettingsMessage('')
                     setSettingsError('')
                   }}
@@ -952,6 +1152,7 @@ export default function ShareModal({
                   onClick={() => {
                     setRemovePassword(false)
                     setPassword('')
+                    setPasswordOneTime(Boolean(sharePasswordOneTime))
                     setSettingsMessage('')
                     setSettingsError('')
                   }}
@@ -966,7 +1167,7 @@ export default function ShareModal({
             <div className="text-[11px] text-muted leading-relaxed">
               {removePassword
                 ? 'Нажмите «Сохранить настройки», чтобы снять пароль. Если ввести новый пароль (минимум 8 символов), он заменит действующий.'
-                : 'Если оставить поле пароля пустым, действующий пароль не изменится. Новый пароль — минимум 8 символов, максимум 100. Срок жизни можно снять, очистив дату или выбрав «Бессрочно».'}
+                : 'Если оставить поле пароля пустым, действующий пароль не изменится. Новый пароль — минимум 8 символов, максимум 100. «Новый пароль» выше сразу создаёт и сохраняет случайный пароль. Срок жизни можно снять, очистив дату или выбрав «Бессрочно».'}
             </div>
               </div>
             )}

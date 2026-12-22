@@ -247,9 +247,12 @@ Postgres. Пароль в `DATABASE_URL` должен быть URL-encoded.
 2. Добавьте `TELEGRAM_BOT_TOKEN` в Environment сервиса (и при необходимости
    `TELEGRAM_WEBHOOK_SECRET` со случайной строкой, `APP_URL`, `TELEGRAM_WEBHOOK_URL`).
 3. Передеплойте сервис — сервер сам вызовет `setWebhook` на `APP_URL/api/telegram/webhook`
-   (или на `TELEGRAM_WEBHOOK_URL`); для ручной настройки задайте `TELEGRAM_AUTO_WEBHOOK=false`.
+   (или на `TELEGRAM_WEBHOOK_URL`) с `allowed_updates: ['message', 'callback_query']`;
+   `callback_query` обязателен для инлайн-кнопок смены режима/пароля. Для ручной настройки
+   задайте `TELEGRAM_AUTO_WEBHOOK=false` и при ручном `setWebhook` тоже включите
+   `callback_query`.
 4. Дизайнер открывает профиль → «Подключить Telegram» → переходит по ссылке и отправляет боту `/start <код>`.
-5. Один аккаунт — один чат; один чат не может быть привязан к двум аккаунтам. `/unlink` отвязывает чат, `/status` показывает состояние.
+5. Один аккаунт — один чат; один чат не может быть привязан к двум аккаунтам. `/unlink` отвязывает чат, `/status` показывает состояние, `/mode` открывает список моделей с переключателем строгого 2D/3D-режима и настройками ссылки, `/password` показывает текущие пароли ссылок.
 
 Хостинг сам передаёт `PORT`; сервер слушает его и раздаёт `dist/` вместе с API.
 Без `DATABASE_URL` приложение работает на локальном `server/data/db.json` (или в

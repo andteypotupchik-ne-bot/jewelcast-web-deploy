@@ -55,6 +55,13 @@ import {
   notifyNewComment,
   notifyNoEdits,
   notifyLinkExpiry,
+  notifyRequest3d,
+  notifyLinkPasswordUpdated,
+  buildLinkSettingsMessage,
+  buildModelListMessage,
+  buildPasswordListMessage,
+  buildPasswordNotification,
+  answerTelegramCallback,
   decodeSketchImage,
   sendTelegramMessage,
   sendTestTelegram,
@@ -353,6 +360,8 @@ const stonesLocks = new Set()
 const activeLargeUploads = new Set()
 const portfolioUploadLocks = new Set()
 const viewFramesLocks = new Set()
+const linkPasswordLocks = new Map()
+const LINK_PASSWORD_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
 const twoFactorChallenges = new Map()
 const pendingRegistrations = new Map()
 const DUMMY_PASSWORD_SALT = '00000000000000000000000000000000'
@@ -755,6 +764,51 @@ function validateLinkPassword(raw) {
   return { password }
 }
 
+function generateLinkPassword() {
+  const pick = (length) => {
+    let out = ''
+    for (let index = 0; index < length; index += 1) {
+      out += LINK_PASSWORD_ALPHABET[crypto.randomInt(0, LINK_PASSWORD_ALPHABET.length)]
+    }
+    return out
+  }
+  let password = ''
+  do {
+    password = `${pick(4)}-${pick(4)}-${pick(4)}`
+  } while (!/[A-Za-z]/.test(password) || !/\d/.test(password))
+  return password
+}
+
+async function applyModelLinkPassword(model, password, { oneTime = null } = {}) {
+  const clean = String(password ?? '').trim()
+  const { salt, hash } = await hashPassword(clean)
+  model.sharePasswordSalt = salt
+  model.sharePasswordHash = hash
+  model.sharePasswordValue = clean
+  model.sharePasswordOneTime = oneTime === null ? Boolean(model.sharePasswordOneTime) : Boolean(oneTime)
+  model.sharePasswordRotatedAt = new Date().toISOString()
+  model.updatedAt = model.sharePasswordRotatedAt
+  return clean
+}
+
+// Сериализует проверку пароля и одноразовую ротацию по модели, чтобы
+// параллельные запросы с одним и тем же паролем не меняли его дважды.
+async function withLinkPasswordLock(modelId, task) {
+  const key = String(modelId || '')
+  const previous = linkPasswordLocks.get(key) || Promise.resolve()
+  let release
+  const current = new Promise((resolve) => { release = resolve })
+  const queued = previous.catch(() => {}).then(() => current)
+  linkPasswordLocks.set(key, queued)
+  await previous.catch(() => {})
+  try {
+    return await task()
+  } finally {
+    release()
+    if (linkPasswordLocks.get(key) === queued) linkPasswordLocks.delete(key)
+  }
+}
+
 async function checkPublicAccess(req, res, model) {  const token = req.params.token
   const preview = getPreviewToken(token)
   if (preview) {
@@ -818,13 +872,14 @@ async function checkPublicAccess(req, res, model) {  const token = req.params.to
   // После успешного ввода пароля сервер выдаёт HttpOnly-cookie разблокировки
   // (живёт 12 часов, привязана к HMAC от текущего хеша пароля — смена/снятие
   // пароля сразу инвалидирует старые cookie). Пароль не нужно хранить в браузере.
-  const unlockCookie = parseCookies(req.headers.cookie || '')[linkUnlockCookieName(token)] || ''
-  if (verifyLinkUnlockToken(unlockCookie, token, {
-    passwordSalt: model.sharePasswordSalt,
-    passwordHash: model.sharePasswordHash,
-  })) {
-    return true
+  const hasUnlockCookie = () => {
+    const raw = parseCookies(req.headers.cookie || '')[linkUnlockCookieName(token)] || ''
+    return verifyLinkUnlockToken(raw, token, {
+      passwordSalt: model.sharePasswordSalt,
+      passwordHash: model.sharePasswordHash,
+    })
   }
+  if (hasUnlockCookie()) return true
   const provided = String(req.headers['x-link-password'] || '')
   if (!provided) {
     res.status(401).json({ error: 'password_required', message: 'Ссылка защищена паролем' })
@@ -841,11 +896,41 @@ async function checkPublicAccess(req, res, model) {  const token = req.params.to
     res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток ввода пароля. Попробуйте позже.' })
     return false
   }
-  if (!(await linkPasswordOk(req, model))) {
+  const unlocked = await withLinkPasswordLock(model.id, async () => {
+    // Пароль могли снять/сменить, пока запрос ждал очередь.
+    if (!model.sharePasswordHash || !model.sharePasswordSalt) {
+      return { ok: true, passwordChanged: false, newPassword: null }
+    }
+    if (hasUnlockCookie()) return { ok: true, passwordChanged: false, newPassword: null }
+    if (!(await linkPasswordOk(req, model))) return { ok: false }
+    let newPassword = null
+    if (model.sharePasswordOneTime) {
+      newPassword = generateLinkPassword()
+      await applyModelLinkPassword(model, newPassword, { oneTime: true })
+    }
+    return { ok: true, passwordChanged: Boolean(newPassword), newPassword }
+  })
+  if (!unlocked?.ok) {
     res.status(401).json({ error: 'bad_password', message: 'Неверный пароль' })
     return false
   }
   for (const key of reserved) refundRateLimit(key)
+  if (unlocked.passwordChanged) {
+    save()
+    broadcastModel(model, { kind: 'model-updated' })
+    closeModelStreams(model.id)
+    const owner = db.users.find((user) => user.id === model.ownerId)
+    if (owner && !owner.blocked && unlocked.newPassword) {
+      void notifyLinkPasswordUpdated({
+        model,
+        owner,
+        password: unlocked.newPassword,
+        reason: 'used',
+      }).catch((error) => {
+        console.error('Telegram password rotation notification failed:', error.message)
+      })
+    }
+  }
   const unlock = createLinkUnlockToken(token, {
     passwordSalt: model.sharePasswordSalt,
     passwordHash: model.sharePasswordHash,
@@ -1186,7 +1271,184 @@ function safeSecretEqual(a, b) {
   return left.length === right.length && crypto.timingSafeEqual(left, right)
 }
 
+function telegramLinkedUser(chatId) {
+  return db.users.find((item) => item.telegramChatId === chatId) || null
+}
+
+function telegramOwnerModel(user, modelId) {
+  if (!user || !modelId) return null
+  return db.models.find((model) => (
+    model.id === modelId && model.ownerId === user.id && !model.deletedAt
+  )) || null
+}
+
+async function sendTelegramSettingsCard(chatId, model) {
+  const built = buildLinkSettingsMessage({ model })
+  await sendTelegramMessage(chatId, built.html, { replyMarkup: built.replyMarkup })
+}
+
+async function handleTelegramCallbackAction({ user, chatId, data, answer }) {
+  const parts = String(data || '').split(':')
+  const [scope, action] = parts
+  let modelId = ''
+  if (scope === 'info') modelId = parts.slice(1).join(':')
+  else if (scope === 'mode') modelId = parts.slice(2).join(':')
+  else if (scope === 'pw') {
+    if (action === 'one') modelId = parts.slice(3).join(':')
+    else modelId = parts.slice(2).join(':')
+  } else {
+    await answer('Неизвестное действие')
+    return
+  }
+  const model = telegramOwnerModel(user, modelId)
+  if (!model) {
+    await answer('Модель не найдена', { showAlert: true })
+    return
+  }
+  if (scope === 'info') {
+    await answer('Настройки ссылки')
+    await sendTelegramSettingsCard(chatId, model)
+    return
+  }
+  if (scope === 'mode') {
+    if (action !== 'on' && action !== 'off') {
+      await answer('Неизвестное действие')
+      return
+    }
+    if (!model.shareToken) {
+      await answer('Сначала создайте ссылку в кабинете JewelCast', { showAlert: true })
+      return
+    }
+    if (action === 'on') {
+      if (!modelViewFramesSummary(model)) {
+        await answer('Сначала сгенерируйте 2D-оборот в настройках ссылки в кабинете', { showAlert: true })
+        return
+      }
+      if (!model.shareStrictMode || model.strictModeRequestedAt) {
+        model.shareStrictMode = true
+        model.strictModeRequestedAt = null
+        model.updatedAt = new Date().toISOString()
+        save()
+        broadcastModel(model, { kind: 'model-updated' })
+      }
+      await answer('Строгий 2D-режим включён')
+    } else {
+      if (model.shareStrictMode || model.strictModeRequestedAt) {
+        model.shareStrictMode = false
+        model.strictModeRequestedAt = null
+        model.updatedAt = new Date().toISOString()
+        save()
+        broadcastModel(model, { kind: 'model-updated' })
+      }
+      await answer('3D-правки включены')
+    }
+    await sendTelegramSettingsCard(chatId, model)
+    return
+  }
+  if (!model.shareToken) {
+    await answer('Сначала создайте ссылку в кабинете JewelCast', { showAlert: true })
+    return
+  }
+  if (action === 'show') {
+    await answer('Пароль и настройки ссылки')
+    await sendTelegramSettingsCard(chatId, model)
+    return
+  }
+  if (action === 'new') {
+    if (!checkRateLimit(`share-password:${user.id}`, 30, 10 * 60 * 1000)) {
+      await answer('Слишком часто меняете пароль. Попробуйте позже.', { showAlert: true })
+      return
+    }
+    const password = generateLinkPassword()
+    await applyModelLinkPassword(model, password, { oneTime: Boolean(model.sharePasswordOneTime) })
+    save()
+    broadcastModel(model, { kind: 'model-updated' })
+    closeModelStreams(model.id)
+    await answer('Новый пароль создан')
+    const built = buildPasswordNotification({ model, password, reason: 'generated' })
+    await sendTelegramMessage(chatId, built.html, { replyMarkup: built.replyMarkup })
+    return
+  }
+  if (action === 'one') {
+    const rawFlag = parts[2]
+    if (rawFlag !== '0' && rawFlag !== '1') {
+      await answer('Неизвестное действие')
+      return
+    }
+    const wantOneTime = rawFlag === '1'
+    let passwordChanged = false
+    let generatedPassword = ''
+    if (wantOneTime) {
+      if (!model.sharePasswordHash) {
+        if (!checkRateLimit(`share-password:${user.id}`, 30, 10 * 60 * 1000)) {
+          await answer('Слишком часто меняете пароль. Попробуйте позже.', { showAlert: true })
+          return
+        }
+        generatedPassword = generateLinkPassword()
+        await applyModelLinkPassword(model, generatedPassword, { oneTime: true })
+        passwordChanged = true
+      } else {
+        model.sharePasswordOneTime = true
+        model.updatedAt = new Date().toISOString()
+      }
+    } else {
+      model.sharePasswordOneTime = false
+      model.updatedAt = new Date().toISOString()
+    }
+    save()
+    broadcastModel(model, { kind: 'model-updated' })
+    if (passwordChanged) closeModelStreams(model.id)
+    await answer(wantOneTime ? 'Одноразовый пароль включён' : 'Одноразовый пароль выключен')
+    const built = buildPasswordNotification({
+      model,
+      password: generatedPassword || model.sharePasswordValue || '',
+      reason: wantOneTime ? 'one-time-on' : 'one-time-off',
+    })
+    await sendTelegramMessage(chatId, built.html, { replyMarkup: built.replyMarkup })
+    return
+  }
+  await answer('Неизвестное действие')
+}
+
+async function handleTelegramCallbackQuery(query) {
+  const callbackId = String(query?.id || '')
+  const from = query?.from
+  const message = query?.message
+  const chatId = String(message?.chat?.id || '')
+  const fromId = String(from?.id || '')
+  const answer = (text = '', options = {}) => answerTelegramCallback(callbackId, text, options).catch(() => {})
+  if (!query || from?.is_bot || !/^\d{5,20}$/.test(chatId) || (fromId && fromId !== chatId)
+    || (message?.chat?.type && message.chat.type !== 'private')) {
+    await answer('Недоступно', { showAlert: true })
+    return
+  }
+  if (!checkRateLimit(`telegram-callback:${chatId}`, 60, 60 * 1000)) {
+    await answer('Слишком много действий. Попробуйте позже.', { showAlert: true })
+    return
+  }
+  const user = telegramLinkedUser(chatId)
+  if (!user || user.blocked) {
+    await answer('Чат не привязан к аккаунту JewelCast. Отправьте /start с кодом из профиля.', { showAlert: true })
+    return
+  }
+  const data = String(query.data || '')
+  if (!data || data.length > 64) {
+    await answer('Неизвестное действие')
+    return
+  }
+  try {
+    await handleTelegramCallbackAction({ user, chatId, data, answer })
+  } catch (error) {
+    console.error('Telegram callback failed:', error.message)
+    await answer('Не удалось выполнить действие. Попробуйте ещё раз.', { showAlert: true })
+  }
+}
+
 async function handleTelegramUpdate(update) {
+  if (update?.callback_query) {
+    await handleTelegramCallbackQuery(update.callback_query)
+    return
+  }
   const message = update?.message
   if (!message || message.chat?.type !== 'private' || !message.from || message.from.is_bot) return
   const chatId = String(message.chat?.id || '')
@@ -1236,7 +1498,7 @@ async function handleTelegramUpdate(update) {
     save()
     await sendTelegramMessage(
       chatId,
-      '✅ <b>Telegram подключён к JewelCast</b>\nСюда будут приходить уведомления о новых правках клиентов.\nОтключить: /unlink',
+      '✅ <b>Telegram подключён к JewelCast</b>\nСюда будут приходить уведомления о новых правках и запросах 3D.\nКоманды: /mode — режим ссылок, /password — пароли ссылок, /unlink — отключить.',
     )
     if (previousChatId) {
       sendTelegramMessage(previousChatId, 'Уведомления JewelCast перенесены на другой чат.').catch(() => {})
@@ -1245,7 +1507,7 @@ async function handleTelegramUpdate(update) {
   }
 
   if (command === '/unlink' || command === '/stop') {
-    const user = db.users.find((item) => item.telegramChatId === chatId)
+    const user = telegramLinkedUser(chatId)
     if (user) {
       user.telegramChatId = null
       user.telegramLinkCode = null
@@ -1259,7 +1521,7 @@ async function handleTelegramUpdate(update) {
   }
 
   if (command === '/status') {
-    const user = db.users.find((item) => item.telegramChatId === chatId)
+    const user = telegramLinkedUser(chatId)
     await sendTelegramMessage(
       chatId,
       user
@@ -1269,9 +1531,47 @@ async function handleTelegramUpdate(update) {
     return
   }
 
+  if (command === '/mode' || command === '/models' || command === '/links') {
+    const user = telegramLinkedUser(chatId)
+    if (!user) {
+      await sendTelegramMessage(chatId, 'Чат не привязан. Откройте профиль JewelCast и нажмите «Подключить Telegram».')
+      return
+    }
+    const models = db.models
+      .filter((model) => model.ownerId === user.id && !model.deletedAt)
+      .sort((a, b) => (
+        (new Date(b.updatedAt || b.createdAt || 0).getTime() || 0)
+        - (new Date(a.updatedAt || a.createdAt || 0).getTime() || 0)
+      ))
+    const built = buildModelListMessage({ models })
+    await sendTelegramMessage(chatId, built.html, { replyMarkup: built.replyMarkup })
+    return
+  }
+
+  if (command === '/password' || command === '/passwords' || command === '/pass') {
+    const user = telegramLinkedUser(chatId)
+    if (!user) {
+      await sendTelegramMessage(chatId, 'Чат не привязан. Откройте профиль JewelCast и нажмите «Подключить Telegram».')
+      return
+    }
+    const models = db.models
+      .filter((model) => model.ownerId === user.id && !model.deletedAt && model.shareToken)
+      .sort((a, b) => (
+        (new Date(b.updatedAt || b.createdAt || 0).getTime() || 0)
+        - (new Date(a.updatedAt || a.createdAt || 0).getTime() || 0)
+      ))
+    if (!models.length) {
+      await sendTelegramMessage(chatId, 'У вас пока нет моделей со ссылкой. Создайте ссылку в кабинете JewelCast.')
+      return
+    }
+    const built = buildPasswordListMessage({ models })
+    await sendTelegramMessage(chatId, built.html, { replyMarkup: built.replyMarkup })
+    return
+  }
+
   await sendTelegramMessage(
     chatId,
-    'Команды JewelCast:\n/status — статус подключения\n/unlink — отключить уведомления\n/start <код> — привязать чат из профиля',
+    'Команды JewelCast:\n/mode — режим 3D/2D и настройки ссылок\n/password — пароли ссылок\n/status — статус подключения\n/unlink — отключить уведомления\n/start <код> — привязать чат из профиля',
   )
 }
 
@@ -1441,6 +1741,9 @@ function publicModel(model, user) {
     shareFinishedAt: model.shareFinishedAt || null,
     shareExpiresAt: model.shareExpiresAt || null,
     shareHasPassword: Boolean(model.sharePasswordHash),
+    sharePassword: user && user.id === model.ownerId ? (model.sharePasswordValue || null) : undefined,
+    sharePasswordOneTime: user && user.id === model.ownerId ? Boolean(model.sharePasswordOneTime) : undefined,
+    sharePasswordRotatedAt: user && user.id === model.ownerId ? (model.sharePasswordRotatedAt || null) : undefined,
     shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
     shareStrictMode: Boolean(model.shareStrictMode),
     strictModeRequestedAt: model.strictModeRequestedAt || null,
@@ -4032,6 +4335,9 @@ async function createModel(req, res) {
       shareExpiresAt: null,
       sharePasswordSalt: null,
       sharePasswordHash: null,
+      sharePasswordValue: null,
+      sharePasswordOneTime: false,
+      sharePasswordRotatedAt: null,
       shareDownloadsDisabled: true,
       shareStrictMode: false,
       strictModeRequestedAt: null,
@@ -4311,6 +4617,9 @@ app.post('/api/models/:id/duplicate', requireUser, async (req, res) => {
       shareExpiresAt: null,
       sharePasswordSalt: null,
       sharePasswordHash: null,
+      sharePasswordValue: null,
+      sharePasswordOneTime: false,
+      sharePasswordRotatedAt: null,
       shareDownloadsDisabled: true,
       shareStrictMode: false,
       strictModeRequestedAt: null,
@@ -4803,6 +5112,22 @@ app.delete('/api/models/:id/stones', requireUser, async (req, res) => {
   }
 })
 
+function shareSettingsResponse(model) {
+  return {
+    ok: true,
+    token: model.shareToken || null,
+    shareExpiresAt: model.shareExpiresAt || null,
+    shareHasPassword: Boolean(model.sharePasswordHash),
+    sharePassword: model.sharePasswordValue || null,
+    sharePasswordOneTime: Boolean(model.sharePasswordOneTime),
+    sharePasswordRotatedAt: model.sharePasswordRotatedAt || null,
+    shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
+    shareStrictMode: Boolean(model.shareStrictMode),
+    strictModeRequestedAt: model.strictModeRequestedAt || null,
+    viewFrames: modelViewFramesSummary(model),
+  }
+}
+
 app.post('/api/models/:id/share', requireUser, (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
@@ -4817,14 +5142,7 @@ app.post('/api/models/:id/share', requireUser, (req, res) => {
   model.updatedAt = new Date().toISOString()
   save()
   broadcastModel(model, { kind: 'model-updated' })
-  res.json({
-    token: model.shareToken,
-    shareExpiresAt: model.shareExpiresAt || null,
-    shareHasPassword: Boolean(model.sharePasswordHash),
-    shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
-    shareStrictMode: Boolean(model.shareStrictMode),
-    viewFrames: modelViewFramesSummary(model),
-  })
+  res.json(shareSettingsResponse(model))
 })
 
 app.patch('/api/models/:id/share', requireUser, async (req, res) => {
@@ -4832,10 +5150,13 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
   if (!model) return res.status(404).json({ error: 'not_found' })
   if (!model.shareToken) return res.status(400).json({ error: 'no_link', message: 'Сначала создайте ссылку' })
   const body = req.body || {}
-  const hasExpires = Object.prototype.hasOwnProperty.call(body, 'expiresAt')
-  const hasPassword = Object.prototype.hasOwnProperty.call(body, 'password')
-  const hasDownloadsDisabled = Object.prototype.hasOwnProperty.call(body, 'downloadsDisabled')
-  const hasStrictMode = Object.prototype.hasOwnProperty.call(body, 'strictMode')
+  const hasOwn = (key) => Object.prototype.hasOwnProperty.call(body, key)
+  const hasExpires = hasOwn('expiresAt')
+  const hasPassword = hasOwn('password')
+  const hasGeneratePassword = hasOwn('generatePassword')
+  const hasPasswordOneTime = hasOwn('passwordOneTime')
+  const hasDownloadsDisabled = hasOwn('downloadsDisabled')
+  const hasStrictMode = hasOwn('strictMode')
   let nextExpiresAt = model.shareExpiresAt || null
   if (hasExpires) {
     const raw = body.expiresAt
@@ -4867,13 +5188,44 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
       })
     }
   }
+  if (hasGeneratePassword && typeof body.generatePassword !== 'boolean') {
+    return res.status(400).json({ error: 'bad_request', message: 'Параметр generatePassword должен быть true или false' })
+  }
+  if (hasPasswordOneTime && typeof body.passwordOneTime !== 'boolean') {
+    return res.status(400).json({ error: 'bad_request', message: 'Параметр passwordOneTime должен быть true или false' })
+  }
+  if (hasGeneratePassword && body.generatePassword === true && hasPassword) {
+    return res.status(400).json({ error: 'bad_request', message: 'Нельзя одновременно передать пароль и generatePassword' })
+  }
+  const prevPasswordOneTime = Boolean(model.sharePasswordOneTime)
   let nextPasswordSalt = model.sharePasswordSalt || null
   let nextPasswordHash = model.sharePasswordHash || null
+  let nextPasswordValue = model.sharePasswordValue || null
+  let nextPasswordRotatedAt = model.sharePasswordRotatedAt || null
+  let nextPasswordOneTime = prevPasswordOneTime
+  let passwordTouched = false
+  let passwordGenerated = false
+  let passwordRemoved = false
+
+  const generateAndHashPassword = async () => {
+    if (!checkRateLimit(`share-password:${req.user.id}`, 30, 10 * 60 * 1000)) {
+      return { error: 'rate_limited' }
+    }
+    const password = generateLinkPassword()
+    const { salt, hash } = await hashPassword(password)
+    return { salt, hash, password }
+  }
+
   if (hasPassword) {
     const raw = body.password
     if (raw === null || raw === '') {
       nextPasswordSalt = null
       nextPasswordHash = null
+      nextPasswordValue = null
+      nextPasswordRotatedAt = null
+      nextPasswordOneTime = false
+      passwordTouched = true
+      passwordRemoved = true
     } else {
       const password = String(raw ?? '').trim()
       const validation = validateLinkPassword(password)
@@ -4884,13 +5236,56 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
       const { salt, hash } = await hashPassword(password)
       nextPasswordSalt = salt
       nextPasswordHash = hash
+      nextPasswordValue = password
+      nextPasswordRotatedAt = new Date().toISOString()
+      passwordTouched = true
+    }
+  } else if (hasGeneratePassword && body.generatePassword === true) {
+    const generated = await generateAndHashPassword()
+    if (generated.error) {
+      return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто меняете пароль ссылки. Попробуйте позже.' })
+    }
+    nextPasswordSalt = generated.salt
+    nextPasswordHash = generated.hash
+    nextPasswordValue = generated.password
+    nextPasswordRotatedAt = new Date().toISOString()
+    passwordTouched = true
+    passwordGenerated = true
+  }
+
+  if (hasPasswordOneTime) {
+    if (body.passwordOneTime) {
+      if (passwordRemoved) {
+        return res.status(400).json({ error: 'password_required', message: 'Одноразовый режим требует пароль' })
+      }
+      if (!nextPasswordHash) {
+        const generated = await generateAndHashPassword()
+        if (generated.error) {
+          return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто меняете пароль ссылки. Попробуйте позже.' })
+        }
+        nextPasswordSalt = generated.salt
+        nextPasswordHash = generated.hash
+        nextPasswordValue = generated.password
+        nextPasswordRotatedAt = new Date().toISOString()
+        passwordTouched = true
+        passwordGenerated = true
+      }
+      nextPasswordOneTime = true
+    } else {
+      nextPasswordOneTime = false
     }
   }
+  if (!nextPasswordHash) nextPasswordOneTime = false
+  const oneTimeChanged = nextPasswordOneTime !== prevPasswordOneTime
+
   // Применяем изменения только после успешной валидации всех полей
   if (hasExpires) model.shareExpiresAt = nextExpiresAt
-  if (hasPassword) {
+  if (passwordTouched || hasPasswordOneTime) {
     model.sharePasswordSalt = nextPasswordSalt
     model.sharePasswordHash = nextPasswordHash
+    model.sharePasswordValue = nextPasswordValue
+    model.sharePasswordRotatedAt = nextPasswordRotatedAt
+    model.sharePasswordOneTime = nextPasswordOneTime
   }
   if (hasDownloadsDisabled) model.shareDownloadsDisabled = nextDownloadsDisabled
   if (hasStrictMode) {
@@ -4902,18 +5297,27 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
   // Сообщаем открытым вкладкам новые условия (в т.ч. запрет скачивания), затем при смене
   // пароля/срока закрываем публичные SSE — клиенты переподключатся и проверят доступ заново
   broadcastModel(model, { kind: 'model-updated' })
-  if (hasPassword || hasExpires) {
+  if (passwordTouched || hasExpires) {
     closeModelStreams(model.id)
   }
-  res.json({
-    ok: true,
-    shareExpiresAt: model.shareExpiresAt || null,
-    shareHasPassword: Boolean(model.sharePasswordHash),
-    shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
-    shareStrictMode: Boolean(model.shareStrictMode),
-    strictModeRequestedAt: model.strictModeRequestedAt || null,
-    viewFrames: modelViewFramesSummary(model),
-  })
+  const owner = db.users.find((item) => item.id === model.ownerId)
+  if (owner && !owner.blocked) {
+    let reason = ''
+    if (passwordRemoved) reason = 'removed'
+    else if (passwordTouched) reason = passwordGenerated ? 'generated' : 'changed'
+    else if (oneTimeChanged) reason = nextPasswordOneTime ? 'one-time-on' : 'one-time-off'
+    if (reason) {
+      void notifyLinkPasswordUpdated({
+        model,
+        owner,
+        password: model.sharePasswordValue || '',
+        reason,
+      }).catch((error) => {
+        console.error('Telegram password notification failed:', error.message)
+      })
+    }
+  }
+  res.json(shareSettingsResponse(model))
 })
 
 app.post('/api/models/:id/share/revoke', requireUser, (req, res) => {
@@ -5526,11 +5930,22 @@ app.post('/api/public/:token/request-3d', async (req, res) => {
   const visitorId = sanitizeVisitorId(req.body?.visitorId || req.headers['x-visitor-id'])
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
   if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) return res.status(410).json({ error: 'deleted_for_visitor' })
-  ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
+  const previousRequestedAt = model.strictModeRequestedAt || null
+  const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
   const requestedAt = new Date().toISOString()
   model.strictModeRequestedAt = requestedAt
   addEvent(model, visitorId, 'request-3d')
   save()
+  const previousMs = new Date(previousRequestedAt || 0).getTime()
+  const repeatedRecently = Number.isFinite(previousMs) && Date.now() - previousMs < 60_000
+  if (!repeatedRecently) {
+    const owner = db.users.find((item) => item.id === model.ownerId)
+    if (owner && !owner.blocked) {
+      void notifyRequest3d({ model, owner, visitorLabel: visitor?.label }).catch((error) => {
+        console.error('Request-3d notification failed:', error.message)
+      })
+    }
+  }
   res.json({ ok: true, requestedAt })
 })
 

@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
+import http from 'node:http'
 import crypto from 'node:crypto'
 import { generateTotp } from '../server/twofactor.mjs'
 import { crc32 } from '../server/archive.mjs'
@@ -168,6 +169,53 @@ async function startServer(extraEnv = {}, existingDataDir = null) {
       } catch {
         // временная папка останется в ОС — не влияет на результат теста
       }
+    },
+  }
+}
+
+async function startTelegramMockApi() {
+  const requests = []
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      let body = null
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      } catch {
+        body = null
+      }
+      const method = String(req.url || '').split('/').pop()
+      requests.push({ method, url: req.url, body })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      if (method === 'getMe') {
+        res.end(JSON.stringify({ ok: true, result: { id: 1, is_bot: true, username: 'jc_test_bot' } }))
+      } else if (method === 'answerCallbackQuery') {
+        res.end(JSON.stringify({ ok: true, result: true }))
+      } else {
+        res.end(JSON.stringify({ ok: true, result: { message_id: requests.length } }))
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    requests,
+    async waitFor(predicate, { from = 0, timeoutMs = 3000 } = {}) {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        const found = requests.slice(from).find(predicate)
+        if (found) return found
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      return null
+    },
+    close() {
+      return new Promise((resolve) => {
+        server.closeAllConnections?.()
+        server.close(resolve)
+      })
     },
   }
 }
@@ -2587,4 +2635,320 @@ test('existing unverified owner account is approved once by startup migration', 
   // Флаг миграции сохраняется, чтобы при следующих запусках не подтверждать новых владельцев автоматически
   const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'db.json'), 'utf8'))
   assert.equal(state.securityMigration?.ownerVerificationDone, true)
+})
+
+test('telegram control, request-3d notification and one-time link password rotation', async (t) => {
+  const telegram = await startTelegramMockApi()
+  const server = await startServer({
+    TELEGRAM_BOT_TOKEN: '123:test',
+    TELEGRAM_API_BASE: telegram.baseUrl,
+    TELEGRAM_AUTO_WEBHOOK: 'false',
+    APP_URL: 'https://jewelcast.test',
+  })
+  t.after(async () => {
+    await server.stop()
+    await telegram.close()
+  })
+  const { base } = server
+  const owner = createClient(base)
+  const email = 'telegram-owner@example.test'
+  const register = await owner.request('/api/auth/register', {
+    method: 'POST',
+    json: { email, name: 'Telegram Owner', password: 'owner-pass-123' },
+  })
+  assert.equal(register.status, 200)
+  await verifyEmailFor(server, owner, email)
+
+  const linkStart = await owner.request('/api/me/telegram/link', { method: 'POST' })
+  assert.equal(linkStart.status, 200)
+  const chatId = 900123456
+  const webhookSecret = crypto.createHmac('sha256', '123:test')
+    .update('jewelcast-telegram-webhook')
+    .digest('hex')
+  const sendTelegramUpdate = async (update) => {
+    const response = await rawFetch(`${base}/api/telegram/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-telegram-bot-api-secret-token': webhookSecret },
+      body: JSON.stringify(update),
+    })
+    assert.equal(response.status, 200)
+    await response.arrayBuffer()
+  }
+  await sendTelegramUpdate({
+    update_id: 1,
+    message: {
+      message_id: 10,
+      chat: { id: chatId, type: 'private' },
+      from: { id: chatId, is_bot: false, first_name: 'Owner' },
+      text: `/start ${linkStart.data.code}`,
+    },
+  })
+  const linked = await owner.request('/api/me/telegram')
+  assert.equal(linked.status, 200)
+  assert.equal(linked.data.linked, true)
+
+  const upload = await owner.request('/api/models', {
+    method: 'POST',
+    json: {
+      name: 'Одноразовое кольцо',
+      fileName: 'otp-ring.stl',
+      dataBase64: tinyBinaryStl().toString('base64'),
+    },
+  })
+  assert.equal(upload.status, 200)
+  const modelId = upload.data.model.id
+  const share = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
+  assert.equal(share.status, 200)
+  const token = share.data.token
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZBQAAAABJRU5ErkJggg=='
+  const frames = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(8).fill(png), width: 480, height: 360 },
+  })
+  assert.equal(frames.status, 200)
+
+  const pfetch = (pathname, { method = 'GET', headers = {}, body } = {}) => rawFetch(`${base}${pathname}`, {
+    method,
+    headers: {
+      'sec-fetch-site': 'same-origin',
+      'x-visitor-id': 'otp-visitor-0001',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...headers,
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+
+  const beforeProtect = telegram.requests.length
+  const protect = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { strictMode: true, password: 'One-Time-Pass-9', passwordOneTime: true },
+  })
+  assert.equal(protect.status, 200)
+  assert.equal(protect.data.shareStrictMode, true)
+  assert.equal(protect.data.shareHasPassword, true)
+  assert.equal(protect.data.sharePassword, 'One-Time-Pass-9')
+  assert.equal(protect.data.sharePasswordOneTime, true)
+  assert.match(protect.data.sharePasswordRotatedAt || '', /^\d{4}-\d{2}-\d{2}T/)
+  const notifiedPassword = await telegram.waitFor(
+    (request) => request.method === 'sendMessage' && String(request.body?.text || '').includes('One-Time-Pass-9'),
+    { from: beforeProtect },
+  )
+  assert.ok(notifiedPassword, 'password change is delivered to Telegram with the password')
+  assert.ok(JSON.stringify(notifiedPassword.body.reply_markup).includes(`pw:new:${modelId}`))
+
+  const ownerModel = await owner.request(`/api/models/${modelId}`)
+  assert.equal(ownerModel.data.model.sharePassword, 'One-Time-Pass-9')
+  assert.equal(ownerModel.data.model.sharePasswordOneTime, true)
+  const metaNoPwd = await pfetch(`/api/public/${token}`)
+  assert.equal(metaNoPwd.status, 401)
+  assert.equal((await metaNoPwd.json()).error, 'password_required')
+  const wrongPwd = await pfetch(`/api/public/${token}`, { headers: { 'x-link-password': 'Wrong-Pass-9' } })
+  assert.equal(wrongPwd.status, 401)
+  assert.equal((await wrongPwd.json()).error, 'bad_password')
+
+  const unlock1Before = telegram.requests.length
+  const unlock1 = await pfetch(`/api/public/${token}`, { headers: { 'x-link-password': 'One-Time-Pass-9' } })
+  assert.equal(unlock1.status, 200)
+  const meta1 = await unlock1.json()
+  assert.equal(meta1.strictMode, true)
+  assert.equal(meta1.model.name, 'Одноразовое кольцо')
+  assert.equal(meta1.model.sharePassword, undefined)
+  assert.equal(meta1.viewerToken, undefined)
+  const unlockCookie1 = unlock1.headers.getSetCookie().find((raw) => raw.startsWith('jcu_'))?.split(';')[0] || ''
+  assert.ok(unlockCookie1.includes('='))
+
+  const stalePassword = await pfetch(`/api/public/${token}`, { headers: { 'x-link-password': 'One-Time-Pass-9' } })
+  assert.equal(stalePassword.status, 401)
+  assert.equal((await stalePassword.json()).error, 'bad_password')
+  const afterRotate = await owner.request(`/api/models/${modelId}`)
+  const rotatedPassword = afterRotate.data.model.sharePassword
+  assert.ok(rotatedPassword)
+  assert.notEqual(rotatedPassword, 'One-Time-Pass-9')
+  assert.equal(afterRotate.data.model.sharePasswordOneTime, true)
+  const rotatedNotice = await telegram.waitFor(
+    (request) => request.method === 'sendMessage'
+      && String(request.body?.text || '').includes('Одноразовый пароль использован')
+      && String(request.body?.text || '').includes(rotatedPassword),
+    { from: unlock1Before },
+  )
+  assert.ok(rotatedNotice, 'one-time rotation password is delivered to Telegram')
+
+  const metaByCookie = await pfetch(`/api/public/${token}`, { headers: { Cookie: unlockCookie1 } })
+  assert.equal(metaByCookie.status, 200)
+  const cookieMeta = await metaByCookie.json()
+  assert.equal(cookieMeta.strictMode, true)
+  assert.equal(cookieMeta.model.name, 'Одноразовое кольцо')
+
+  const unlock2 = await pfetch(`/api/public/${token}`, { headers: { 'x-link-password': rotatedPassword } })
+  assert.equal(unlock2.status, 200)
+  const unlockCookie2 = unlock2.headers.getSetCookie().find((raw) => raw.startsWith('jcu_'))?.split(';')[0] || ''
+  assert.ok(unlockCookie2.includes('='))
+  const staleCookie = await pfetch(`/api/public/${token}`, { headers: { Cookie: unlockCookie1 } })
+  assert.equal(staleCookie.status, 401)
+  assert.equal((await staleCookie.json()).error, 'password_required')
+  const afterRotate2 = await owner.request(`/api/models/${modelId}`)
+  const rotatedPassword2 = afterRotate2.data.model.sharePassword
+  assert.notEqual(rotatedPassword2, rotatedPassword)
+
+  const requestBefore = telegram.requests.length
+  const request3d = await pfetch(`/api/public/${token}/request-3d`, {
+    method: 'POST',
+    headers: { Cookie: unlockCookie2 },
+    body: { visitorId: 'otp-visitor-0001' },
+  })
+  assert.equal(request3d.status, 200)
+  const requestNotice = await telegram.waitFor(
+    (request) => request.method === 'sendMessage' && String(request.body?.text || '').includes('Клиент просит 3D-правки'),
+    { from: requestBefore },
+  )
+  assert.ok(requestNotice, 'request-3d notification is sent to Telegram')
+  assert.ok(String(requestNotice.body.text).includes('Одноразовое кольцо'))
+  assert.ok(JSON.stringify(requestNotice.body.reply_markup).includes(`mode:off:${modelId}`))
+  assert.ok(JSON.stringify(requestNotice.body.reply_markup).includes(`pw:show:${modelId}`))
+
+  const callbackBefore = telegram.requests.length
+  await sendTelegramUpdate({
+    update_id: 2,
+    callback_query: {
+      id: 'cb-mode-3d',
+      from: { id: chatId, is_bot: false, first_name: 'Owner' },
+      message: { message_id: 11, chat: { id: chatId, type: 'private' } },
+      data: `mode:off:${modelId}`,
+    },
+  })
+  const callbackAnswer = await telegram.waitFor(
+    (request) => request.method === 'answerCallbackQuery' && request.body?.callback_query_id === 'cb-mode-3d',
+    { from: callbackBefore },
+  )
+  assert.ok(callbackAnswer)
+  assert.match(String(callbackAnswer.body.text), /3D/)
+  const settingsAfterToggle = await telegram.waitFor(
+    (request) => request.method === 'sendMessage'
+      && String(request.body?.text || '').includes('Настройки ссылки JewelCast')
+      && String(request.body?.text || '').includes('интерактивный 3D'),
+    { from: callbackBefore },
+  )
+  assert.ok(settingsAfterToggle)
+  const afterMode = await owner.request(`/api/models/${modelId}`)
+  assert.equal(afterMode.data.model.shareStrictMode, false)
+  assert.equal(afterMode.data.model.strictModeRequestedAt, null)
+  const interactiveMeta = await pfetch(`/api/public/${token}`, { headers: { Cookie: unlockCookie2 } })
+  assert.equal(interactiveMeta.status, 200)
+  const interactiveBody = await interactiveMeta.json()
+  assert.equal(interactiveBody.strictMode, undefined)
+  assert.equal(Boolean(interactiveBody.viewerToken), true)
+  assert.equal(interactiveBody.model.fileUrl, `/api/public/${token}/model`)
+
+  const commentBefore = telegram.requests.length
+  const comment = await pfetch(`/api/public/${token}/comments`, {
+    method: 'POST',
+    headers: { Cookie: unlockCookie2 },
+    body: { visitorId: 'otp-visitor-0001', point: { x: 1, y: 2, z: 3 }, text: 'Поправьте камень', partId: 'assembly' },
+  })
+  assert.equal(comment.status, 200)
+  const commentNotice = await telegram.waitFor(
+    (request) => request.method === 'sendMessage' && String(request.body?.text || '').includes('Новая правка в JewelCast'),
+    { from: commentBefore },
+  )
+  assert.ok(commentNotice, 'new client edit is delivered to Telegram')
+  const commentMarkup = JSON.stringify(commentNotice.body.reply_markup)
+  assert.ok(commentMarkup.includes(`mode:on:${modelId}`))
+  assert.ok(commentMarkup.includes(`pw:show:${modelId}`))
+
+  const modeBefore = telegram.requests.length
+  await sendTelegramUpdate({
+    update_id: 3,
+    message: { message_id: 12, chat: { id: chatId, type: 'private' }, from: { id: chatId, is_bot: false }, text: '/mode' },
+  })
+  const modeList = await telegram.waitFor(
+    (request) => request.method === 'sendMessage' && String(request.body?.text || '').includes('Режим 3D / 2D'),
+    { from: modeBefore },
+  )
+  assert.ok(modeList)
+  assert.ok(JSON.stringify(modeList.body.reply_markup).includes(`info:${modelId}`))
+  const passwordBefore = telegram.requests.length
+  await sendTelegramUpdate({
+    update_id: 4,
+    message: { message_id: 13, chat: { id: chatId, type: 'private' }, from: { id: chatId, is_bot: false }, text: '/password' },
+  })
+  const passwordList = await telegram.waitFor(
+    (request) => request.method === 'sendMessage'
+      && String(request.body?.text || '').includes('Пароли ссылок')
+      && String(request.body?.text || '').includes(rotatedPassword2),
+    { from: passwordBefore },
+  )
+  assert.ok(passwordList)
+  assert.ok(JSON.stringify(passwordList.body.reply_markup).includes(`info:${modelId}`))
+
+  const newPassBefore = telegram.requests.length
+  await sendTelegramUpdate({
+    update_id: 5,
+    callback_query: {
+      id: 'cb-new-password',
+      from: { id: chatId, is_bot: false },
+      message: { message_id: 14, chat: { id: chatId, type: 'private' } },
+      data: `pw:new:${modelId}`,
+    },
+  })
+  const newPassNotice = await telegram.waitFor(
+    (request) => request.method === 'sendMessage'
+      && String(request.body?.text || '').includes('Новый пароль ссылки')
+      && String(request.body?.text || '').includes('Пароль:'),
+    { from: newPassBefore },
+  )
+  assert.ok(newPassNotice)
+  const afterTelegramNew = await owner.request(`/api/models/${modelId}`)
+  const thirdPassword = afterTelegramNew.data.model.sharePassword
+  assert.ok(thirdPassword)
+  assert.notEqual(thirdPassword, rotatedPassword2)
+  assert.ok(String(newPassNotice.body.text).includes(thirdPassword))
+
+  await sendTelegramUpdate({
+    update_id: 6,
+    callback_query: {
+      id: 'cb-mode-2d',
+      from: { id: chatId, is_bot: false },
+      message: { message_id: 15, chat: { id: chatId, type: 'private' } },
+      data: `mode:on:${modelId}`,
+    },
+  })
+  const afterStrictAgain = await owner.request(`/api/models/${modelId}`)
+  assert.equal(afterStrictAgain.data.model.shareStrictMode, true)
+
+  const staticSet = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { passwordOneTime: false, password: 'Static-Pass-77' },
+  })
+  assert.equal(staticSet.status, 200)
+  assert.equal(staticSet.data.sharePassword, 'Static-Pass-77')
+  assert.equal(staticSet.data.sharePasswordOneTime, false)
+  const staticUnlock1 = await pfetch(`/api/public/${token}`, { headers: { 'x-link-password': 'Static-Pass-77' } })
+  assert.equal(staticUnlock1.status, 200)
+  await staticUnlock1.arrayBuffer()
+  const staticUnlock2 = await pfetch(`/api/public/${token}`, { headers: { 'x-link-password': 'Static-Pass-77' } })
+  assert.equal(staticUnlock2.status, 200)
+  await staticUnlock2.arrayBuffer()
+  const afterStatic = await owner.request(`/api/models/${modelId}`)
+  assert.equal(afterStatic.data.model.sharePassword, 'Static-Pass-77')
+
+  const removed = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { password: null },
+  })
+  assert.equal(removed.status, 200)
+  assert.equal(removed.data.shareHasPassword, false)
+  assert.equal(removed.data.sharePasswordOneTime, false)
+  const autoOneTime = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { passwordOneTime: true },
+  })
+  assert.equal(autoOneTime.status, 200)
+  assert.equal(autoOneTime.data.shareHasPassword, true)
+  assert.equal(autoOneTime.data.sharePasswordOneTime, true)
+  assert.ok(autoOneTime.data.sharePassword)
+  const conflict = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { password: 'Another-Pass-8', generatePassword: true },
+  })
+  assert.equal(conflict.status, 400)
 })
