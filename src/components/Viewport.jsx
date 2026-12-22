@@ -245,6 +245,7 @@ function StudioEnvironment() {
 }
 
 const DIAMOND_DENSITY = 3.52
+const CARATS_PER_GRAM = 5
 
 function WeightBadge() {
   const modelStats = useStore((s) => s.modelStats)
@@ -253,14 +254,18 @@ function WeightBadge() {
   const stonesVolume = useStore((s) => s.stonesVolume)
   const material = materials.find((item) => item.id === activeMaterialId) || materials[0]
   const metalWeight = modelStats ? calculateWeight(Number(modelStats.volume) || 0, Number(material?.density) || 10.4) : null
-  const stonesWeight = Number.isFinite(stonesVolume) && stonesVolume > 0
-    ? calculateWeight(stonesVolume, DIAMOND_DENSITY)
+  const stonesCarats = Number.isFinite(stonesVolume) && stonesVolume > 0
+    ? calculateWeight(stonesVolume, DIAMOND_DENSITY) * CARATS_PER_GRAM
     : null
 
   return (
     <div
-      className="brand-glass pointer-events-none absolute top-3 right-3 z-10 rounded-xl border border-border bg-panel/95 px-2.5 py-1.5 shadow-xl"
-      title="Вес металла по выбранному сплаву. Вес вставок — оценка по объёму STL камней при плотности алмаза 3,52 г/см³."
+      className="brand-glass pointer-events-none absolute z-10 rounded-xl border border-border bg-panel/95 px-2.5 py-1.5 shadow-xl"
+      style={{
+        top: 'max(4px, env(safe-area-inset-top, 0px))',
+        right: 'max(8px, env(safe-area-inset-right, 0px))',
+      }}
+      title="Вес металла по выбранному сплаву. Вставки — оценка по объёму STL камней при плотности алмаза 3,52 г/см³, пересчёт в караты (1 г = 5 ct)."
     >
       <div className="flex items-center justify-between gap-3 leading-tight">
         <span className="text-[10px] uppercase tracking-wider text-muted">Металл</span>
@@ -271,7 +276,7 @@ function WeightBadge() {
       <div className="mt-0.5 flex items-center justify-between gap-3 leading-tight">
         <span className="text-[10px] uppercase tracking-wider text-muted">Вставки</span>
         <span className="text-xs font-medium text-silver tabular-nums whitespace-nowrap">
-          {stonesWeight != null ? `≈ ${stonesWeight.toFixed(2)} г` : '—'}
+          {stonesCarats != null ? `≈ ${stonesCarats.toFixed(2)} ct` : '—'}
         </span>
       </div>
     </div>
@@ -432,7 +437,7 @@ function Viewport({
         <OrbitControls makeDefault />
         <gridHelper args={[200, 40, '#2A2A33', '#1C1C22']} position={[0, -20, 0]} />
 
-        <GizmoHelper alignment="top-right" margin={[80, 150]}>
+        <GizmoHelper alignment="top-right" margin={[80, 118]}>
           <GizmoViewport axisColors={['#C0C5CE', '#C0C5CE', '#C0C5CE']} labelColor="#0E0E11" axisHeadScale={0.8} />
         </GizmoHelper>
       </Canvas>
