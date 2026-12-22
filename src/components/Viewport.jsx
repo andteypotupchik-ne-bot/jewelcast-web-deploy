@@ -432,7 +432,7 @@ function Viewport({
         <OrbitControls makeDefault />
         <gridHelper args={[200, 40, '#2A2A33', '#1C1C22']} position={[0, -20, 0]} />
 
-        <GizmoHelper alignment="top-right" margin={[80, 80]}>
+        <GizmoHelper alignment="top-right" margin={[80, 150]}>
           <GizmoViewport axisColors={['#C0C5CE', '#C0C5CE', '#C0C5CE']} labelColor="#0E0E11" axisHeadScale={0.8} />
         </GizmoHelper>
       </Canvas>
