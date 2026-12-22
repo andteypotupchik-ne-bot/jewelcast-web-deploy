@@ -3133,6 +3133,9 @@ app.get('/api/public/:token', async (req, res) => {
   if (!checkRateLimit(`public-meta:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
+  if (!isSameOriginBrowserRequest(req)) {
+    return res.status(403).json({ error: 'browser_context_required', message: 'Откройте ссылку в браузере' })
+  }
   const preview = Boolean(getPreviewToken(req.params.token))
   const portfolioView = isPortfolioToken(req.params.token)
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''

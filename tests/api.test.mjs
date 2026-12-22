@@ -15,6 +15,17 @@ function decodePreviewResponse(bytes, viewerToken) {
 }
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const rawFetch = globalThis.fetch
+
+// Тесты браузерных публичных эндпоинтов по умолчанию шлют браузерные заголовки;
+// для проверки запрета прямых запросов используется rawFetch.
+async function fetch(url, options = {}) {
+  const href = typeof url === 'string' ? url : String(url?.url || url)
+  if (!href.includes('/api/public/')) return rawFetch(url, options)
+  const headers = new Headers(options.headers || {})
+  if (!headers.has('sec-fetch-site')) headers.set('sec-fetch-site', 'same-origin')
+  return rawFetch(url, { ...options, headers })
+}
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -684,7 +695,9 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     const noViewerToken = await fetch(`${base}/api/public/${shareToken}/model`, { headers: { 'x-visitor-id': VISITOR_A } })
     assert.equal(noViewerToken.status, 403)
     assert.equal((await noViewerToken.json()).error, 'viewer_session_required')
-    const headlessViewer = await fetch(`${base}/api/public/${shareToken}/model`, {
+    const headlessMeta = await rawFetch(`${base}/api/public/${shareToken}`, { headers: { 'x-visitor-id': VISITOR_A } })
+    assert.equal(headlessMeta.status, 403)
+    const headlessViewer = await rawFetch(`${base}/api/public/${shareToken}/model`, {
       headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.viewerToken },
     })
     assert.equal(headlessViewer.status, 403)

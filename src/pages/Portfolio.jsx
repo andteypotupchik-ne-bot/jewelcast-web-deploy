@@ -8,7 +8,7 @@ import UploadModal from '../components/UploadModal'
 import ProfileModal from '../components/ProfileModal'
 import ConfirmDialog from '../components/ui/ConfirmDialog'
 import {
-  CubeIcon, LinkIcon, UserIcon, UploadIcon, PlusIcon, TrashIcon, EyeIcon, ShieldIcon,
+  CubeIcon, LinkIcon, UserIcon, UploadIcon, PlusIcon, TrashIcon, EyeIcon, ShieldIcon, CopyIcon, CheckIcon,
 } from '../components/ui/icons'
 
 function worksLabel(count) {
@@ -37,6 +37,23 @@ export default function Portfolio() {
   const [manageError, setManageError] = useState('')
   const [manageNotice, setManageNotice] = useState('')
   const [removeTarget, setRemoveTarget] = useState(null)
+  const [copiedLink, setCopiedLink] = useState(false)
+
+  const copyPortfolioLink = async () => {
+    const url = window.location.href
+    try {
+      await navigator.clipboard.writeText(url)
+    } catch {
+      const input = document.createElement('input')
+      input.value = url
+      document.body.appendChild(input)
+      input.select()
+      try { document.execCommand('copy') } catch { /* noop */ }
+      input.remove()
+    }
+    setCopiedLink(true)
+    setTimeout(() => setCopiedLink(false), 2200)
+  }
 
   const refetch = useCallback(async () => {
     try {
@@ -112,8 +129,9 @@ export default function Portfolio() {
         </header>
 
         {state.loading && (
-          <div className="min-h-[50vh] flex items-center justify-center text-muted">
+          <div className="min-h-[50vh] flex flex-col items-center justify-center gap-3 text-muted">
             <Spinner className="w-6 h-6" />
+            <span className="text-xs">Загружаем портфолио…</span>
           </div>
         )}
 
@@ -131,37 +149,52 @@ export default function Portfolio() {
           <>
             {isOwner && (
               <section className="brand-glass relative mt-6 rounded-2xl border border-silver/20 p-4 md:p-5">
-                <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-                  <div className="flex items-start gap-3 min-w-0">
-                    <span className="w-10 h-10 rounded-xl border border-silver/30 bg-silver/10 text-silver flex items-center justify-center shrink-0">
-                      <ShieldIcon className="w-5 h-5" />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold text-white">Это ваше публичное портфолио</div>
-                      <p className="text-[11px] md:text-xs text-muted leading-relaxed mt-1 max-w-2xl">
-                        Модели в портфолио гости могут только смотреть — скачивание STL и техкарты для них отключено.
-                        Новые работы можно загрузить прямо сюда, они сразу появятся на странице.
-                      </p>
+                <div className="flex flex-col gap-4">
+                  <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <span className="w-10 h-10 rounded-xl border border-silver/30 bg-silver/10 text-silver flex items-center justify-center shrink-0">
+                        <ShieldIcon className="w-5 h-5" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-white">Это ваше публичное портфолио</div>
+                        <p className="text-[11px] md:text-xs text-muted leading-relaxed mt-1 max-w-2xl">
+                          Гости видят работы только в 3D: скачивание STL и техкарты отключено. Новые модели,
+                          загруженные здесь, сразу появляются на этой странице.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-col xs:flex-row gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={copyPortfolioLink}
+                        className="h-11 px-4 rounded-xl border border-border text-xs font-semibold text-silver hover:border-silver/50 transition inline-flex items-center justify-center gap-2"
+                      >
+                        {copiedLink ? <CheckIcon className="w-4 h-4 text-emerald-300" /> : <CopyIcon className="w-4 h-4" />}
+                        {copiedLink ? 'Ссылка скопирована' : 'Скопировать ссылку'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setProfileOpen(true)}
+                        className="h-11 px-4 rounded-xl border border-border text-xs font-semibold text-silver hover:border-silver/50 transition inline-flex items-center justify-center gap-2"
+                      >
+                        <LinkIcon className="w-4 h-4" />
+                        Редактировать портфолио
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setUploadOpen(true)}
+                        className="h-11 px-4 rounded-xl bg-silver text-bg text-xs font-semibold hover:opacity-90 transition inline-flex items-center justify-center gap-2"
+                      >
+                        <UploadIcon className="w-4 h-4" />
+                        Загрузить модель
+                      </button>
                     </div>
                   </div>
-                  <div className="flex flex-col xs:flex-row gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setProfileOpen(true)}
-                      className="h-11 px-4 rounded-xl border border-border text-xs font-semibold text-silver hover:border-silver/50 transition inline-flex items-center justify-center gap-2"
-                    >
-                      <LinkIcon className="w-4 h-4" />
-                      Редактировать портфолио
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setUploadOpen(true)}
-                      className="h-11 px-4 rounded-xl bg-silver text-bg text-xs font-semibold hover:opacity-90 transition inline-flex items-center justify-center gap-2"
-                    >
-                      <UploadIcon className="w-4 h-4" />
-                      Загрузить модель
-                    </button>
-                  </div>
+                  {!designer?.portfolio && (
+                    <div className="text-[11px] text-muted bg-bg/40 border border-border/70 rounded-xl px-3.5 py-2.5 leading-relaxed">
+                      В портфолио пока нет описания — нажмите «Редактировать портфолио», чтобы добавить текст о себе и ссылки на соцсети или фриланс-профили.
+                    </div>
+                  )}
                 </div>
               </section>
             )}
@@ -222,11 +255,24 @@ export default function Portfolio() {
                 <div>
                   <h2 className="text-lg md:text-xl font-bold text-white">Работы</h2>
                   <div className="text-xs text-muted mt-1">
-                    Модели в портфолио · только просмотр, без скачивания
+                    {isOwner ? 'Так портфолио видят гости · только 3D-просмотр' : 'Нажмите на работу, чтобы открыть 3D-просмотр'}
                   </div>
                 </div>
-                <div className="text-xs text-muted">{worksLabel(models.length)}</div>
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-border bg-panel/60 px-3 py-1.5 text-xs text-muted">
+                  <CubeIcon className="w-3.5 h-3.5" />
+                  {worksLabel(models.length)}
+                </div>
               </div>
+
+              {models.length > 0 && (
+                <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-border bg-panel/50 px-3.5 py-3 text-[11px] md:text-xs text-muted leading-relaxed">
+                  <EyeIcon className="w-4 h-4 text-silver shrink-0 mt-0.5" />
+                  <span>
+                    Модели открываются в интерактивном 3D: их можно вращать, приближать и осматривать со всех сторон.
+                    Скачивание STL и техкарты в портфолио отключено.
+                  </span>
+                </div>
+              )}
 
               {models.length === 0 ? (
                 isOwner ? (
@@ -248,38 +294,61 @@ export default function Portfolio() {
                     </button>
                   </div>
                 ) : (
-                  <div className="mt-6 border border-dashed border-border rounded-2xl py-16 px-6 text-center text-sm text-muted">
-                    Дизайнер ещё не добавил работы в портфолио.
+                  <div className="mt-6 border border-dashed border-border rounded-2xl py-16 px-6 text-center">
+                    <div className="text-sm font-semibold text-white">Работ пока нет</div>
+                    <div className="text-xs text-muted mt-1.5">Дизайнер ещё не добавил модели в портфолио — загляните позже.</div>
                   </div>
                 )
               ) : (
                 <div className="mt-5 grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {models.map((model) => (
-                    <article key={model.id} className="brand-card bg-panel border border-border rounded-2xl overflow-hidden flex flex-col">
-                      <div className="relative h-44 bg-gradient-to-br from-panelLight to-bg flex items-center justify-center overflow-hidden">
-                        {model.thumbnail ? (
-                          <img src={model.thumbnail} alt={model.name} loading="lazy" decoding="async" className="w-full h-full object-contain p-3" />
-                        ) : (
-                          <CubeIcon className="w-14 h-14 text-border" />
-                        )}
-                        <span className="absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 rounded-full border border-border bg-bg/75 backdrop-blur px-2.5 py-1 text-[10px] text-muted">
-                          <EyeIcon className="w-3 h-3" />
-                          только просмотр
-                        </span>
-                      </div>
+                  {models.map((model) => {
+                    const viewUrl = model.portfolioToken ? `/v/${model.portfolioToken}` : null
+                    return (
+                    <article key={model.id} className="brand-card group bg-panel border border-border rounded-2xl overflow-hidden flex flex-col">
+                      {viewUrl ? (
+                        <Link to={viewUrl} aria-label={`Открыть 3D-модель ${model.name}`} className="relative h-44 bg-gradient-to-br from-panelLight to-bg flex items-center justify-center overflow-hidden">
+                          {model.thumbnail ? (
+                            <img src={model.thumbnail} alt={model.name} loading="lazy" decoding="async" className="w-full h-full object-contain p-3 transition-transform duration-300 group-hover:scale-[1.03]" />
+                          ) : (
+                            <CubeIcon className="w-14 h-14 text-border" />
+                          )}
+                          <span className="absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 rounded-full border border-border bg-bg/80 px-2.5 py-1 text-[10px] text-silver">
+                            <EyeIcon className="w-3 h-3" />
+                            3D · только просмотр
+                          </span>
+                          <span className="absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-bg/85 to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
+                          <span className="absolute bottom-2.5 right-2.5 h-8 px-2.5 rounded-lg bg-silver text-bg text-[10px] font-semibold items-center gap-1.5 hidden group-hover:inline-flex">
+                            <EyeIcon className="w-3 h-3" /> Открыть 3D
+                          </span>
+                        </Link>
+                      ) : (
+                        <div className="relative h-44 bg-gradient-to-br from-panelLight to-bg flex items-center justify-center overflow-hidden">
+                          {model.thumbnail ? (
+                            <img src={model.thumbnail} alt={model.name} loading="lazy" decoding="async" className="w-full h-full object-contain p-3" />
+                          ) : (
+                            <CubeIcon className="w-14 h-14 text-border" />
+                          )}
+                        </div>
+                      )}
                       <div className="p-4 flex flex-col flex-1">
-                        <h3 className="text-sm font-semibold text-white truncate" title={model.name}>{model.name}</h3>
+                        {viewUrl ? (
+                          <Link to={viewUrl} className="text-sm font-semibold text-white truncate hover:text-silver transition-colors" title={model.name}>
+                            {model.name}
+                          </Link>
+                        ) : (
+                          <h3 className="text-sm font-semibold text-white truncate" title={model.name}>{model.name}</h3>
+                        )}
                         <div className="text-[11px] text-muted mt-1">
                           {formatDate(model.createdAt)} · {formatBytes(model.size)}
                         </div>
                         <div className="mt-3 flex items-center gap-2">
-                          {model.portfolioToken ? (
+                          {viewUrl ? (
                             <Link
-                              to={`/v/${model.portfolioToken}`}
+                              to={viewUrl}
                               className="flex-1 h-11 desktop:h-10 rounded-lg bg-silver text-bg text-xs font-semibold inline-flex items-center justify-center gap-2 hover:opacity-90 transition-opacity"
                             >
                               <EyeIcon className="w-4 h-4" />
-                              Смотреть модель
+                              Смотреть в 3D
                             </Link>
                           ) : (
                             <span className="flex-1 h-11 desktop:h-10 rounded-lg border border-border text-muted text-xs inline-flex items-center justify-center">
@@ -296,24 +365,25 @@ export default function Portfolio() {
                           <div className="mt-3 pt-3 border-t border-border/70 grid grid-cols-2 gap-2">
                             <Link
                               to={`/model/${model.id}`}
-                              className="h-11 desktop:h-9 rounded-lg border border-border text-xs desktop:text-[11px] font-medium text-silver hover:border-silver/50 transition inline-flex items-center justify-center"
+                              className="h-11 desktop:h-9 rounded-lg border border-border text-xs desktop:text-[11px] font-medium text-silver hover:border-silver/50 transition inline-flex items-center justify-center text-center px-2"
                             >
-                              В кабинете
+                              Открыть в кабинете
                             </Link>
                             <button
                               type="button"
                               onClick={() => setRemoveTarget(model)}
                               disabled={manageBusy === model.id}
-                              className="h-11 desktop:h-9 rounded-lg border border-danger/30 text-xs desktop:text-[11px] font-medium text-danger hover:bg-danger/10 transition inline-flex items-center justify-center gap-1.5 disabled:opacity-40"
+                              className="h-11 desktop:h-9 rounded-lg border border-danger/30 text-xs desktop:text-[11px] font-medium text-danger hover:bg-danger/10 transition inline-flex items-center justify-center gap-1.5 px-2 disabled:opacity-40"
                             >
                               {manageBusy === model.id ? <Spinner className="w-3.5 h-3.5" /> : <TrashIcon className="w-3.5 h-3.5" />}
-                              Убрать
+                              Скрыть из портфолио
                             </button>
                           </div>
                         )}
                       </div>
                     </article>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
             </section>
