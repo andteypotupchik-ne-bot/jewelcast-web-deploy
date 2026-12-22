@@ -20,19 +20,20 @@ function prune(now = Date.now()) {
   }
 }
 
-export function createViewerSession({ modelId, accessToken, visitorId = '' }) {
+export function createViewerSession({ modelId, accessToken, visitorId = '', kind = 'model' }) {
   prune()
   const viewerToken = crypto.randomBytes(24).toString('hex')
   viewSessions.set(viewerToken, {
     modelId: String(modelId || ''),
     accessTokenHash: digest(accessToken).toString('hex'),
     visitorId: String(visitorId || ''),
+    kind: kind === 'stones' ? 'stones' : 'model',
     expiresAt: Date.now() + VIEW_SESSION_TTL_MS,
   })
   return viewerToken
 }
 
-export function verifyViewerSession(viewerToken, { modelId, accessToken, visitorId = '' }) {
+export function verifyViewerSession(viewerToken, { modelId, accessToken, visitorId = '', kind = 'model', consume = false }) {
   if (typeof viewerToken !== 'string' || !/^[a-f0-9]{48}$/.test(viewerToken)) return false
   const item = viewSessions.get(viewerToken)
   if (!item) return false
@@ -41,10 +42,15 @@ export function verifyViewerSession(viewerToken, { modelId, accessToken, visitor
     return false
   }
   if (item.modelId !== String(modelId || '')) return false
+  if (item.kind !== (kind === 'stones' ? 'stones' : 'model')) return false
   if (item.visitorId && item.visitorId !== String(visitorId || '')) return false
   const expected = Buffer.from(item.accessTokenHash, 'hex')
   const actual = digest(accessToken)
-  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual)
+  const ok = expected.length === actual.length && crypto.timingSafeEqual(expected, actual)
+  // Viewer-токен одноразовый: после выдачи геометрии он сразу погашается,
+  // чтобы его нельзя было переиспользовать для повторного скачивания.
+  if (ok && consume) viewSessions.delete(viewerToken)
+  return ok
 }
 
 export function createPreviewMaskStream(viewerToken) {

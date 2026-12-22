@@ -114,6 +114,8 @@ export default function PublicViewer() {
   const [focusMode, setFocusMode] = useState(false)
   const focusHistoryRef = useRef(false)
   const viewerTokenRef = useRef('')
+  const stonesTokenRef = useRef('')
+  const tokenUsedRef = useRef({ model: false, stones: false })
   const [showGestureHint, setShowGestureHint] = useState(false)
   const [download, setDownload] = useState({ open: false, kind: 'model' })
   const [downloading, setDownloading] = useState(false)
@@ -180,6 +182,8 @@ export default function PublicViewer() {
         return
       }
       viewerTokenRef.current = result.viewerToken || ''
+      stonesTokenRef.current = result.stonesToken || result.viewerToken || ''
+      tokenUsedRef.current = { model: false, stones: false }
       setMeta(result)
       setComments(result.model.comments || [])
       setStonesTable(result.model.stonesTable || [])
@@ -252,39 +256,49 @@ export default function PublicViewer() {
       ? `/api/public/${token}/model?part=${encodeURIComponent(part.id)}`
       : `/api/public/${token}/model`
 
-    const fetchPreviewBlob = async (url) => {
+    const refreshTokens = async () => {
+      try {
+        const fresh = await api.publicMeta(token)
+        if (!fresh?.viewerToken) return false
+        viewerTokenRef.current = fresh.viewerToken
+        stonesTokenRef.current = fresh.stonesToken || fresh.viewerToken
+        tokenUsedRef.current = { model: false, stones: false }
+        if (!fresh.deleted) {
+          setMeta(fresh)
+          setComments(fresh.model?.comments || [])
+        }
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    const tokenFor = (kind) => (kind === 'stones' ? stonesTokenRef.current : viewerTokenRef.current)
+
+    const fetchPreviewBlob = async (url, kind = 'model') => {
       const request = () => {
         const headers = getVisitorHeaders()
-        if (viewerTokenRef.current) headers['x-jewelcast-view'] = viewerTokenRef.current
+        const tokenValue = tokenFor(kind)
+        if (tokenValue) headers['x-jewelcast-view'] = tokenValue
         return fetch(url, { credentials: 'include', headers })
       }
       let response = await request()
       if (response.status === 403) {
-        // Сессия просмотра могла истечь: один раз обновляем метаданные и пробуем снова.
-        try {
-          const fresh = await api.publicMeta(token)
-          if (fresh?.viewerToken) {
-            viewerTokenRef.current = fresh.viewerToken
-            if (!fresh.deleted) {
-              setMeta(fresh)
-              setComments(fresh.model?.comments || [])
-            }
-            response = await request()
-          }
-        } catch {
-          // ниже вернём общую ошибку загрузки
-        }
+        // Сессия просмотра одноразовая/могла истечь: обновляем метаданные и пробуем снова.
+        if (await refreshTokens()) response = await request()
       }
       if (!response.ok) throw new Error('Не удалось загрузить файл модели')
+      tokenUsedRef.current[kind] = true
       const encoding = response.headers.get('x-jewelcast-encoding') || ''
       const raw = await response.arrayBuffer()
-      const decoded = decodePreviewBuffer(raw, viewerTokenRef.current, encoding, `visitor:${getVisitorId().slice(0, 16)}`)
+      const decoded = decodePreviewBuffer(raw, tokenFor(kind), encoding, `visitor:${getVisitorId().slice(0, 16)}`)
       return new Blob([decoded], { type: 'model/stl' })
     }
 
     const loadPart = async () => {
       try {
-        const blob = await fetchPreviewBlob(baseUrl)
+        if (tokenUsedRef.current.model) await refreshTokens()
+        const blob = await fetchPreviewBlob(baseUrl, 'model')
         if (cancelled) return
         objectUrl = URL.createObjectURL(blob)
         setModel(
@@ -302,7 +316,8 @@ export default function PublicViewer() {
         )
         if (!part && model.stones) {
           try {
-            const stonesBlob = await fetchPreviewBlob(`/api/public/${token}/stones?v=${encodeURIComponent(stonesVersion)}`)
+            if (tokenUsedRef.current.stones) await refreshTokens()
+            const stonesBlob = await fetchPreviewBlob(`/api/public/${token}/stones?v=${encodeURIComponent(stonesVersion)}`, 'stones')
             if (cancelled || stonesObjectUrl) return
             stonesObjectUrl = URL.createObjectURL(stonesBlob)
             setStonesUrl(stonesObjectUrl)

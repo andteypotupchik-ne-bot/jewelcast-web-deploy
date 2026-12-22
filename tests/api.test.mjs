@@ -692,6 +692,8 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     ])
     assert.equal(metaBody.model.stats.volume, 1)
     assert.match(metaBody.viewerToken, /^[a-f0-9]{48}$/)
+    assert.match(metaBody.stonesToken, /^[a-f0-9]{48}$/)
+    assert.notEqual(metaBody.stonesToken, metaBody.viewerToken)
     const noViewerToken = await fetch(`${base}/api/public/${shareToken}/model`, { headers: { 'x-visitor-id': VISITOR_A } })
     assert.equal(noViewerToken.status, 403)
     assert.equal((await noViewerToken.json()).error, 'viewer_session_required')
@@ -706,14 +708,34 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     })
     assert.equal(foreignViewerToken.status, 403)
     const publicStones = await fetch(`${base}/api/public/${shareToken}/stones`, {
-      headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.viewerToken, 'sec-fetch-site': 'same-origin' },
+      headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.stonesToken, 'sec-fetch-site': 'same-origin' },
     })
     assert.equal(publicStones.status, 200)
     assert.equal(publicStones.headers.get('content-type'), 'application/octet-stream')
     assert.equal(publicStones.headers.get('x-jewelcast-encoding'), 'jc1')
     const rawStones = Buffer.from(await publicStones.arrayBuffer())
     assert.notDeepEqual(rawStones, stonesB)
-    assert.deepEqual(decodePreviewResponse(rawStones, metaBody.viewerToken), stonesB)
+    assert.deepEqual(decodePreviewResponse(rawStones, metaBody.stonesToken), stonesB)
+    // Одноразовые токены: повтор с тем же токеном отклоняется, нужен свежий из meta
+    const reusedStonesToken = await fetch(`${base}/api/public/${shareToken}/stones`, {
+      headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.stonesToken },
+    })
+    assert.equal(reusedStonesToken.status, 403)
+    const freshModel = await fetch(`${base}/api/public/${shareToken}/model`, {
+      headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.viewerToken },
+    })
+    assert.equal(freshModel.status, 200)
+    assert.equal(freshModel.headers.get('x-jewelcast-encoding'), 'jc1')
+    assert.deepEqual(decodePreviewResponse(await freshModel.arrayBuffer(), metaBody.viewerToken), mainBytes)
+    const reusedViewer = await fetch(`${base}/api/public/${shareToken}/model`, {
+      headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.viewerToken },
+    })
+    assert.equal(reusedViewer.status, 403)
+    const freshMeta = await fetch(`${base}/api/public/${shareToken}`, { headers: { 'x-visitor-id': VISITOR_A } }).then((r) => r.json())
+    assert.match(freshMeta.viewerToken, /^[a-f0-9]{48}$/)
+    assert.notEqual(freshMeta.viewerToken, metaBody.viewerToken)
+    assert.match(freshMeta.stonesToken, /^[a-f0-9]{48}$/)
+    assert.notEqual(freshMeta.stonesToken, metaBody.stonesToken)
     const mainModelFile = await fetch(`${base}/api/models/${modelId}/model`, { headers: { Cookie: owner.cookie } })
     assert.equal(mainModelFile.status, 200)
     assert.deepEqual(Buffer.from(await mainModelFile.arrayBuffer()), mainBytes)

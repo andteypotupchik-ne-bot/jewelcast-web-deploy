@@ -3109,7 +3109,7 @@ function isSameOriginBrowserRequest(req) {
   }
 }
 
-function requireViewerSession(req, res, model, visitorId) {
+function requireViewerSession(req, res, model, visitorId, kind = 'model') {
   const viewerToken = String(req.headers['x-jewelcast-view'] || '')
   if (!isSameOriginBrowserRequest(req)) {
     res.status(403).json({ error: 'viewer_session_required', message: 'Обновите страницу, чтобы продолжить просмотр' })
@@ -3119,6 +3119,8 @@ function requireViewerSession(req, res, model, visitorId) {
     modelId: model.id,
     accessToken: req.params.token,
     visitorId: visitorId || '',
+    kind,
+    consume: true,
   })
   if (!ok) {
     res.status(403).json({ error: 'viewer_session_required', message: 'Обновите страницу, чтобы продолжить просмотр' })
@@ -3142,10 +3144,12 @@ app.get('/api/public/:token', async (req, res) => {
   const visitorId = sanitizeVisitorId(rawVisitor)
   if (!preview && !portfolioView && rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
   if (preview || portfolioView) {
-    const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '' })
+    const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'model' })
+    const stonesToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'stones' })
     return res.json({
       deleted: false,
       viewerToken,
+      stonesToken,
       adminPreview: preview || undefined,
       portfolioView: portfolioView || undefined,
       model: {
@@ -3192,10 +3196,12 @@ app.get('/api/public/:token', async (req, res) => {
     }
     saveSoon()
   }
-  const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '' })
+  const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'model' })
+  const stonesToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'stones' })
   res.json({
     deleted: false,
     viewerToken,
+    stonesToken,
     demoLink: model.shareToken === 'demo-link',
     model: {
       name: model.name,
@@ -3278,10 +3284,10 @@ app.get('/api/public/:token/stones', async (req, res) => {
   }
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
-  const viewerToken = requireViewerSession(req, res, model, visitorId)
-  if (!viewerToken) return
   const localFile = await ensureLocalFile(model.stones.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл камней не найден' })
+  const viewerToken = requireViewerSession(req, res, model, visitorId, 'stones')
+  if (!viewerToken) return
   streamProtectedPreview(res, localFile, viewerToken)
 })
 
