@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import { Transform } from 'node:stream'
 
-const VIEW_SESSION_TTL_MS = 2 * 60 * 60 * 1000
+const VIEW_SESSION_TTL_MS = 15 * 60 * 1000
 const MAX_VIEW_SESSIONS = 50_000
 const viewSessions = new Map()
 

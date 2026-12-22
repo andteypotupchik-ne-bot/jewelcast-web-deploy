@@ -684,12 +684,16 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     const noViewerToken = await fetch(`${base}/api/public/${shareToken}/model`, { headers: { 'x-visitor-id': VISITOR_A } })
     assert.equal(noViewerToken.status, 403)
     assert.equal((await noViewerToken.json()).error, 'viewer_session_required')
+    const headlessViewer = await fetch(`${base}/api/public/${shareToken}/model`, {
+      headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.viewerToken },
+    })
+    assert.equal(headlessViewer.status, 403)
     const foreignViewerToken = await fetch(`${base}/api/public/${shareToken}/model`, {
-      headers: { 'x-visitor-id': VISITOR_B, 'x-jewelcast-view': metaBody.viewerToken },
+      headers: { 'x-visitor-id': VISITOR_B, 'x-jewelcast-view': metaBody.viewerToken, 'sec-fetch-site': 'same-origin' },
     })
     assert.equal(foreignViewerToken.status, 403)
     const publicStones = await fetch(`${base}/api/public/${shareToken}/stones`, {
-      headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.viewerToken },
+      headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.viewerToken, 'sec-fetch-site': 'same-origin' },
     })
     assert.equal(publicStones.status, 200)
     assert.equal(publicStones.headers.get('content-type'), 'application/octet-stream')
@@ -1047,7 +1051,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     const noViewerToken = await fetch(`${base}/api/public/${portfolioToken}/model`)
     assert.equal(noViewerToken.status, 403)
     const renderFile = await fetch(`${base}/api/public/${portfolioToken}/model`, {
-      headers: { 'x-jewelcast-view': meta.viewerToken },
+      headers: { 'x-jewelcast-view': meta.viewerToken, 'sec-fetch-site': 'same-origin' },
     })
     assert.equal(renderFile.status, 200)
     assert.equal(renderFile.headers.get('content-type'), 'application/octet-stream')
@@ -1268,7 +1272,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(previewDownload.status, 403)
     assert.equal((await fetch(`${base}/api/public/${previewToken}/model`, { headers: { cookie: admin.cookie } })).status, 403)
     const previewFile = await fetch(`${base}/api/public/${previewToken}/model`, {
-      headers: { cookie: admin.cookie, 'x-jewelcast-view': previewMeta.data.viewerToken },
+      headers: { cookie: admin.cookie, 'x-jewelcast-view': previewMeta.data.viewerToken, 'sec-fetch-site': 'same-origin' },
     })
     assert.equal(previewFile.status, 200)
     assert.equal(previewFile.headers.get('content-type'), 'application/octet-stream')
@@ -1863,7 +1867,7 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   assert.equal(noViewerToken.status, 403)
   assert.equal((await noViewerToken.json()).error, 'viewer_session_required')
   const viewerGeometry = await fetch(`${base}/api/public/${token}/model`, {
-    headers: { 'x-visitor-id': visitor, 'x-jewelcast-view': firstMeta.viewerToken },
+    headers: { 'x-visitor-id': visitor, 'x-jewelcast-view': firstMeta.viewerToken, 'sec-fetch-site': 'same-origin' },
   })
   assert.equal(viewerGeometry.status, 200, '3D viewer still needs geometry without download=1')
   assert.equal(viewerGeometry.headers.get('content-type'), 'application/octet-stream')

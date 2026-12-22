@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
 import { useStore } from '../store'
-import { api, setLinkPassword, getVisitorHeaders } from '../api'
+import { api, getVisitorId, setLinkPassword, getVisitorHeaders } from '../api'
 import { streamSSE } from '../sse'
 import { decodePreviewBuffer } from '../previewCodec'
 import useMediaQuery from '../useMediaQuery'
@@ -203,6 +203,15 @@ export default function PublicViewer() {
   }, [token, password, setStonesTable])
 
   useEffect(() => {
+    // Публичные страницы моделей не должны попадать в поиск и кэш роботов.
+    const meta = document.createElement('meta')
+    meta.name = 'robots'
+    meta.content = 'noindex, nofollow, noarchive, nosnippet'
+    document.head.appendChild(meta)
+    return () => meta.remove()
+  }, [])
+
+  useEffect(() => {
     setState('loading')
     setMeta(null)
     setComments([])
@@ -269,7 +278,7 @@ export default function PublicViewer() {
       if (!response.ok) throw new Error('Не удалось загрузить файл модели')
       const encoding = response.headers.get('x-jewelcast-encoding') || ''
       const raw = await response.arrayBuffer()
-      const decoded = decodePreviewBuffer(raw, viewerTokenRef.current, encoding)
+      const decoded = decodePreviewBuffer(raw, viewerTokenRef.current, encoding, `visitor:${getVisitorId().slice(0, 16)}`)
       return new Blob([decoded], { type: 'model/stl' })
     }
 

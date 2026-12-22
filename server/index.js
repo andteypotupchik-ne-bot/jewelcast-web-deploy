@@ -207,6 +207,9 @@ app.use((req, res, next) => {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
   }
   if (String(req.path || '').toLowerCase().startsWith('/api')) res.setHeader('Cache-Control', 'no-store')
+  if (String(req.path || '').toLowerCase().startsWith('/api/public')) {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet')
+  }
   next()
 })
 
@@ -3094,8 +3097,24 @@ function streamProtectedPreview(res, localFile, viewerToken) {
   source.pipe(mask).pipe(res)
 }
 
+function isSameOriginBrowserRequest(req) {
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase()
+  if (site) return site === 'same-origin'
+  const referer = String(req.headers.referer || '')
+  if (!referer) return false
+  try {
+    return new URL(referer).host === String(req.headers.host || '')
+  } catch {
+    return false
+  }
+}
+
 function requireViewerSession(req, res, model, visitorId) {
   const viewerToken = String(req.headers['x-jewelcast-view'] || '')
+  if (!isSameOriginBrowserRequest(req)) {
+    res.status(403).json({ error: 'viewer_session_required', message: 'Обновите страницу, чтобы продолжить просмотр' })
+    return null
+  }
   const ok = verifyViewerSession(viewerToken, {
     modelId: model.id,
     accessToken: req.params.token,
