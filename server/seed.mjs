@@ -133,6 +133,7 @@ function newDemoModel(user, buffer) {
     sharePasswordRotatedAt: null,
     shareDownloadsDisabled: false,
     shareStrictMode: false,
+    shareAiProtection: true,
     strictModeRequestedAt: null,
     createdAt: now,
     updatedAt: now,
@@ -173,6 +174,7 @@ function demoStrictModelFields(user, buffer, frames, now) {
     sharePasswordRotatedAt: null,
     shareDownloadsDisabled: true,
     shareStrictMode: true,
+    shareAiProtection: true,
     strictModeRequestedAt: null,
     viewFrames: {
       width: 800,
@@ -180,6 +182,7 @@ function demoStrictModelFields(user, buffer, frames, now) {
       updatedAt: now,
       projectionCounts: { ...DEMO_STRICT_PROJECTION_COUNTS },
       orbit: { ...DEMO_STRICT_ORBIT },
+      aiProtection: true,
       files: frames.map(({ storedName, size, mime }) => ({ storedName, size, mime })),
     },
     deletedAt: null,
@@ -296,6 +299,7 @@ export async function seedDemo() {
     model.sharePasswordRotatedAt = null
     model.shareDownloadsDisabled = false
     model.shareStrictMode = false
+    model.shareAiProtection = true
     model.strictModeRequestedAt = null
     model.deletedAt = null
     model.updatedAt = new Date().toISOString()

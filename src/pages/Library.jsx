@@ -778,6 +778,7 @@ export default function Library() {
             sharePasswordRotatedAt: result.sharePasswordRotatedAt || null,
             shareDownloadsDisabled: Boolean(result.shareDownloadsDisabled),
             shareStrictMode: Boolean(result.shareStrictMode),
+            shareAiProtection: result.shareAiProtection !== false,
             strictModeRequestedAt: result.strictModeRequestedAt || null,
             viewFrames: result.viewFrames ?? null,
             shareAlive: true,
@@ -1961,6 +1962,7 @@ export default function Library() {
         sharePasswordRotatedAt={shareModel?.sharePasswordRotatedAt || null}
         shareDownloadsDisabled={shareModel?.shareDownloadsDisabled}
         shareStrictMode={Boolean(shareModel?.shareStrictMode)}
+        shareAiProtection={shareModel?.shareAiProtection !== false}
         viewFrames={shareModel?.viewFrames || null}
         strictModeRequestedAt={shareModel?.strictModeRequestedAt || null}
         shareFinishedAt={shareModel?.shareFinishedAt}
@@ -1985,6 +1987,7 @@ export default function Library() {
                 sharePasswordRotatedAt: has('sharePasswordRotatedAt') ? (settings.sharePasswordRotatedAt || null) : (m.sharePasswordRotatedAt ?? null),
                 shareDownloadsDisabled: has('shareDownloadsDisabled') ? Boolean(settings.shareDownloadsDisabled) : Boolean(m.shareDownloadsDisabled),
                 shareStrictMode: has('shareStrictMode') ? Boolean(settings.shareStrictMode) : Boolean(m.shareStrictMode),
+                shareAiProtection: has('shareAiProtection') ? Boolean(settings.shareAiProtection) : (m.shareAiProtection !== false),
                 strictModeRequestedAt: has('strictModeRequestedAt') ? (settings.strictModeRequestedAt || null) : (m.strictModeRequestedAt || null),
                 viewFrames: has('viewFrames') ? (settings.viewFrames || null) : (m.viewFrames ?? null),
                 shareAlive: Boolean(m.shareToken && !m.shareRevokedAt && !m.shareFinishedAt && !expired),

@@ -132,6 +132,7 @@ export default function ShareModal({
   sharePasswordRotatedAt = null,
   shareDownloadsDisabled = false,
   shareStrictMode = false,
+  shareAiProtection = true,
   viewFrames = null,
   strictModeRequestedAt = null,
   shareFinishedAt,
@@ -163,6 +164,7 @@ export default function ShareModal({
   const [rotatedAt, setRotatedAt] = useState(null)
   const [downloadsDisabled, setDownloadsDisabled] = useState(false)
   const [strictMode, setStrictMode] = useState(false)
+  const [aiProtection, setAiProtection] = useState(true)
   const [framesInfo, setFramesInfo] = useState(null)
   const [framesBusy, setFramesBusy] = useState(false)
   const [framesError, setFramesError] = useState('')
@@ -174,7 +176,7 @@ export default function ShareModal({
   const [minExpiresAt, setMinExpiresAt] = useState(() => toLocalInput(new Date()))
   const aliveRef = useRef(true)
   const sessionRef = useRef(0)
-  const initialSettingsRef = useRef({ expiresAt: '', downloadsDisabled: false, strictMode: false, passwordOneTime: false })
+  const initialSettingsRef = useRef({ expiresAt: '', downloadsDisabled: false, strictMode: false, aiProtection: true, passwordOneTime: false })
   const framesBusyRef = useRef(false)
   const copyTimerRef = useRef(null)
   const copyTextTimerRef = useRef(null)
@@ -271,10 +273,12 @@ export default function ShareModal({
     const downloadsDefault = shareDownloadsDisabled ?? false
     const initialExpiresAt = toLocalInput(shareExpiresAt)
     const initialStrictMode = Boolean(shareStrictMode)
+    const initialAiProtection = shareAiProtection !== false
     const initialOneTime = Boolean(sharePasswordOneTime)
     setExpiresAt(initialExpiresAt)
     setDownloadsDisabled(Boolean(downloadsDefault))
     setStrictMode(initialStrictMode)
+    setAiProtection(initialAiProtection)
     setPasswordOneTime(initialOneTime)
     setCurrentPassword(sharePassword || '')
     setRotatedAt(sharePasswordRotatedAt || null)
@@ -283,6 +287,7 @@ export default function ShareModal({
       expiresAt: initialExpiresAt,
       downloadsDisabled: Boolean(downloadsDefault),
       strictMode: initialStrictMode,
+      aiProtection: initialAiProtection,
       passwordOneTime: initialOneTime,
     }
     setMinExpiresAt(toLocalInput(new Date()))
@@ -448,13 +453,16 @@ export default function ShareModal({
     setSettingsError('')
   }
 
-  const generateViewFrames = async () => {
+  const generateViewFrames = async (aiProtectionOption = aiProtection) => {
     if (!modelId || framesBusyRef.current) return null
+    const framesAiProtection = aiProtectionOption !== false
     framesBusyRef.current = true
     setFramesBusy(true)
     setFramesError('')
     setSettingsError('')
-    setSettingsMessage('Готовим 2D-проекции и свободный обзор: рендерим кадры в браузере…')
+    setSettingsMessage(framesAiProtection
+      ? 'Готовим 2D-проекции и свободный обзор с защитой от ИИ: рендерим кадры в браузере…'
+      : 'Готовим чистые 2D-проекции и свободный обзор: рендерим кадры в браузере…')
     try {
       const response = await fetch(`/api/models/${encodeURIComponent(modelId)}/model`, { credentials: 'include' })
       if (!response.ok) throw new Error('Не удалось прочитать файл модели для 2D-проекций')
@@ -466,6 +474,7 @@ export default function ShareModal({
           count: TURNTABLE_FRAMES,
           width: TURNTABLE_WIDTH,
           height: TURNTABLE_HEIGHT,
+          protected: framesAiProtection,
         })
       } finally {
         geometry?.dispose?.()
@@ -497,6 +506,7 @@ export default function ShareModal({
           orbit: { yaw: orbitYaw, pitch: orbitPitch },
           width: TURNTABLE_WIDTH,
           height: TURNTABLE_HEIGHT,
+          aiProtection: framesAiProtection,
         },
       })
       const next = result?.viewFrames || null
@@ -545,6 +555,7 @@ export default function ShareModal({
     const savedExpiresAt = expiresAt
     const savedDownloadsDisabled = Boolean(downloadsDisabled)
     const savedStrictMode = Boolean(strictMode)
+    const savedAiProtection = Boolean(aiProtection)
     const savedPasswordOneTime = Boolean(passwordOneTime) && !(removePassword && !normalizedPassword)
     const session = sessionRef.current
     savingRef.current = true
@@ -552,8 +563,11 @@ export default function ShareModal({
     setSettingsError('')
     setSettingsMessage('')
     try {
-      if (savedStrictMode && !(Number(framesInfo?.count) > 0)) {
-        const generated = await generateViewFrames()
+      if (savedStrictMode && (
+        !(Number(framesInfo?.count) > 0)
+        || (framesInfo?.aiProtection !== false) !== savedAiProtection
+      )) {
+        const generated = await generateViewFrames(savedAiProtection)
         if (!aliveRef.current || sessionRef.current !== session) return
         if (!(Number(generated?.count) > 0)) {
           setSettingsMessage('')
@@ -564,6 +578,7 @@ export default function ShareModal({
         expiresAt: expiresIso,
         downloadsDisabled: savedDownloadsDisabled,
         strictMode: savedStrictMode,
+        aiProtection: savedAiProtection,
         passwordOneTime: savedPasswordOneTime,
       }
       if (removePassword) payload.password = normalizedPassword || null
@@ -584,6 +599,10 @@ export default function ShareModal({
         ? result.shareStrictMode
         : savedStrictMode
       setStrictMode(persistedStrictMode)
+      const persistedAiProtection = typeof result?.shareAiProtection === 'boolean'
+        ? result.shareAiProtection
+        : savedAiProtection
+      setAiProtection(persistedAiProtection)
       const persistedPasswordOneTime = typeof result?.sharePasswordOneTime === 'boolean'
         ? result.sharePasswordOneTime
         : savedPasswordOneTime
@@ -601,6 +620,7 @@ export default function ShareModal({
         expiresAt: savedExpiresAt,
         downloadsDisabled: persistedDownloadsDisabled,
         strictMode: persistedStrictMode,
+        aiProtection: persistedAiProtection,
         passwordOneTime: persistedPasswordOneTime,
       }
       setSettingsMessage('Настройки ссылки сохранены')
@@ -700,6 +720,7 @@ export default function ShareModal({
     || expiresAt !== initialSettings.expiresAt
     || downloadsDisabled !== initialSettings.downloadsDisabled
     || strictMode !== initialSettings.strictMode
+    || aiProtection !== initialSettings.aiProtection
     || passwordOneTime !== initialSettings.passwordOneTime
 
   const requestClose = () => {
@@ -1118,17 +1139,41 @@ export default function ShareModal({
                 <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
                   Клиент увидит три проекции по {TURNTABLE_FRAMES} кадров: «Оборот» (вокруг вертикали), «Наклон» (вверх-вниз)
                   и «Поворот» (в плоскости экрана), а также режим «Свободный» — поворот и наклон одновременно одним движением.
-                  Кадры защищены водяными знаками, сеткой и шумом от ИИ-распознавания. STL, камни и 3D-геометрия не передаются,
+                  Защита от ИИ (зерно, водяные знаки, сетка и шум) включается тумблером ниже. STL, камни и 3D-геометрия не передаются,
                   правки точками недоступны. Если клиенту понадобятся правки, он нажмёт «Запросить 3D-правки» — вы получите
                   запрос и снимете эту галочку, чтобы вернуть интерактивный 3D и правки по этой же ссылке.
                 </span>
               </span>
             </label>
+            {strictMode && (
+              <label className="flex items-start gap-3 rounded-xl border border-border bg-bg/40 px-3 py-2.5 min-h-11 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={aiProtection}
+                  disabled={savingSettings || framesBusy}
+                  onChange={(event) => {
+                    setAiProtection(event.target.checked)
+                    setSettingsMessage('')
+                    setSettingsError('')
+                    setFramesError('')
+                  }}
+                  className="w-6 h-6 mt-0.5 accent-silver shrink-0"
+                />
+                <span className="min-w-0">
+                  <span className="block text-xs font-medium text-silver">Защита от ИИ — зерно на 2D-кадрах</span>
+                  <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
+                    {aiProtection
+                      ? 'Включена: в кадры запекаются зерно, водяные знаки, сетка и шум, а просмотрщик добавляет зерно на сессию.'
+                      : 'Выключена: кадры генерируются чистыми, без зерна и шума (при сохранении кадры перегенерируются).'}
+                  </span>
+                </span>
+              </label>
+            )}
             <div className="rounded-xl border border-border bg-bg/40 p-3 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-[11px] text-silver">
                   {framesInfo?.count
-                    ? `2D-проекции готовы: ${framesInfo.count} кадров${framesInfo.orbit ? ' · свободный обзор' : ''}${framesInfo.axes?.length > 1 ? ' · 3 проекции' : ''}${framesInfo.updatedAt ? ` · ${formatDate(framesInfo.updatedAt)}` : ''}`
+                    ? `2D-проекции готовы: ${framesInfo.count} кадров${framesInfo.orbit ? ' · свободный обзор' : ''}${framesInfo.axes?.length > 1 ? ' · 3 проекции' : ''} · ${framesInfo.aiProtection === false ? 'без зерна' : 'защита от ИИ'}${framesInfo.updatedAt ? ` · ${formatDate(framesInfo.updatedAt)}` : ''}`
                     : '2D-проекции ещё не сгенерированы'}
                 </div>
                 <button
@@ -1141,10 +1186,15 @@ export default function ShareModal({
                 </button>
               </div>
               <div className="text-[10px] text-muted leading-relaxed">
-                Кадры трёх проекций рендерятся из модели в вашем браузере и хранятся как защищённые 2D-изображения
-                (водяные знаки, сетка, шум). Для существующих моделей без проекций нажмите «Сгенерировать 2D-проекции»
-                перед сохранением защищённого режима.
+                Кадры трёх проекций рендерятся из модели в вашем браузере и хранятся как 2D-изображения
+                ({aiProtection ? 'с зерном, водяными знаками, сеткой и шумом' : 'чистые, без зерна и шума'}).
+                Для существующих моделей без проекций нажмите «Сгенерировать 2D-проекции» перед сохранением защищённого режима.
               </div>
+              {strictMode && framesInfo?.count && framesInfo.aiProtection !== aiProtection && (
+                <div role="status" className="rounded-lg border border-amber-400/35 bg-amber-400/10 px-3 py-2 text-[11px] text-amber-100 leading-relaxed">
+                  Сохранённые кадры сделаны с другой настройкой защиты от ИИ — при сохранении они будут перегенерированы под текущий тумблер.
+                </div>
+              )}
               {strictModeRequestedAt && strictMode && (
                 <div role="status" className="rounded-lg border border-amber-400/35 bg-amber-400/10 px-3 py-2 text-[11px] text-amber-100 leading-relaxed">
                   Клиент запросил 3D-правки{formatDate(strictModeRequestedAt) ? ` · ${formatDate(strictModeRequestedAt)}` : ''}.

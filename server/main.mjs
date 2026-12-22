@@ -1784,6 +1784,7 @@ function publicModel(model, user) {
     sharePasswordRotatedAt: user && user.id === model.ownerId ? (model.sharePasswordRotatedAt || null) : undefined,
     shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
     shareStrictMode: Boolean(model.shareStrictMode),
+    shareAiProtection: model.shareAiProtection !== false,
     strictModeRequestedAt: model.strictModeRequestedAt || null,
     viewFrames: modelViewFramesSummary(model),
     shareAlive: isLinkAlive(model),
@@ -1996,6 +1997,7 @@ function modelViewFramesSummary(model) {
     width: Number(frames.width) || 480,
     height: Number(frames.height) || 360,
     updatedAt: frames.updatedAt || null,
+    aiProtection: frames.aiProtection !== false,
     axes,
     projections,
     ...(orbitSummary ? { orbit: orbitSummary } : {}),
@@ -3955,6 +3957,7 @@ app.get('/api/me/export', requireUser, (req, res) => {
         expiresAt: model.shareExpiresAt || null,
         hasPassword: Boolean(model.sharePasswordHash),
         downloadsDisabled: Boolean(model.shareDownloadsDisabled),
+        aiProtection: model.shareAiProtection !== false,
       },
       parts: (model.parts || []).map((part) => ({
         id: part.id,
@@ -4481,6 +4484,7 @@ async function createModel(req, res) {
       sharePasswordRotatedAt: null,
       shareDownloadsDisabled: false,
       shareStrictMode: false,
+      shareAiProtection: true,
       strictModeRequestedAt: null,
       portfolioOfferSeenAt: null,
       viewFrames: null,
@@ -4764,6 +4768,7 @@ app.post('/api/models/:id/duplicate', requireUser, async (req, res) => {
       sharePasswordRotatedAt: null,
       shareDownloadsDisabled: false,
       shareStrictMode: false,
+      shareAiProtection: true,
       strictModeRequestedAt: null,
       portfolioOfferSeenAt: null,
       viewFrames: null,
@@ -4820,6 +4825,11 @@ app.post('/api/models/:id/view-frames', requireUser, viewFramesGate, jsonFrames,
   const frames = req.body?.frames
   const rawProjections = req.body?.projections
   const rawOrbit = req.body?.orbit
+  const rawAiProtection = req.body?.aiProtection
+  if (rawAiProtection !== undefined && typeof rawAiProtection !== 'boolean') {
+    return res.status(400).json({ error: 'bad_frames', message: 'Параметр aiProtection должен быть true или false' })
+  }
+  const aiProtection = rawAiProtection !== false
   let projectionCounts
   let orbit = null
   if (rawProjections === undefined || rawProjections === null) {
@@ -4918,6 +4928,7 @@ app.post('/api/models/:id/view-frames', requireUser, viewFramesGate, jsonFrames,
       height,
       updatedAt: new Date().toISOString(),
       projectionCounts,
+      aiProtection,
       ...(orbit ? { orbit } : {}),
       files,
     }
@@ -5063,6 +5074,7 @@ app.get('/api/models/:id/export/archive', requireUser, async (req, res) => {
         expiresAt: model.shareExpiresAt || null,
         hasPassword: Boolean(model.sharePasswordHash),
         downloadsDisabled: Boolean(model.shareDownloadsDisabled),
+        aiProtection: model.shareAiProtection !== false,
         finishedAt: model.shareFinishedAt || null,
         revokedAt: model.shareRevokedAt || null,
       },
@@ -5317,6 +5329,7 @@ function shareSettingsResponse(model) {
     sharePasswordRotatedAt: model.sharePasswordRotatedAt || null,
     shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
     shareStrictMode: Boolean(model.shareStrictMode),
+    shareAiProtection: model.shareAiProtection !== false,
     strictModeRequestedAt: model.strictModeRequestedAt || null,
     viewFrames: modelViewFramesSummary(model),
   }
@@ -5331,6 +5344,7 @@ async function prepareShareUpdate(model, rawBody, user, { newLink = false } = {}
   const hasPasswordOneTime = hasOwn('passwordOneTime')
   const hasDownloadsDisabled = hasOwn('downloadsDisabled')
   const hasStrictMode = hasOwn('strictMode')
+  const hasAiProtection = hasOwn('aiProtection')
 
   let nextExpiresAt = model.shareExpiresAt || null
   if (hasExpires) {
@@ -5354,18 +5368,37 @@ async function prepareShareUpdate(model, rawBody, user, { newLink = false } = {}
     nextDownloadsDisabled = body.downloadsDisabled
   }
 
+  let nextAiProtection = model.shareAiProtection !== false
+  if (hasAiProtection) {
+    if (typeof body.aiProtection !== 'boolean') {
+      return { ok: false, status: 400, error: 'bad_request', message: 'Параметр aiProtection должен быть true или false' }
+    }
+    nextAiProtection = body.aiProtection
+  }
+
   let nextStrictMode = Boolean(model.shareStrictMode)
   if (hasStrictMode) {
     if (typeof body.strictMode !== 'boolean') {
       return { ok: false, status: 400, error: 'bad_request', message: 'Параметр strictMode должен быть true или false' }
     }
     nextStrictMode = body.strictMode
-    if (nextStrictMode && !modelViewFramesSummary(model)) {
+  }
+  if (nextStrictMode) {
+    const framesSummary = modelViewFramesSummary(model)
+    if (!framesSummary) {
       return {
         ok: false,
         status: 409,
         error: 'frames_required',
         message: 'Сначала сгенерируйте 2D-оборот модели для защищённого режима',
+      }
+    }
+    if (framesSummary.aiProtection !== nextAiProtection) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'frames_required',
+        message: 'Перегенерируйте 2D-кадры под выбранную настройку «Защита от ИИ»',
       }
     }
   }
@@ -5468,6 +5501,7 @@ async function prepareShareUpdate(model, rawBody, user, { newLink = false } = {}
       expiresAt: nextExpiresAt,
       downloadsDisabled: nextDownloadsDisabled,
       strictMode: nextStrictMode,
+      aiProtection: nextAiProtection,
       passwordSalt: nextPasswordSalt,
       passwordHash: nextPasswordHash,
       passwordValue: nextPasswordValue,
@@ -5477,6 +5511,7 @@ async function prepareShareUpdate(model, rawBody, user, { newLink = false } = {}
     hasExpires,
     hasDownloadsDisabled,
     hasStrictMode,
+    hasAiProtection,
     hasPasswordOneTime,
     passwordTouched,
     passwordGenerated,
@@ -5502,6 +5537,7 @@ function commitShareUpdate(model, prepared) {
     model.shareStrictMode = values.strictMode
     model.strictModeRequestedAt = null
   }
+  if (prepared.hasAiProtection) model.shareAiProtection = values.aiProtection
   model.updatedAt = new Date().toISOString()
 }
 
@@ -6048,6 +6084,7 @@ function strictPublicModelPayload(model, { includeComments = true } = {}) {
     smoothing: model.smoothing !== false,
     downloadsDisabled: true,
     strictMode: true,
+    aiProtection: model.shareAiProtection !== false,
     dimensions: strictModelDimensions(model),
     hasStones: Boolean(model.stones),
     stonesTable: sanitizeStonesTable(model.stonesTable),

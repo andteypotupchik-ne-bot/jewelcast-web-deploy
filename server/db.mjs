@@ -184,6 +184,10 @@ export function migrateDbDefaults() {
       model.metricsVersion = 1
       changed = true
     }
+    if (typeof model.shareAiProtection !== 'boolean') {
+      model.shareAiProtection = true
+      changed = true
+    }
   }
   if (changed) save()
   return changed

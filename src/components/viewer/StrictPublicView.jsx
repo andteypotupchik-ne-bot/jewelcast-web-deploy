@@ -71,6 +71,7 @@ export default function StrictPublicView({
 }) {
   const width = Number(model?.viewFrames?.width) || 480
   const height = Number(model?.viewFrames?.height) || 360
+  const aiProtection = model?.aiProtection !== false
   const dimensions = useMemo(() => {
     const raw = model?.dimensions
     if (!raw || typeof raw !== 'object') return null
@@ -323,6 +324,11 @@ export default function StrictPublicView({
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     ctx.clearRect(0, 0, width, height)
+    if (!aiProtection) {
+      // Защита от ИИ выключена: рисуем чистый кадр без зерна, шума и искажений.
+      ctx.drawImage(image, 0, 0, width, height)
+      return
+    }
     const rnd = seededRandom((sessionSeedRef.current ^ Math.imul(activeIndex + 1, 2654435761)) >>> 0)
     const angle = (rnd() - 0.5) * 0.008
     const dx = (rnd() - 0.5) * 1.6
@@ -354,7 +360,7 @@ export default function StrictPublicView({
     ctx.rotate(-Math.PI / 7)
     ctx.fillText('JewelCast - ANTI-AI VIEW - DO NOT COPY', (rnd() - 0.5) * 36, (rnd() - 0.5) * 44)
     ctx.restore()
-  }, [preloaded, activeIndex, width, height, getNoiseCanvas])
+  }, [preloaded, activeIndex, width, height, getNoiseCanvas, aiProtection])
 
   useEffect(() => {
     drawFrame()
@@ -498,7 +504,7 @@ export default function StrictPublicView({
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-400/10 px-2.5 py-1 text-[10px] font-medium text-amber-100">
-            Защищённый режим · {orbit ? '2D · свободный обзор' : axes.length > 1 ? '2D · 3 проекции' : '2D-оборот'}
+            Защищённый режим · {orbit ? '2D · свободный обзор' : axes.length > 1 ? '2D · 3 проекции' : '2D-оборот'} · {aiProtection ? 'ИИ-защита' : 'без зерна'}
           </span>
           <Logo compact />
         </div>
@@ -519,8 +525,12 @@ export default function StrictPublicView({
         <div className="mx-auto w-full max-w-5xl px-3 sm:px-5 py-4 space-y-4">
           <div className="rounded-2xl border border-amber-400/25 bg-amber-400/5 px-3.5 py-3 text-[11px] leading-relaxed text-amber-100/90">
             <b className="text-amber-100">Защищённый просмотр.</b> Клиенту передаются только 2D-кадры ({totalCount || count || 16} шт.)
-            с водяными знаками, шумом и защитой от ИИ-распознавания — без STL, камней и 3D-геометрии.
-            Защита затрудняет массовое ИИ-распознавание и копирование, но не гарантирует защиту от скриншотов.
+            {aiProtection
+              ? ' с водяными знаками, зерном, шумом и защитой от ИИ-распознавания — без STL, камней и 3D-геометрии.'
+              : ' — чистые, без зерна и шума (защита от ИИ выключена), без STL, камней и 3D-геометрии.'}
+            {aiProtection
+              ? ' Защита затрудняет массовое ИИ-распознавание и копирование, но не гарантирует защиту от скриншотов.'
+              : ' Водяной знак JewelCast поверх кадров сохраняется.'}
             {orbit
               ? ' В режиме «Свободный» крутите модель по двум осям одновременно: тяните в сторону и вверх/вниз. Также доступны отдельные проекции «Оборот», «Наклон» и «Поворот».'
               : axes.length > 1

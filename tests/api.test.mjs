@@ -1689,6 +1689,8 @@ test('public demo account is read-only in protected mode', async (t) => {
   assert.equal(demoStrictMeta.model?.stats, undefined)
   assert.equal(demoStrictMeta.model?.meshCheck, undefined)
   assert.ok(demoStrictMeta.model?.dimensions?.x > 0)
+  assert.equal(demoStrictMeta.model?.aiProtection, true)
+  assert.equal(demoStrictMeta.model?.viewFrames?.aiProtection, true)
   assert.ok(demoStrictMeta.model?.dimensions?.y > 0)
   assert.ok(demoStrictMeta.model?.dimensions?.z > 0)
   assert.ok(demoStrictMeta.framesToken, 'strict meta issues a short-lived frames token')
@@ -2808,6 +2810,60 @@ test('strict mode: 2D turntable, no geometry, request 3D edits and switch back',
     json: { frames: Array(24).fill(png), orbit: { yaw: 8, pitch: 3 }, width: 800, height: 600 },
   })
   assert.equal(orbitOnly.status, 400)
+
+  // Тумблер «Защита от ИИ»: по умолчанию включён; смена настройки требует
+  // перегенерировать кадры под неё и сохраняется на ссылке.
+  const shareBeforeAi = await owner.request(`/api/models/${modelId}`)
+  assert.equal(shareBeforeAi.data.model.shareAiProtection, true)
+  assert.equal(shareBeforeAi.data.model.viewFrames.aiProtection, true)
+  const badAiFrames = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(8).fill(png), width: 480, height: 360, aiProtection: 'yes' },
+  })
+  assert.equal(badAiFrames.status, 400)
+  assert.equal(badAiFrames.data.error, 'bad_frames')
+  const badAiShare = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { aiProtection: 'yes' },
+  })
+  assert.equal(badAiShare.status, 400)
+  assert.equal(badAiShare.data.error, 'bad_request')
+  const noRegen = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { strictMode: true, aiProtection: false },
+  })
+  assert.equal(noRegen.status, 409)
+  assert.equal(noRegen.data.error, 'frames_required')
+  const cleanFrames = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(8).fill(png), width: 800, height: 600, aiProtection: false },
+  })
+  assert.equal(cleanFrames.status, 200)
+  assert.equal(cleanFrames.data.viewFrames.aiProtection, false)
+  const cleanStrict = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { strictMode: true, aiProtection: false },
+  })
+  assert.equal(cleanStrict.status, 200)
+  assert.equal(cleanStrict.data.shareStrictMode, true)
+  assert.equal(cleanStrict.data.shareAiProtection, false)
+  const cleanMeta = await fetch(`${base}/api/public/${token}`, { headers: pheaders }).then((r) => r.json())
+  assert.equal(cleanMeta.strictMode, true)
+  assert.equal(cleanMeta.model.aiProtection, false)
+  assert.equal(cleanMeta.model.viewFrames.aiProtection, false)
+  const aiMismatch = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { aiProtection: true },
+  })
+  assert.equal(aiMismatch.status, 409)
+  assert.equal(aiMismatch.data.error, 'frames_required')
+  const aiOffAgain = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { strictMode: false, aiProtection: true },
+  })
+  assert.equal(aiOffAgain.status, 200)
+  assert.equal(aiOffAgain.data.shareStrictMode, false)
+  assert.equal(aiOffAgain.data.shareAiProtection, true)
 })
 
 test('existing unverified owner account is approved once by startup migration', async (t) => {

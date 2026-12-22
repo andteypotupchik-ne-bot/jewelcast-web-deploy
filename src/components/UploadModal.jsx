@@ -122,6 +122,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
   const [storage, setStorage] = useState(null)
   const [progress, setProgress] = useState(null)
   const [strictMode, setStrictMode] = useState(false)
+  const [aiProtection, setAiProtection] = useState(true)
   const [allowDownloads, setAllowDownloads] = useState(true)
   const [passwordMode, setPasswordMode] = useState('none')
   const [linkPassword, setLinkPassword] = useState('')
@@ -181,6 +182,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
       setProgress(null)
       setStorage(null)
       setStrictMode(false)
+      setAiProtection(true)
       setAllowDownloads(true)
       setPasswordMode('none')
       setLinkPassword('')
@@ -260,6 +262,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     clearPostUploadMessage()
     if (presetId === 'strict') {
       setStrictMode(true)
+      setAiProtection(true)
       setAllowDownloads(false)
       setPasswordMode('oneTime')
       setExpiryDays(7)
@@ -311,6 +314,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
           count: TURNTABLE_FRAMES,
           width: TURNTABLE_WIDTH,
           height: TURNTABLE_HEIGHT,
+          protected: aiProtection,
         })
       } finally {
         geometry?.dispose?.()
@@ -339,6 +343,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
           orbit: { yaw: orbitYaw, pitch: orbitPitch },
           width: TURNTABLE_WIDTH,
           height: TURNTABLE_HEIGHT,
+          aiProtection: Boolean(aiProtection),
         },
         signal,
       })
@@ -346,6 +351,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     const payload = {
       downloadsDisabled: !allowDownloads,
       strictMode: Boolean(strictMode),
+      aiProtection: Boolean(aiProtection),
     }
     if (expiryDays != null) {
       payload.expiresAt = new Date(Date.now() + expiryDays * 24 * 60 * 60 * 1000).toISOString()
@@ -1171,7 +1177,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
                 <span className="min-w-0">
                   <span className="block text-xs font-medium text-silver">Защищённый 2D-режим (3 проекции + свободный обзор)</span>
                   <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
-                    Три набора по {TURNTABLE_FRAMES} кадров и свободный обзор по двум осям. 3D-геометрия и STL не передаются, кадры защищены водяными знаками и шумом от ИИ-распознавания.
+                    Три набора по {TURNTABLE_FRAMES} кадров и свободный обзор по двум осям. 3D-геометрия и STL не передаются. Защита от ИИ (зерно и шум) включается тумблером ниже.
                   </span>
                 </span>
               </label>
@@ -1198,6 +1204,28 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
                 </span>
               </label>
             </div>
+            {strictMode && (
+              <label className="flex items-start gap-2.5 rounded-lg border border-border bg-panel/30 px-3 py-2.5 min-h-11 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={aiProtection}
+                  disabled={busy || partsBusy}
+                  onChange={(event) => {
+                    setAiProtection(event.target.checked)
+                    clearPostUploadMessage()
+                  }}
+                  className="w-6 h-6 mt-0.5 accent-silver shrink-0"
+                />
+                <span className="min-w-0">
+                  <span className="block text-xs font-medium text-silver">Защита от ИИ — зерно на 2D-кадрах</span>
+                  <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
+                    {aiProtection
+                      ? 'Включена: в кадры запекаются зерно, водяные знаки, сетка и шум, а просмотрщик добавляет зерно на сессию.'
+                      : 'Выключена: кадры генерируются чистыми, без зерна и шума.'}
+                  </span>
+                </span>
+              </label>
+            )}
             <div className="rounded-lg border border-border bg-panel/30 p-3 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-medium text-silver">Пароль на ссылку</span>
@@ -1312,7 +1340,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
             <div role="note" className="rounded-lg border border-emerald-400/25 bg-emerald-400/5 px-3 py-2.5 text-[11px] text-silver leading-relaxed">
               <span className="font-semibold text-emerald-200">Что увидит клиент: </span>
               {strictMode
-                ? `только 3 проекции 2D и свободный обзор (по ${TURNTABLE_FRAMES} защищённых кадров на проекцию + сетка ракурсов), без 3D-геометрии и STL.`
+                ? `только 3 проекции 2D и свободный обзор (по ${TURNTABLE_FRAMES} кадров на проекцию + сетка ракурсов), без 3D-геометрии и STL. ${aiProtection ? 'Защита от ИИ включена: зерно, шум и водяные знаки на кадрах.' : 'Защита от ИИ выключена: кадры чистые, без зерна и шума.'}`
                 : 'интерактивный 3D-просмотр и правки точками.'}
               {' '}
               {allowDownloads && !strictMode ? 'Скачивание STL и техкарты разрешено.' : 'Скачивание STL и техкарты запрещено.'}

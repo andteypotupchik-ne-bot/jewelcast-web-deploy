@@ -551,6 +551,7 @@ export default function ModelWorkspace() {
             sharePasswordRotatedAt: result.sharePasswordRotatedAt || null,
             shareDownloadsDisabled: Boolean(result.shareDownloadsDisabled),
             shareStrictMode: Boolean(result.shareStrictMode),
+            shareAiProtection: result.shareAiProtection !== false,
             strictModeRequestedAt: result.strictModeRequestedAt || null,
             viewFrames: result.viewFrames ?? null,
             shareAlive: true,
@@ -1561,6 +1562,7 @@ export default function ModelWorkspace() {
         sharePasswordRotatedAt={model.sharePasswordRotatedAt || null}
         shareDownloadsDisabled={model.shareDownloadsDisabled}
         shareStrictMode={model.shareStrictMode}
+        shareAiProtection={model.shareAiProtection !== false}
         viewFrames={model.viewFrames}
         strictModeRequestedAt={model.strictModeRequestedAt}
         shareFinishedAt={model.shareFinishedAt}
@@ -1597,6 +1599,9 @@ export default function ModelWorkspace() {
                 shareStrictMode: has('shareStrictMode')
                   ? Boolean(settings.shareStrictMode)
                   : Boolean(prev.model.shareStrictMode),
+                shareAiProtection: has('shareAiProtection')
+                  ? Boolean(settings.shareAiProtection)
+                  : (prev.model.shareAiProtection !== false),
                 strictModeRequestedAt: has('strictModeRequestedAt')
                   ? (settings.strictModeRequestedAt || null)
                   : (prev.model.strictModeRequestedAt || null),
