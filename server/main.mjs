@@ -331,11 +331,14 @@ const jsonSmall = express.json({ limit: '4mb' })
 // В production с S3/R2 браузер грузит STL напрямую; большой base64-JSON оставляем только для локального фолбэка
 const jsonUpload = express.json({ limit: isS3Configured() ? '12mb' : '280mb' })
 const jsonStones = express.json({ limit: isS3Configured() ? '12mb' : '180mb' })
+// Три проекции 2D-кадров (до 72 data URL) — отдельный лимит, парсится только после requireUser.
+const jsonFrames = express.json({ limit: '32mb' })
 app.use((req, res, next) => {
   // Большой JSON принимаем только у авторизованных загрузок модели и STL камней (после requireUser)
   const normalized = req.path.replace(/\/+$/, '').toLowerCase()
   if (req.method === 'POST' && normalized === '/api/models') return next()
   if (req.method === 'POST' && /^\/api\/models\/[^/]+\/stones$/.test(normalized)) return next()
+  if (req.method === 'POST' && /^\/api\/models\/[^/]+\/view-frames$/.test(normalized)) return next()
   // Дешёвый pre-body лимит для анонимных auth/public JSON, чтобы парсер не молотил тело впустую
   if (req.method === 'POST' && normalized.startsWith('/api/auth/')
     && !checkRateLimit(`prebody-auth:${req.ip}`, 300, 10 * 60 * 1000)) {
@@ -1902,15 +1905,44 @@ function modelReferencesDirectKey(key) {
   ))
 }
 
+const VIEW_FRAME_AXES = ['y', 'x', 'z']
+const VIEW_FRAME_MIN_PER_AXIS = 8
+const VIEW_FRAME_MAX_PER_AXIS = 24
+const VIEW_FRAME_MAX_TOTAL = 72
+const VIEW_FRAME_MAX_TOTAL_BYTES = 20_000_000
+
 function modelViewFramesSummary(model) {
   const frames = model?.viewFrames
   const files = Array.isArray(frames?.files) ? frames.files.filter((item) => item?.storedName) : []
   if (!files.length) return null
+  const rawCounts = frames?.projectionCounts && typeof frames.projectionCounts === 'object'
+    ? frames.projectionCounts
+    : null
+  const projections = {}
+  let offset = 0
+  if (rawCounts) {
+    for (const axis of VIEW_FRAME_AXES) {
+      const count = Number(rawCounts[axis])
+      if (!Number.isInteger(count) || count <= 0) continue
+      if (offset + count > files.length) break
+      projections[axis] = { offset, count }
+      offset += count
+    }
+  }
+  if (!Object.keys(projections).length) {
+    // Старые модели и одиночный оборот: один набор кадров «оборот».
+    projections.y = { offset: 0, count: files.length }
+  } else if (offset < files.length) {
+    projections.y.count += files.length - offset
+  }
+  const axes = VIEW_FRAME_AXES.filter((axis) => projections[axis])
   return {
     count: files.length,
     width: Number(frames.width) || 480,
     height: Number(frames.height) || 360,
     updatedAt: frames.updatedAt || null,
+    axes,
+    projections,
   }
 }
 
@@ -4665,7 +4697,7 @@ app.get('/api/models/:id/model', requireUser, async (req, res) => {
   res.sendFile(localFile)
 })
 
-app.post('/api/models/:id/view-frames', requireUser, async (req, res) => {
+app.post('/api/models/:id/view-frames', requireUser, jsonFrames, async (req, res) => {
   if (DEMO_READONLY && isDemoUser(req.user)) {
     return res.status(403).json({ error: 'demo_readonly', message: 'В демо-режиме нельзя изменять модель.' })
   }
@@ -4675,16 +4707,47 @@ app.post('/api/models/:id/view-frames', requireUser, async (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
   if (viewFramesLocks.has(model.id)) {
-    return res.status(409).json({ error: 'upload_in_progress', message: '2D-оборот уже сохраняется' })
+    return res.status(409).json({ error: 'upload_in_progress', message: '2D-проекции уже сохраняются' })
   }
   const frames = req.body?.frames
-  if (!Array.isArray(frames) || frames.length < 8 || frames.length > 24) {
-    return res.status(400).json({ error: 'bad_frames', message: 'Нужно от 8 до 24 кадров 2D-оборота' })
+  const rawProjections = req.body?.projections
+  let projectionCounts
+  if (rawProjections === undefined || rawProjections === null) {
+    if (!Array.isArray(frames) || frames.length < VIEW_FRAME_MIN_PER_AXIS || frames.length > VIEW_FRAME_MAX_PER_AXIS) {
+      return res.status(400).json({ error: 'bad_frames', message: 'Нужно от 8 до 24 кадров 2D-оборота (или проекции y/x/z по 8–24 кадра)' })
+    }
+    projectionCounts = { y: frames.length, x: 0, z: 0 }
+  } else {
+    if (typeof rawProjections !== 'object' || Array.isArray(rawProjections)) {
+      return res.status(400).json({ error: 'bad_frames', message: 'Некорректное описание проекций 2D-кадров' })
+    }
+    const keys = Object.keys(rawProjections)
+    if (!keys.length || keys.some((axis) => !VIEW_FRAME_AXES.includes(axis))) {
+      return res.status(400).json({ error: 'bad_frames', message: 'Проекции 2D-кадров: допустимы только y, x и z' })
+    }
+    const counts = {}
+    let total = 0
+    for (const axis of keys) {
+      const rawCount = rawProjections[axis]
+      if (!Number.isInteger(rawCount) || rawCount < VIEW_FRAME_MIN_PER_AXIS || rawCount > VIEW_FRAME_MAX_PER_AXIS) {
+        return res.status(400).json({ error: 'bad_frames', message: `В проекции ${axis} должно быть от 8 до 24 кадров` })
+      }
+      counts[axis] = rawCount
+      total += rawCount
+    }
+    if (total > VIEW_FRAME_MAX_TOTAL || !Array.isArray(frames) || frames.length !== total) {
+      return res.status(400).json({ error: 'bad_frames', message: 'Количество кадров не совпадает с проекциями (порядок: y, x, z)' })
+    }
+    projectionCounts = {
+      y: Number.isInteger(counts.y) ? counts.y : 0,
+      x: Number.isInteger(counts.x) ? counts.x : 0,
+      z: Number.isInteger(counts.z) ? counts.z : 0,
+    }
   }
   const width = Number(req.body?.width)
   const height = Number(req.body?.height)
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 160 || width > 1024 || height < 120 || height > 1024) {
-    return res.status(400).json({ error: 'bad_frames', message: 'Некорректный размер кадров 2D-оборота' })
+    return res.status(400).json({ error: 'bad_frames', message: 'Некорректный размер кадров 2D-проекций' })
   }
   const parsedFrames = []
   let totalBytes = 0
@@ -4698,15 +4761,15 @@ app.post('/api/models/:id/view-frames', requireUser, async (req, res) => {
       return res.status(400).json({ error: 'bad_frames', message: `Кадр ${index + 1} должен быть PNG/JPEG/WebP до 400 КБ` })
     }
     totalBytes += parsed.buffer.length
-    if (totalBytes > 6_000_000) {
-      return res.status(413).json({ error: 'too_large', message: 'Суммарный размер 2D-оборота больше 6 МБ' })
+    if (totalBytes > VIEW_FRAME_MAX_TOTAL_BYTES) {
+      return res.status(413).json({ error: 'too_large', message: 'Суммарный размер 2D-кадров больше 20 МБ' })
     }
     parsedFrames.push(parsed)
   }
   const usage = userStorageUsage(req.user.id)
   const oldFramesBytes = (model.viewFrames?.files || []).reduce((sum, item) => sum + (Number(item?.size) || 0), 0)
   if (usage.usedBytes - oldFramesBytes + totalBytes > MAX_USER_STORAGE_BYTES) {
-    return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище для 2D-оборота. Удалите старые модели.' })
+    return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище для 2D-проекций. Удалите старые модели.' })
   }
   viewFramesLocks.add(model.id)
   const savedNames = []
@@ -4725,6 +4788,7 @@ app.post('/api/models/:id/view-frames', requireUser, async (req, res) => {
       width,
       height,
       updatedAt: new Date().toISOString(),
+      projectionCounts,
       files,
     }
     model.updatedAt = model.viewFrames.updatedAt
@@ -4734,8 +4798,8 @@ app.post('/api/models/:id/view-frames', requireUser, async (req, res) => {
     res.json({ ok: true, viewFrames: modelViewFramesSummary(model) })
   } catch (error) {
     await Promise.allSettled(savedNames.map((name) => deleteUploadFile(name)))
-    console.error('Не удалось сохранить 2D-оборот модели:', error.message)
-    if (!res.headersSent) res.status(500).json({ error: 'server_error', message: 'Не удалось сохранить 2D-оборот модели' })
+    console.error('Не удалось сохранить 2D-проекции модели:', error.message)
+    if (!res.headersSent) res.status(500).json({ error: 'server_error', message: 'Не удалось сохранить 2D-проекции модели' })
   } finally {
     viewFramesLocks.delete(model.id)
   }
@@ -5923,28 +5987,37 @@ app.post('/api/public/:token/request-3d', async (req, res) => {
   if (!model.shareStrictMode) {
     return res.status(400).json({ error: 'not_strict', message: 'Ссылка уже открыта в 3D-режиме' })
   }
-  if (!checkRateLimit(`public-request3d:${model.id}:${req.ip}`, 10, 10 * 60 * 1000)
-    || !checkRateLimit(`public-request3d-model:${model.id}`, 40, 10 * 60 * 1000)) {
-    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
-  }
   const visitorId = sanitizeVisitorId(req.body?.visitorId || req.headers['x-visitor-id'])
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
   if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) return res.status(410).json({ error: 'deleted_for_visitor' })
+  // Анти-спам: один запрос от гостя на модель/за 15 минут, не больше 3 от гостя и
+  // 8 с IP на все модели, 6 на модель+IP и 30 на модель за 10 минут.
+  const requestWindowMs = 10 * 60 * 1000
+  if (!checkRateLimit(`public-request3d-visitor:${model.id}:${visitorId}`, 1, 15 * 60 * 1000)
+    || !checkRateLimit(`public-request3d-visitor-global:${visitorId}`, 3, 15 * 60 * 1000)
+    || !checkRateLimit(`public-request3d-ip:${req.ip}`, 8, requestWindowMs)
+    || !checkRateLimit(`public-request3d:${model.id}:${req.ip}`, 6, requestWindowMs)
+    || !checkRateLimit(`public-request3d-model:${model.id}`, 30, requestWindowMs)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
   const previousRequestedAt = model.strictModeRequestedAt || null
+  const previousMs = new Date(previousRequestedAt || 0).getTime()
+  const notifyCooldownMs = 15 * 60 * 1000
+  // Повторные запросы по уже отправленному запросу — идемпотентны: не плодим
+  // события в аналитике и не спамим дизайнеру в Telegram/webhook 15 минут.
+  if (Number.isFinite(previousMs) && Date.now() - previousMs < notifyCooldownMs) {
+    return res.json({ ok: true, requestedAt: previousRequestedAt, alreadyRequested: true })
+  }
   const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
   const requestedAt = new Date().toISOString()
   model.strictModeRequestedAt = requestedAt
   addEvent(model, visitorId, 'request-3d')
   save()
-  const previousMs = new Date(previousRequestedAt || 0).getTime()
-  const repeatedRecently = Number.isFinite(previousMs) && Date.now() - previousMs < 60_000
-  if (!repeatedRecently) {
-    const owner = db.users.find((item) => item.id === model.ownerId)
-    if (owner && !owner.blocked) {
-      void notifyRequest3d({ model, owner, visitorLabel: visitor?.label }).catch((error) => {
-        console.error('Request-3d notification failed:', error.message)
-      })
-    }
+  const owner = db.users.find((item) => item.id === model.ownerId)
+  if (owner && !owner.blocked) {
+    void notifyRequest3d({ model, owner, visitorLabel: visitor?.label }).catch((error) => {
+      console.error('Request-3d notification failed:', error.message)
+    })
   }
   res.json({ ok: true, requestedAt })
 })

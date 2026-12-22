@@ -8,9 +8,10 @@ import { useAuth } from '../AuthContext'
 import { api, formatDate } from '../api'
 import {
   TURNTABLE_FRAMES,
+  TURNTABLE_AXES,
   TURNTABLE_WIDTH,
   TURNTABLE_HEIGHT,
-  makeTurntableFrames,
+  makeTurntableProjections,
 } from '../thumbnail'
 import { CopyIcon, CheckIcon, LinkIcon, ChevronDownIcon, DownloadIcon, EyeIcon, ShieldIcon } from './ui/icons'
 import { linkPasswordError, generateLinkPassword } from '../linkPassword'
@@ -366,7 +367,7 @@ export default function ShareModal({
     ]
     const expiryLabel = formatExpiryForText(expiresAt)
     if (expiryLabel) parts.push(`Ссылка действует до ${expiryLabel}.`)
-    if (strictMode) parts.push('Модель открывается в строгом 2D-режиме: только оборот из кадров, без 3D-геометрии.')
+    if (strictMode) parts.push('Модель открывается в строгом 2D-режиме: только 2D-проекции (оборот, наклон, поворот), без 3D-геометрии.')
     if (hasPassword || password.trim() || passwordOneTime) {
       parts.push(effectiveOneTime
         ? 'Для входа понадобится одноразовый пароль — пришлю его отдельным сообщением; после входа он сменится.'
@@ -389,7 +390,7 @@ export default function ShareModal({
     ]
     const expiryLabel = formatExpiryForText(expiresAt)
     if (expiryLabel) parts.push(`Ссылка действует до ${expiryLabel}.`)
-    if (strictMode) parts.push('Модель открывается в строгом 2D-режиме: только оборот из кадров, без 3D-геометрии.')
+    if (strictMode) parts.push('Модель открывается в строгом 2D-режиме: только 2D-проекции (оборот, наклон, поворот), без 3D-геометрии.')
     if (hasPassword || password.trim() || passwordOneTime) {
       parts.push(effectiveOneTime
         ? 'Для входа понадобится одноразовый пароль — пришлю его отдельным сообщением; после входа он сменится.'
@@ -451,15 +452,15 @@ export default function ShareModal({
     setFramesBusy(true)
     setFramesError('')
     setSettingsError('')
-    setSettingsMessage('Готовим 2D-оборот: рендерим кадры в браузере…')
+    setSettingsMessage('Готовим 2D-проекции: рендерим кадры в браузере…')
     try {
       const response = await fetch(`/api/models/${encodeURIComponent(modelId)}/model`, { credentials: 'include' })
-      if (!response.ok) throw new Error('Не удалось прочитать файл модели для 2D-оборота')
+      if (!response.ok) throw new Error('Не удалось прочитать файл модели для 2D-проекций')
       const buffer = await response.arrayBuffer()
       const geometry = new STLLoader().parse(buffer)
-      let frames = []
+      let projectionSets = {}
       try {
-        frames = makeTurntableFrames(geometry, '#C0C5CE', {
+        projectionSets = makeTurntableProjections(geometry, '#C0C5CE', {
           count: TURNTABLE_FRAMES,
           width: TURNTABLE_WIDTH,
           height: TURNTABLE_HEIGHT,
@@ -467,21 +468,29 @@ export default function ShareModal({
       } finally {
         geometry?.dispose?.()
       }
-      if (!Array.isArray(frames) || frames.length === 0) {
-        throw new Error('Браузер не смог отрендерить 2D-оборот (проверьте WebGL)')
+      const frames = []
+      const projections = {}
+      for (const axis of TURNTABLE_AXES) {
+        const list = Array.isArray(projectionSets?.[axis]) ? projectionSets[axis] : []
+        if (list.length < 8) throw new Error('Браузер не смог отрисовать 2D-проекции (проверьте WebGL)')
+        projections[axis] = list.length
+        frames.push(...list)
       }
-      setSettingsMessage('Сохраняем 2D-оборот на сервере…')
+      if (!frames.length) {
+        throw new Error('Браузер не смог отрисовать 2D-проекции (проверьте WebGL)')
+      }
+      setSettingsMessage('Сохраняем 2D-проекции на сервере…')
       const result = await api.request(`/api/models/${encodeURIComponent(modelId)}/view-frames`, {
         method: 'POST',
-        body: { frames, width: TURNTABLE_WIDTH, height: TURNTABLE_HEIGHT },
+        body: { frames, projections, width: TURNTABLE_WIDTH, height: TURNTABLE_HEIGHT },
       })
       const next = result?.viewFrames || null
-      if (!next?.count) throw new Error('Сервер не сохранил кадры 2D-оборота')
+      if (!next?.count) throw new Error('Сервер не сохранил кадры 2D-проекций')
       setFramesInfo(next)
       onShareSettings?.({ viewFrames: next })
       return next
     } catch (err) {
-      setFramesError(describeRequestError(err, 'Не удалось подготовить 2D-оборот'))
+      setFramesError(describeRequestError(err, 'Не удалось подготовить 2D-проекции'))
       return null
     } finally {
       framesBusyRef.current = false
@@ -1085,12 +1094,13 @@ export default function ShareModal({
                 className="w-6 h-6 mt-0.5 accent-silver shrink-0"
               />
               <span className="min-w-0">
-                <span className="block text-xs font-medium text-silver">Строгий режим — только 2D-оборот, без 3D-геометрии</span>
+                <span className="block text-xs font-medium text-silver">Строгий режим — 2D-проекции (3 ракурса), без 3D-геометрии</span>
                 <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
-                  Клиент увидит {TURNTABLE_FRAMES} водяных кадров оборота и сможет листать их мышью или пальцем.
-                  STL, камни и 3D-геометрия не передаются, правки точками недоступны. Если клиенту понадобятся
-                  правки, он нажмёт «Запросить 3D-правки» — вы получите запрос и снимете эту галочку, чтобы вернуть
-                  интерактивный 3D и правки по этой же ссылке.
+                  Клиент увидит три проекции по {TURNTABLE_FRAMES} кадров: «Оборот» (вокруг вертикали), «Наклон» (вверх-вниз)
+                  и «Поворот» (в плоскости экрана), сможет переключать их и вращать мышью или пальцем. Кадры защищены
+                  водяными знаками, диагональной сеткой и шумом от ИИ-распознавания. STL, камни и 3D-геометрия не передаются,
+                  правки точками недоступны. Если клиенту понадобятся правки, он нажмёт «Запросить 3D-правки» — вы получите
+                  запрос и снимете эту галочку, чтобы вернуть интерактивный 3D и правки по этой же ссылке.
                 </span>
               </span>
             </label>
@@ -1098,8 +1108,8 @@ export default function ShareModal({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-[11px] text-silver">
                   {framesInfo?.count
-                    ? `2D-оборот готов: ${framesInfo.count} кадров${framesInfo.updatedAt ? ` · ${formatDate(framesInfo.updatedAt)}` : ''}`
-                    : '2D-оборот ещё не сгенерирован'}
+                    ? `2D-проекции готовы: ${framesInfo.count} кадров${framesInfo.axes?.length > 1 ? ' · 3 проекции' : ''}${framesInfo.updatedAt ? ` · ${formatDate(framesInfo.updatedAt)}` : ''}`
+                    : '2D-проекции ещё не сгенерированы'}
                 </div>
                 <button
                   type="button"
@@ -1107,12 +1117,13 @@ export default function ShareModal({
                   disabled={framesBusy || savingSettings}
                   className="min-h-11 desktop:min-h-8 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-1.5"
                 >
-                  {framesBusy ? 'Готовим 2D-оборот…' : (framesInfo?.count ? 'Пересоздать 2D-оборот' : 'Сгенерировать 2D-оборот')}
+                  {framesBusy ? 'Готовим 2D-проекции…' : (framesInfo?.count ? 'Пересоздать 2D-проекции' : 'Сгенерировать 2D-проекции')}
                 </button>
               </div>
               <div className="text-[10px] text-muted leading-relaxed">
-                Кадры рендерятся из модели в вашем браузере и хранятся как водяные 2D-изображения. Для существующих
-                моделей без оборота нажмите «Сгенерировать 2D-оборот» перед сохранением строгого режима.
+                Кадры трёх проекций рендерятся из модели в вашем браузере и хранятся как защищённые 2D-изображения
+                (водяные знаки, сетка, шум). Для существующих моделей без проекций нажмите «Сгенерировать 2D-проекции»
+                перед сохранением строгого режима.
               </div>
               {strictModeRequestedAt && strictMode && (
                 <div role="status" className="rounded-lg border border-amber-400/35 bg-amber-400/10 px-3 py-2 text-[11px] text-amber-100 leading-relaxed">

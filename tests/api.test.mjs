@@ -2568,12 +2568,35 @@ test('strict mode: 2D turntable, no geometry, request 3D edits and switch back',
     body: JSON.stringify({ visitorId: visitor }),
   })
   assert.equal(request3d.status, 200)
-  assert.match((await request3d.json()).requestedAt, /^\d{4}-\d{2}-\d{2}T/)
+  const request3dBody = await request3d.json()
+  assert.match(request3dBody.requestedAt, /^\d{4}-\d{2}-\d{2}T/)
   const requestedModel = await owner.request(`/api/models/${modelId}`)
   assert.match(requestedModel.data.model.strictModeRequestedAt || '', /^\d{4}-\d{2}-\d{2}T/)
   assert.equal(requestedModel.data.model.events.some((event) => event.type === 'request-3d'), true)
   const metaAfterRequest = await fetch(`${base}/api/public/${token}`, { headers: pheaders }).then((r) => r.json())
   assert.equal(metaAfterRequest.model.strictRequested, true)
+
+  // Анти-спам запросами: повтор от того же гостя ограничен, другой гость получает
+  // идемпотентный ответ без нового события и без повторного уведомления.
+  const duplicateRequest = await fetch(`${base}/api/public/${token}/request-3d`, {
+    method: 'POST',
+    headers: { ...pheaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ visitorId: visitor }),
+  })
+  assert.equal(duplicateRequest.status, 429)
+  assert.equal((await duplicateRequest.json()).error, 'rate_limited')
+  const otherVisitor = 'strict-visitor-0002'
+  const duplicateOther = await fetch(`${base}/api/public/${token}/request-3d`, {
+    method: 'POST',
+    headers: { 'x-visitor-id': otherVisitor, 'sec-fetch-site': 'same-origin', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ visitorId: otherVisitor }),
+  })
+  assert.equal(duplicateOther.status, 200)
+  const duplicateOtherBody = await duplicateOther.json()
+  assert.equal(duplicateOtherBody.alreadyRequested, true)
+  assert.equal(duplicateOtherBody.requestedAt, request3dBody.requestedAt)
+  const afterDuplicates = await owner.request(`/api/models/${modelId}`)
+  assert.equal(afterDuplicates.data.model.events.filter((event) => event.type === 'request-3d').length, 1)
 
   // Возврат к интерактивному 3D и правкам по той же ссылке.
   const strictOff = await owner.request(`/api/models/${modelId}/share`, {
@@ -2595,6 +2618,49 @@ test('strict mode: 2D turntable, no geometry, request 3D edits and switch back',
   assert.equal(interactiveFile.status, 200)
   assert.equal(interactiveFile.headers.get('x-jewelcast-encoding'), 'jc1')
   await interactiveFile.arrayBuffer()
+
+  // Три проекции строгого просмотра: y (оборот), x (наклон), z (поворот в плоскости экрана).
+  const badProjection = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(16).fill(png), projections: { y: 8, x: 8, z: 8 }, width: 480, height: 360 },
+  })
+  assert.equal(badProjection.status, 400)
+  assert.equal(badProjection.data.error, 'bad_frames')
+  const badAxis = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(8).fill(png), projections: { w: 8 }, width: 480, height: 360 },
+  })
+  assert.equal(badAxis.status, 400)
+  const tooManyAxis = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(25).fill(png), projections: { y: 25 }, width: 480, height: 360 },
+  })
+  assert.equal(tooManyAxis.status, 400)
+  const threeProjections = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: {
+      frames: Array(24).fill(png),
+      projections: { y: 8, x: 8, z: 8 },
+      width: 480,
+      height: 360,
+    },
+  })
+  assert.equal(threeProjections.status, 200)
+  const summary3 = threeProjections.data.viewFrames
+  assert.equal(summary3.count, 24)
+  assert.deepEqual(summary3.axes, ['y', 'x', 'z'])
+  assert.deepEqual(summary3.projections, {
+    y: { offset: 0, count: 8 },
+    x: { offset: 8, count: 8 },
+    z: { offset: 16, count: 8 },
+  })
+  const ownerWithThree = await owner.request(`/api/models/${modelId}`)
+  assert.equal(ownerWithThree.data.model.viewFrames.count, 24)
+  assert.deepEqual(ownerWithThree.data.model.viewFrames.projections.z, { offset: 16, count: 8 })
+  const zFrame = await fetch(`${base}/api/public/${token}/view/23`, { headers: pheaders })
+  assert.equal(zFrame.status, 200)
+  assert.equal(zFrame.headers.get('content-type'), 'image/png')
+  await zFrame.arrayBuffer()
 })
 
 test('existing unverified owner account is approved once by startup migration', async (t) => {

@@ -1,10 +1,36 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Logo from '../ui/Logo'
 import Modal from '../ui/Modal'
 import { Spinner } from '../ui/Bits'
 import { CheckIcon, MessageIcon, TrashIcon } from '../ui/icons'
 
 const DRAG_STEP_PX = 18
+const AXIS_ORDER = ['y', 'x', 'z']
+const AXIS_META = {
+  y: {
+    label: 'Оборот',
+    hint: 'Вращение вокруг вертикали',
+    dragHint: 'Тяните влево/вправо или используйте ← →',
+  },
+  x: {
+    label: 'Наклон',
+    hint: 'Вращение вверх-вниз (вид сверху/снизу)',
+    dragHint: 'Тяните вверх/вниз или используйте ← →',
+  },
+  z: {
+    label: 'Поворот',
+    hint: 'Вращение в плоскости экрана',
+    dragHint: 'Тяните влево/вправо или используйте ← →',
+  },
+}
+
+function seededRandom(seed) {
+  let state = (Number(seed) >>> 0) || 0x9e3779b9
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    return state / 4294967296
+  }
+}
 
 function ChevronIcon({ direction = 'left', className = 'w-5 h-5' }) {
   return (
@@ -28,12 +54,42 @@ export default function StrictPublicView({
   error = '',
   onRetry,
 }) {
-  const count = Math.max(0, Number(model?.viewFrames?.count) || 0)
   const width = Number(model?.viewFrames?.width) || 480
   const height = Number(model?.viewFrames?.height) || 360
   const updatedAt = model?.viewFrames?.updatedAt || ''
+  const projections = useMemo(() => {
+    const raw = model?.viewFrames?.projections
+    if (raw && typeof raw === 'object') {
+      const out = {}
+      for (const axis of AXIS_ORDER) {
+        const item = raw[axis]
+        const itemCount = Number(item?.count)
+        if (!Number.isFinite(itemCount) || itemCount <= 0) continue
+        out[axis] = {
+          offset: Math.max(0, Math.floor(Number(item?.offset) || 0)),
+          count: Math.floor(itemCount),
+        }
+      }
+      if (Object.keys(out).length) return out
+    }
+    const legacyCount = Math.max(0, Number(model?.viewFrames?.count) || 0)
+    return legacyCount ? { y: { offset: 0, count: legacyCount } } : {}
+  }, [model])
+  const axes = useMemo(() => AXIS_ORDER.filter((axis) => projections[axis]?.count > 0), [projections])
+  const totalCount = useMemo(() => axes.reduce((sum, axis) => sum + (projections[axis]?.count || 0), 0), [axes, projections])
+  const [activeAxis, setActiveAxis] = useState('y')
+  useEffect(() => {
+    if (!axes.length) return
+    if (!axes.includes(activeAxis)) setActiveAxis(axes.includes('y') ? 'y' : axes[0])
+  }, [axes, activeAxis])
+  const effectiveAxis = axes.includes(activeAxis) ? activeAxis : (axes.includes('y') ? 'y' : axes[0] || 'y')
+  const activeProjection = projections[effectiveAxis] || null
+  const count = Math.max(0, Number(activeProjection?.count) || 0)
+  const offset = Math.max(0, Number(activeProjection?.offset) || 0)
+  const preloadKey = `${token}:${effectiveAxis}:${offset}:${count}:${updatedAt}`
   const [frameIndex, setFrameIndex] = useState(0)
-  const [preloaded, setPreloaded] = useState(false)
+  const [preloadedKey, setPreloadedKey] = useState('')
+  const preloaded = Boolean(count) && preloadedKey === preloadKey
   const [frameError, setFrameError] = useState('')
   const [autoRotate, setAutoRotate] = useState(false)
   const [requesting, setRequesting] = useState(false)
@@ -43,6 +99,10 @@ export default function StrictPublicView({
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false)
   const dragRef = useRef(null)
   const frameRef = useRef(0)
+  const imageCacheRef = useRef(new Map())
+  const canvasRef = useRef(null)
+  const noiseCanvasRef = useRef(null)
+  const sessionSeedRef = useRef(Math.floor(Math.random() * 0xffffffff))
   frameRef.current = frameIndex
 
   useEffect(() => {
@@ -51,7 +111,13 @@ export default function StrictPublicView({
 
   useEffect(() => {
     setFrameIndex(0)
-  }, [token, count, updatedAt])
+  }, [token, effectiveAxis, offset, updatedAt])
+
+  useEffect(() => {
+    imageCacheRef.current = new Map()
+    noiseCanvasRef.current = null
+    sessionSeedRef.current = Math.floor(Math.random() * 0xffffffff)
+  }, [token, updatedAt])
 
   const frameUrl = useCallback((index) => {
     const query = updatedAt ? `?v=${encodeURIComponent(updatedAt)}` : ''
@@ -59,38 +125,114 @@ export default function StrictPublicView({
   }, [token, updatedAt])
 
   useEffect(() => {
-    if (!count) {
-      setPreloaded(false)
+    if (!count || !effectiveAxis) {
+      setPreloadedKey('')
       return undefined
     }
     let cancelled = false
-    let done = 0
-    setPreloaded(false)
+    setPreloadedKey('')
     setFrameError('')
-    const images = []
-    for (let index = 0; index < count; index += 1) {
+    const total = count
+    let done = 0
+    const cache = imageCacheRef.current
+    const markDone = () => {
+      done += 1
+      if (!cancelled && done >= total) setPreloadedKey(preloadKey)
+    }
+    for (let index = 0; index < total; index += 1) {
+      const flatIndex = offset + index
+      const existing = cache.get(flatIndex)
+      if (existing?.complete && existing.naturalWidth > 0) {
+        markDone()
+        continue
+      }
+      if (existing) cache.delete(flatIndex)
       const image = new Image()
       image.decoding = 'async'
-      const finish = () => {
-        done += 1
-        if (!cancelled && done >= count) setPreloaded(true)
+      cache.set(flatIndex, image)
+      image.onload = () => {
+        image.onload = null
+        image.onerror = null
+        markDone()
       }
-      image.onload = finish
       image.onerror = () => {
-        if (!cancelled) setFrameError('Не удалось загрузить кадры 2D-оборота')
-        finish()
+        image.onload = null
+        image.onerror = null
+        if (!cancelled) setFrameError('Не удалось загрузить кадры 2D-проекций')
+        markDone()
       }
-      image.src = frameUrl(index)
-      images.push(image)
+      image.src = frameUrl(flatIndex)
     }
     return () => {
       cancelled = true
-      for (const image of images) {
-        image.onload = null
-        image.onerror = null
-      }
     }
-  }, [count, frameUrl])
+  }, [count, offset, effectiveAxis, frameUrl, preloadKey])
+
+  const getNoiseCanvas = useCallback(() => {
+    if (noiseCanvasRef.current) return noiseCanvasRef.current
+    const canvas = document.createElement('canvas')
+    canvas.width = 240
+    canvas.height = 180
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    const data = ctx.createImageData(canvas.width, canvas.height)
+    const rnd = seededRandom(sessionSeedRef.current ^ 0x51ed270b)
+    for (let index = 0; index < data.data.length; index += 4) {
+      const value = Math.floor(rnd() * 256)
+      data.data[index] = value
+      data.data[index + 1] = value
+      data.data[index + 2] = value
+      data.data[index + 3] = 255
+    }
+    ctx.putImageData(data, 0, 0)
+    noiseCanvasRef.current = canvas
+    return canvas
+  }, [])
+
+  const drawFrame = useCallback(() => {
+    if (!preloaded || !effectiveAxis) return
+    const canvas = canvasRef.current
+    const image = imageCacheRef.current.get(offset + frameIndex)
+    if (!canvas || !image || !image.complete || !image.naturalWidth) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.clearRect(0, 0, width, height)
+    const rnd = seededRandom((sessionSeedRef.current ^ Math.imul(offset + frameIndex + 1, 2654435761)) >>> 0)
+    const angle = (rnd() - 0.5) * 0.012
+    const dx = (rnd() - 0.5) * 2.4
+    const dy = (rnd() - 0.5) * 2.4
+    // Случайный микросдвиг/наклон и шум на сессию: скриншоты и кадры у разных
+    // зрителей отличаются, что мешает пакетному ИИ-распознаванию и скрейпингу.
+    ctx.save()
+    ctx.translate(width / 2 + dx, height / 2 + dy)
+    ctx.rotate(angle)
+    ctx.scale(1.035, 1.035)
+    ctx.drawImage(image, -width / 2, -height / 2, width, height)
+    ctx.restore()
+    const noise = getNoiseCanvas()
+    if (noise) {
+      ctx.save()
+      ctx.globalCompositeOperation = 'source-atop'
+      ctx.globalAlpha = 0.11 + rnd() * 0.05
+      ctx.imageSmoothingEnabled = false
+      ctx.drawImage(noise, 0, 0, width, height)
+      ctx.restore()
+    }
+    ctx.save()
+    ctx.globalAlpha = 0.075
+    ctx.fillStyle = '#ffffff'
+    ctx.font = '700 11px Arial, sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.translate(width / 2, height / 2)
+    ctx.rotate(-Math.PI / 7)
+    ctx.fillText('JewelCast - ANTI-AI VIEW - DO NOT COPY', (rnd() - 0.5) * 36, (rnd() - 0.5) * 44)
+    ctx.restore()
+  }, [preloaded, effectiveAxis, offset, frameIndex, width, height, getNoiseCanvas])
+
+  useEffect(() => {
+    drawFrame()
+  }, [drawFrame])
 
   useEffect(() => {
     if (!autoRotate || count <= 1) return undefined
@@ -108,7 +250,13 @@ export default function StrictPublicView({
 
   const handlePointerDown = (event) => {
     if (count <= 1 || event.button > 0) return
-    dragRef.current = { pointerId: event.pointerId, startX: event.clientX, startIndex: frameRef.current, moved: false }
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startIndex: frameRef.current,
+      moved: false,
+    }
     try {
       event.currentTarget.setPointerCapture?.(event.pointerId)
     } catch {
@@ -119,7 +267,9 @@ export default function StrictPublicView({
   const handlePointerMove = (event) => {
     const drag = dragRef.current
     if (!drag || drag.pointerId !== event.pointerId) return
-    const delta = Math.round((drag.startX - event.clientX) / DRAG_STEP_PX)
+    const delta = effectiveAxis === 'x'
+      ? Math.round((drag.startY - event.clientY) / DRAG_STEP_PX)
+      : Math.round((drag.startX - event.clientX) / DRAG_STEP_PX)
     if (delta === 0) return
     drag.moved = true
     setFrameIndex(((drag.startIndex + delta) % count + count) % count)
@@ -137,11 +287,16 @@ export default function StrictPublicView({
   }
 
   const handleKeyDown = (event) => {
+    const key = String(event.key || '').toLowerCase()
+    if ((event.ctrlKey || event.metaKey) && (key === 's' || key === 'p')) {
+      event.preventDefault()
+      return
+    }
     if (count <= 1) return
-    if (event.key === 'ArrowLeft') {
+    if (event.key === 'ArrowLeft' || (effectiveAxis === 'x' && event.key === 'ArrowUp')) {
       event.preventDefault()
       shiftFrame(-1)
-    } else if (event.key === 'ArrowRight') {
+    } else if (event.key === 'ArrowRight' || (effectiveAxis === 'x' && event.key === 'ArrowDown')) {
       event.preventDefault()
       shiftFrame(1)
     }
@@ -177,7 +332,7 @@ export default function StrictPublicView({
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-400/10 px-2.5 py-1 text-[10px] font-medium text-amber-100">
-            Строгий режим · 2D-оборот
+            Строгий режим · {axes.length > 1 ? '2D · 3 проекции' : '2D-оборот'}
           </span>
           <Logo compact />
         </div>
@@ -197,8 +352,12 @@ export default function StrictPublicView({
       <div className="flex-1 min-h-0 overflow-y-auto">
         <div className="mx-auto w-full max-w-5xl px-3 sm:px-5 py-4 space-y-4">
           <div className="rounded-2xl border border-amber-400/25 bg-amber-400/5 px-3.5 py-3 text-[11px] leading-relaxed text-amber-100/90">
-            <b className="text-amber-100">Строгий просмотр.</b> Клиенту передаётся только 2D-оборот из {count || 16} кадров с водяным знаком —
-            без STL, камней и 3D-геометрии. Линейка, сечение и правки точками в этом режиме недоступны.
+            <b className="text-amber-100">Строгий просмотр.</b> Клиенту передаются только 2D-проекции из {totalCount || count || 16} кадров
+            с водяными знаками, шумом и защитой от ИИ-распознавания — без STL, камней и 3D-геометрии.
+            {axes.length > 1
+              ? ' Доступны три проекции: «Оборот», «Наклон» и «Поворот» — переключайте вкладки и вращайте кадры мышью или пальцем.'
+              : ' Кадры можно листать мышью или пальцем.'}
+            {' '}Линейка, сечение и правки точками в этом режиме недоступны.
           </div>
 
           {error && (
@@ -225,9 +384,36 @@ export default function StrictPublicView({
             </div>
           ) : (
             <div className="rounded-2xl border border-border bg-panel overflow-hidden shadow-2xl">
+              {axes.length > 1 && (
+                <div role="group" aria-label="Проекция 2D-модели" className="flex flex-wrap items-center gap-1.5 border-b border-border bg-bg/40 px-3 py-2">
+                  {axes.map((axis) => {
+                    const meta = AXIS_META[axis] || { label: axis }
+                    const active = axis === effectiveAxis
+                    return (
+                      <button
+                        key={axis}
+                        type="button"
+                        aria-pressed={active}
+                        title={meta.hint}
+                        onClick={() => setActiveAxis(axis)}
+                        className={`min-h-11 px-3 rounded-xl border text-xs font-medium transition ${
+                          active
+                            ? 'border-silver bg-silver text-bg'
+                            : 'border-border text-silver hover:border-silver/50'
+                        }`}
+                      >
+                        {meta.label}
+                      </button>
+                    )
+                  })}
+                  <span className="ml-auto hidden sm:inline text-[10px] text-muted">
+                    {AXIS_META[effectiveAxis]?.hint}
+                  </span>
+                </div>
+              )}
               <div
                 role="group"
-                aria-label={`2D-оборот модели «${model?.name || 'Модель'}». Стрелки влево и вправо переключают кадры, можно тянуть мышью или пальцем.`}
+                aria-label={`2D-проекция «${AXIS_META[effectiveAxis]?.label || 'Оборот'}» модели «${model?.name || 'Модель'}». ${AXIS_META[effectiveAxis]?.dragHint || 'Тяните мышью или пальцем.'}`}
                 tabIndex={0}
                 onKeyDown={handleKeyDown}
                 onPointerDown={handlePointerDown}
@@ -240,7 +426,7 @@ export default function StrictPublicView({
               >
                 {!preloaded && !frameError && (
                   <div className="absolute inset-0 flex items-center justify-center text-xs text-muted gap-2" role="status">
-                    <Spinner className="w-5 h-5" label="" /> Загружаем 2D-оборот…
+                    <Spinner className="w-5 h-5" label="" /> Загружаем 2D-проекции…
                   </div>
                 )}
                 {frameError && (
@@ -258,13 +444,12 @@ export default function StrictPublicView({
                   </div>
                 )}
                 {!frameError && (
-                  <img
-                    src={frameUrl(frameIndex)}
-                    alt={`${model?.name || 'Модель'} — кадр ${frameIndex + 1} из ${count}`}
+                  <canvas
+                    ref={canvasRef}
                     width={width}
                     height={height}
-                    draggable={false}
-                    onError={() => setFrameError('Не удалось загрузить кадр 2D-оборота')}
+                    role="img"
+                    aria-label={`${model?.name || 'Модель'} — ${AXIS_META[effectiveAxis]?.label || 'Оборот'}, кадр ${frameIndex + 1} из ${count}`}
                     className={`block w-full h-full object-contain pointer-events-none transition-opacity duration-200 ${preloaded ? 'opacity-100' : 'opacity-0'}`}
                   />
                 )}
@@ -314,7 +499,7 @@ export default function StrictPublicView({
                   </button>
                 </div>
                 <div className="text-[10px] text-muted leading-relaxed text-right">
-                  Тяните мышью/пальцем или используйте ← →
+                  {AXIS_META[effectiveAxis]?.dragHint || 'Тяните мышью/пальцем или используйте ← →'}
                 </div>
               </div>
             </div>

@@ -13,9 +13,10 @@ import {
 } from '../upload'
 import {
   TURNTABLE_FRAMES,
+  TURNTABLE_AXES,
   TURNTABLE_WIDTH,
   TURNTABLE_HEIGHT,
-  makeTurntableFrames,
+  makeTurntableProjections,
 } from '../thumbnail'
 import { linkPasswordError, generateLinkPassword } from '../linkPassword'
 import { UploadIcon, PlusIcon, TrashIcon, ChevronDownIcon, ShieldIcon } from './ui/icons'
@@ -25,7 +26,7 @@ const SECURITY_PRESETS = [
     id: 'strict',
     label: 'Максимальная защита',
     hint: 'Рекомендуется',
-    desc: 'Только 2D-оборот, без 3D и скачивания. Одноразовый пароль, ссылка на 7 дней.',
+    desc: 'Три 2D-проекции без 3D и скачивания. Одноразовый пароль, ссылка на 7 дней.',
   },
   {
     id: 'edits',
@@ -285,14 +286,14 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     if (stillCurrent()) setPhase('Создаём ссылку для клиента…')
     await api.request(`/api/models/${encodeURIComponent(modelId)}/share`, { method: 'POST', signal })
     if (strictMode) {
-      if (stillCurrent()) setPhase('Готовим 2D-оборот для строгого режима…')
+      if (stillCurrent()) setPhase('Готовим 2D-проекции для строгого режима…')
       const file = prepared?.file
-      if (!file) throw new Error('Файл модели недоступен для 2D-оборота')
+      if (!file) throw new Error('Файл модели недоступен для 2D-проекций')
       let buffer
       try {
         buffer = await file.arrayBuffer()
       } catch {
-        throw new Error('Не удалось прочитать файл для 2D-оборота')
+        throw new Error('Не удалось прочитать файл для 2D-проекций')
       }
       if (signal?.aborted) {
         const aborted = new Error('Операция отменена')
@@ -300,9 +301,9 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
         throw aborted
       }
       const geometry = new STLLoader().parse(buffer)
-      let frames = []
+      let projectionSets = {}
       try {
-        frames = makeTurntableFrames(geometry, '#C0C5CE', {
+        projectionSets = makeTurntableProjections(geometry, '#C0C5CE', {
           count: TURNTABLE_FRAMES,
           width: TURNTABLE_WIDTH,
           height: TURNTABLE_HEIGHT,
@@ -310,13 +311,18 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
       } finally {
         geometry?.dispose?.()
       }
-      if (!Array.isArray(frames) || frames.length === 0) {
-        throw new Error('Браузер не смог отрисовать 2D-оборот (проверьте WebGL)')
+      const frames = []
+      const projections = {}
+      for (const axis of TURNTABLE_AXES) {
+        const list = Array.isArray(projectionSets?.[axis]) ? projectionSets[axis] : []
+        if (list.length < 8) throw new Error('Браузер не смог отрисовать 2D-проекции (проверьте WebGL)')
+        projections[axis] = list.length
+        frames.push(...list)
       }
-      if (stillCurrent()) setPhase('Сохраняем 2D-кадры на сервере…')
+      if (stillCurrent()) setPhase('Сохраняем 2D-проекции на сервере…')
       await api.request(`/api/models/${encodeURIComponent(modelId)}/view-frames`, {
         method: 'POST',
-        body: { frames, width: TURNTABLE_WIDTH, height: TURNTABLE_HEIGHT },
+        body: { frames, projections, width: TURNTABLE_WIDTH, height: TURNTABLE_HEIGHT },
         signal,
       })
     }
@@ -386,7 +392,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     setBusy(true)
     setError('')
     setNotice('')
-    setPhase(strictMode ? 'Готовим 2D-оборот и защиту ссылки…' : 'Настраиваем защиту ссылки…')
+    setPhase(strictMode ? 'Готовим 2D-проекции и защиту ссылки…' : 'Настраиваем защиту ссылки…')
     try {
       const outcome = await applyPostUploadSecurity(postUpload, signal, stillCurrent)
       if (outcome.ok && stillCurrent()) onClose?.()
@@ -1144,9 +1150,9 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
                   className="w-6 h-6 mt-0.5 accent-silver shrink-0"
                 />
                 <span className="min-w-0">
-                  <span className="block text-xs font-medium text-silver">Строгий 2D-режим</span>
+                  <span className="block text-xs font-medium text-silver">Строгий 2D-режим (3 проекции)</span>
                   <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
-                    Только {TURNTABLE_FRAMES} кадров оборота с водяным знаком. 3D-геометрия и STL не передаются, правки точками недоступны.
+                    Три набора по {TURNTABLE_FRAMES} кадров: оборот, наклон и поворот. 3D-геометрия и STL не передаются, кадры защищены водяными знаками и шумом от ИИ-распознавания.
                   </span>
                 </span>
               </label>
@@ -1287,7 +1293,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
             <div role="note" className="rounded-lg border border-emerald-400/25 bg-emerald-400/5 px-3 py-2.5 text-[11px] text-silver leading-relaxed">
               <span className="font-semibold text-emerald-200">Что увидит клиент: </span>
               {strictMode
-                ? `только 2D-оборот (${TURNTABLE_FRAMES} водяных кадров), без 3D-геометрии и STL.`
+                ? `только 3 проекции 2D (по ${TURNTABLE_FRAMES} защищённых кадров: оборот, наклон, поворот), без 3D-геометрии и STL.`
                 : 'интерактивный 3D-просмотр и правки точками.'}
               {' '}
               {allowDownloads && !strictMode ? 'Скачивание STL и техкарты разрешено.' : 'Скачивание STL и техкарты запрещено.'}
