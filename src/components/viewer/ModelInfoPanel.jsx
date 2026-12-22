@@ -11,7 +11,6 @@ export default function ModelInfoPanel({
   stats,
   meshCheck,
   partName,
-  onTogglePortfolio,
   onDownloadModel,
   onDownloadCard,
   onImportStones,
@@ -134,20 +133,6 @@ export default function ModelInfoPanel({
           {model.ownerName && <Row label="Дизайнер" value={model.ownerName} />}
         </div>
       </div>
-
-      {onTogglePortfolio && (
-        <button
-          type="button"
-          onClick={onTogglePortfolio}
-          className={`w-full h-11 desktop:h-9 rounded-lg border text-xs desktop:text-[11px] font-medium transition-colors ${
-            model.portfolioVisible
-              ? 'border-emerald-400/30 text-emerald-300 hover:bg-emerald-400/10'
-              : 'border-border text-muted hover:text-silver hover:border-silver/40'
-          }`}
-        >
-          {model.portfolioVisible ? 'Показывается в портфолио — скрыть' : 'Показать модель в портфолио'}
-        </button>
-      )}
 
       {downloadsDisabled && (
         <div className="rounded-lg border border-border bg-bg/40 px-3 py-2.5 text-[11px] text-muted leading-relaxed">

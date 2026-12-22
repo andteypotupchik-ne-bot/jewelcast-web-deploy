@@ -795,20 +795,29 @@ function extractEdgesInWorker(geometry) {
       worker.terminate()
       resolve(value)
     }
+    const fallback = () => {
+      try {
+        finish(extractEdgesSync(geometry))
+      } catch {
+        finish(new Float32Array(0))
+      }
+    }
     worker.onmessage = (event) => {
       const data = event.data || {}
       if (!data.ok || !data.positions) {
-        finish(new Float32Array(0))
+        // Воркер не смог построить рёбра — не теряем контуры, считаем синхронно.
+        fallback()
         return
       }
       finish(new Float32Array(data.positions))
     }
-    worker.onerror = () => finish(new Float32Array(0))
+    worker.onerror = fallback
+    worker.onmessageerror = fallback
     const positions = geometry.attributes.position.array.slice()
     try {
       worker.postMessage({ positions, threshold: 6 }, [positions.buffer])
     } catch {
-      finish(new Float32Array(0))
+      fallback()
     }
   })
 }

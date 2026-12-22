@@ -31,7 +31,7 @@ import { canDeliverEmail, sendEmail } from './email.js'
 import {
   createTwoFactorSecret,
   buildOtpAuthUrl,
-  verifyTotp,
+  findValidTotpStep,
   verifyUserTwoFactor,
   generateRecoveryCodes,
   hashRecoveryCodes,
@@ -305,6 +305,7 @@ const pendingUploads = new Map()
 const uploadLocks = new Set()
 const stonesLocks = new Set()
 const activeLargeUploads = new Set()
+const portfolioUploadLocks = new Set()
 const twoFactorChallenges = new Map()
 const pendingRegistrations = new Map()
 const DUMMY_PASSWORD_SALT = '00000000000000000000000000000000'
@@ -497,9 +498,18 @@ function attachStream(map, key, req, res, options = {}) {
     visitorId: String(visitorId || ''),
     cleanup: null,
   }
+  const socket = req.socket
+  const teardown = [
+    [req, 'close'],
+    [req, 'aborted'],
+    [req, 'error'],
+    [res, 'close'],
+    [res, 'error'],
+  ]
   let cleaned = false
   let heartbeat = null
   let expiryTimer = null
+  const onClose = () => cleanup()
   const cleanup = () => {
     if (cleaned) return
     cleaned = true
@@ -507,16 +517,27 @@ function attachStream(map, key, req, res, options = {}) {
     if (expiryTimer) clearTimeout(expiryTimer)
     set.delete(client)
     if (set.size === 0 && map.get(key) === set) map.delete(key)
+    for (const [target, event] of teardown) {
+      try {
+        if (typeof target.off === 'function') target.off(event, onClose)
+        else target.removeListener?.(event, onClose)
+      } catch {
+        // ignore
+      }
+    }
+    if (socket) {
+      try {
+        if (typeof socket.off === 'function') socket.off('error', onClose)
+        else socket.removeListener?.('error', onClose)
+      } catch {
+        // ignore
+      }
+    }
   }
   client.cleanup = cleanup
   set.add(client)
-  const onClose = () => cleanup()
-  req.on('close', onClose)
-  req.on('aborted', onClose)
-  req.on('error', onClose)
-  res.on('close', onClose)
-  res.on('error', onClose)
-  req.socket?.on?.('error', onClose)
+  for (const [target, event] of teardown) target.on?.(event, onClose)
+  socket?.on?.('error', onClose)
   try {
     res.setHeader('Content-Type', 'text/event-stream')
     res.setHeader('Cache-Control', 'no-store, no-transform')
@@ -722,6 +743,7 @@ async function checkPublicAccess(req, res, model) {
   const reserved = reserveRateLimitAttempt([
     [`link-password-ip-model:${model.id}:${req.ip}`, 25],
     [`link-password-ip:${req.ip}`, 120],
+    [`link-password-model:${model.id}`, 300],
   ], windowMs)
   if (!reserved) {
     res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток ввода пароля. Попробуйте позже.' })
@@ -1352,10 +1374,10 @@ function isValidDirectKey(userId, key) {
   return pattern.test(key)
 }
 
-async function inspectDirectStl(key) {
+async function inspectDirectStl(key, maxBytes = 150 * 1024 * 1024) {
   const head = await headS3File(key)
   if (!head) return { error: 'missing' }
-  if (head.size > 150 * 1024 * 1024) return { error: 'too_large' }
+  if (head.size > maxBytes) return { error: 'too_large' }
   if (head.size < 15) return { error: 'bad_file' }
   const prefix = await getS3FileRange(key, 0, Math.min(4095, head.size - 1))
   if (!looksLikeStlPrefix(prefix, head.size)) return { error: 'bad_file' }
@@ -1629,25 +1651,21 @@ function buildEmailHtml({ title, paragraphs, link, linkLabel }) {
 }
 
 async function sendVerificationEmail(user, rawToken) {
-  try {
-    const base = getAppUrl()
-    if (!/^https?:\/\//i.test(base)) throw new Error('APP_URL не настроен')
-    const link = `${base}/#/verify-email?token=${rawToken}`
-    const text = `Здравствуйте, ${user.name}!\n\nПодтвердите email для аккаунта JewelCast:\n${link}\n\nСсылка действует 24 часа. Если вы не регистрировались, просто проигнорируйте письмо.`
-    await sendEmail({
-      to: user.email,
-      subject: 'JewelCast — подтверждение email',
-      text,
-      html: buildEmailHtml({
-        title: 'Подтвердите email',
-        paragraphs: [`Здравствуйте, ${user.name}!`, 'Подтвердите email для аккаунта JewelCast. Ссылка действует 24 часа.'],
-        link,
-        linkLabel: 'Подтвердить email',
-      }),
-    })
-  } catch (error) {
-    console.error('Не удалось отправить письмо подтверждения:', error.message)
-  }
+  const base = getAppUrl()
+  if (!/^https?:\/\//i.test(base)) throw new Error('APP_URL не настроен')
+  const link = `${base}/#/verify-email?token=${rawToken}`
+  const text = `Здравствуйте, ${user.name}!\n\nПодтвердите email для аккаунта JewelCast:\n${link}\n\nСсылка действует 24 часа. Если вы не регистрировались, просто проигнорируйте письмо.`
+  await sendEmail({
+    to: user.email,
+    subject: 'JewelCast — подтверждение email',
+    text,
+    html: buildEmailHtml({
+      title: 'Подтвердите email',
+      paragraphs: [`Здравствуйте, ${user.name}!`, 'Подтвердите email для аккаунта JewelCast. Ссылка действует 24 часа.'],
+      link,
+      linkLabel: 'Подтвердить email',
+    }),
+  })
 }
 
 async function sendPasswordResetEmail(user, rawToken) {
@@ -1803,7 +1821,11 @@ app.post('/api/auth/register', async (req, res) => {
   const token = createSession(user.id)
   setSessionCookie(res, token)
   save()
-  if (canDeliverEmail()) void sendVerificationEmail(user, verify.raw)
+  if (canDeliverEmail()) {
+    void sendVerificationEmail(user, verify.raw).catch((error) => {
+      console.error('Не удалось отправить письмо подтверждения:', error.message)
+    })
+  }
   res.json({ user: publicUser(user) })
 })
 
@@ -2094,8 +2116,12 @@ app.post('/api/auth/verify-email', (req, res) => {
   delete user.verifyTokenHash
   delete user.verifyTokenExpiresAt
   // Если подтверждённый email совпал с ADMIN_EMAILS, пользователь становится владельцем:
-  // его существующие сессии сразу получают короткий админский TTL.
-  if (isAdminUser(user)) markAdminSessions(user.id)
+  // его существующие сессии сразу получают короткий админский TTL, а старые SSE-потоки
+  // закрываем, чтобы они переподключились с новым сроком.
+  if (isAdminUser(user)) {
+    markAdminSessions(user.id)
+    closeUserAuthStreams(user.id)
+  }
   save()
   res.json({ ok: true })
 })
@@ -2202,10 +2228,17 @@ app.post('/api/me/verify-email/resend', requireUser, async (req, res) => {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
   }
   const verify = createEmailToken()
+  try {
+    await sendVerificationEmail(req.user, verify.raw)
+  } catch (error) {
+    console.error('Не удалось отправить письмо подтверждения:', error.message)
+    return res.status(502).json({ error: 'email_send_failed', message: 'Не удалось отправить письмо. Попробуйте позже.' })
+  }
+  // Новый токен сохраняем только после успешной отправки, чтобы при сбое
+  // почты прежняя ссылка подтверждения оставалась рабочей.
   req.user.verifyTokenHash = verify.hash
   req.user.verifyTokenExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
   save()
-  await sendVerificationEmail(req.user, verify.raw)
   res.json({ ok: true })
 })
 
@@ -2254,12 +2287,14 @@ app.post('/api/me/2fa/enable', requireUser, (req, res) => {
     return res.status(400).json({ error: 'setup_expired', message: 'Настройка истекла — начните заново' })
   }
   const code = String(req.body?.code || '')
-  if (!verifyTotp(pendingSecret, code)) {
+  const usedStep = findValidTotpStep(pendingSecret, code)
+  if (usedStep === null) {
     return res.status(400).json({ error: 'bad_two_factor_code', message: 'Неверный код из приложения-аутентификатора' })
   }
   const recoveryCodes = generateRecoveryCodes(10)
   req.user.twoFactorSecret = pendingSecret
   req.user.twoFactorMethod = 'totp'
+  req.user.twoFactorLastUsedStep = usedStep
   req.user.twoFactorEnabledAt = new Date().toISOString()
   req.user.twoFactorRecoveryHashes = hashRecoveryCodes(recoveryCodes)
   delete req.user.twoFactorPendingSecret
@@ -2454,7 +2489,6 @@ app.get('/api/me/export', requireUser, (req, res) => {
       stats: model.stats,
       meshCheck: model.meshCheck,
       smoothing: model.smoothing !== false,
-      portfolioVisible: Boolean(model.portfolioVisible),
       stones: model.stones
         ? { fileName: model.stones.fileName, size: model.stones.size, createdAt: model.stones.createdAt }
         : null,
@@ -2811,7 +2845,7 @@ async function createModel(req, res) {
     }
     if (info.error === 'too_large') {
       await cleanupDirectUploads()
-      return res.status(413).json({ error: 'bad_file', message: 'Файл слишком большой (макс. 150 МБ)' })
+      return res.status(413).json({ error: 'too_large', message: 'Файл слишком большой (макс. 150 МБ)' })
     }
     if (info.error === 'bad_file') {
       await cleanupDirectUploads()
@@ -2821,7 +2855,7 @@ async function createModel(req, res) {
   } else {
     const decoded = decodeBase64Strict(dataBase64, 150 * 1024 * 1024)
     if (decoded.error === 'too_large') {
-      return res.status(413).json({ error: 'bad_file', message: 'Файл слишком большой (макс. 150 МБ)' })
+      return res.status(413).json({ error: 'too_large', message: 'Файл слишком большой (макс. 150 МБ)' })
     }
     if (!decoded.buffer) {
       return res.status(400).json({ error: 'no_file', message: 'Не передан корректный файл модели' })
@@ -2989,7 +3023,7 @@ app.get('/api/models/:id', requireUser, (req, res) => {
   const events = (model.events || [])
     .slice()
     .reverse()
-    .slice(0, 500)
+    .slice(0, 2000)
     .map((e) => ({
       id: e.id,
       type: e.type,
@@ -3176,18 +3210,18 @@ app.post('/api/models/:id/stones', requireUser, stonesUploadGate, jsonStones, as
         return res.status(400).json({ error: 'bad_key', message: 'Этот файл уже используется другой моделью' })
       }
       storedName = key
-      const info = await inspectDirectStl(key)
+      const info = await inspectDirectStl(key, MAX_STONES_BYTES)
       if (info.error === 'missing') {
         await cleanupNew()
         return res.status(400).json({ error: 'upload_not_found', message: 'Загруженный файл не найден в хранилище' })
       }
-      if (info.error === 'too_large' || info.error === 'bad_file') {
-        await cleanupNew()
-        return res.status(400).json({ error: 'bad_file', message: 'Файл камней не похож на STL' })
-      }
-      if (info.size > MAX_STONES_BYTES) {
+      if (info.error === 'too_large' || info.size > MAX_STONES_BYTES) {
         await cleanupNew()
         return res.status(413).json({ error: 'too_large', message: 'Файл камней слишком большой' })
+      }
+      if (info.error === 'bad_file') {
+        await cleanupNew()
+        return res.status(400).json({ error: 'bad_file', message: 'Файл камней не похож на STL' })
       }
       size = info.size
     } else {
@@ -3202,9 +3236,9 @@ app.post('/api/models/:id/stones', requireUser, stonesUploadGate, jsonStones, as
       size = decoded.buffer.length
       await saveUploadFile(storedName, decoded.buffer)
     }
-    if (model.deletedAt) {
+    if (!db.models.includes(model) || model.deletedAt || !db.users.some((u) => u.id === req.user.id && !u.blocked)) {
       await cleanupNew()
-      return res.status(404).json({ error: 'not_found', message: 'Модель уже удалена' })
+      return res.status(404).json({ error: 'not_found', message: 'Модель или аккаунт уже удалены' })
     }
     const { usedBytes } = userStorageUsage(req.user.id)
     const usedWithoutOld = Math.max(0, usedBytes - (Number(model.stones?.size) || 0))
@@ -3328,7 +3362,7 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
       nextPasswordSalt = null
       nextPasswordHash = null
     } else {
-      const password = String(raw)
+      const password = String(raw).trim()
       if (password.length < 8) return res.status(400).json({ error: 'bad_password', message: 'Пароль на ссылку минимум 8 символов' })
       if (password.length > 100) return res.status(400).json({ error: 'bad_password', message: 'Пароль на ссылку слишком длинный' })
       if (!checkRateLimit(`share-password:${req.user.id}`, 30, 10 * 60 * 1000)) {
@@ -3906,8 +3940,14 @@ app.get('/api/public/:token/model', async (req, res) => {
   if (!localFile) return res.status(404).json({ error: 'file_missing' })
   if (downloadRequested) {
     const downloadId = crypto.randomBytes(6).toString('hex')
+    const rawShrink = Number(req.query.shrinkPct)
+    const shrinkPct = Number.isFinite(rawShrink) && rawShrink >= 0 && rawShrink <= 25 ? rawShrink : null
     ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
-    addEvent(model, visitorId, 'download-model', { kind: 'public-download', downloadId })
+    addEvent(model, visitorId, 'download-model', {
+      kind: 'public-download',
+      downloadId,
+      ...(shrinkPct !== null ? { shrinkPct } : {}),
+    })
     saveSoon()
     res.setHeader('X-JewelCast-Download-Id', downloadId)
     await streamPublicStl(res, localFile, resolved.fileName, publicStlWatermark(visitorId, req.params.token, downloadId))
@@ -4166,45 +4206,63 @@ app.post('/api/me/portfolio/works', requireUser, async (req, res) => {
   if (!checkRateLimit(`portfolio-work-upload:${req.user.id}`, 12, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок работ. Попробуйте позже.' })
   }
-  const works = ensurePortfolioWorks(req.user)
-  if (works.length >= MAX_PORTFOLIO_WORKS) {
-    return res.status(409).json({ error: 'too_many_works', message: `Можно добавить не больше ${MAX_PORTFOLIO_WORKS} работ` })
-  }
   const parsed = parsePortfolioImage(req.body?.imageDataUrl)
   if (!parsed) {
     return res.status(400).json({ error: 'bad_image', message: 'Загрузите изображение JPEG, PNG или WebP до 2 МБ' })
   }
-  const title = String(req.body?.title || '').trim().slice(0, 80) || 'Работа'
-  const description = String(req.body?.description || '').trim().slice(0, 400)
-  const width = portfolioDimension(req.body?.width)
-  const height = portfolioDimension(req.body?.height)
-  const id = crypto.randomUUID()
-  const storedName = `portfolio-${req.user.id}-${id}.${parsed.ext}`
+  if (portfolioUploadLocks.has(req.user.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения другой загрузки' })
+  }
+  portfolioUploadLocks.add(req.user.id)
+  let storedName = ''
+  let stored = false
   try {
+    const works = ensurePortfolioWorks(req.user)
+    if (works.length >= MAX_PORTFOLIO_WORKS) {
+      return res.status(409).json({ error: 'too_many_works', message: `Можно добавить не больше ${MAX_PORTFOLIO_WORKS} работ` })
+    }
+    const title = String(req.body?.title || '').trim().slice(0, 80) || 'Работа'
+    const description = String(req.body?.description || '').trim().slice(0, 400)
+    const width = portfolioDimension(req.body?.width)
+    const height = portfolioDimension(req.body?.height)
+    const id = crypto.randomUUID()
+    storedName = `portfolio-${req.user.id}-${id}.${parsed.ext}`
     await saveUploadFile(storedName, parsed.buffer)
+    stored = true
+    if (!db.users.includes(req.user)) {
+      await deleteUploadFile(storedName).catch(() => {})
+      return res.status(404).json({ error: 'not_found', message: 'Аккаунт уже удалён' })
+    }
+    const work = {
+      id,
+      title,
+      description,
+      storedName,
+      mime: parsed.mime,
+      ext: parsed.ext,
+      size: parsed.buffer.length,
+      width,
+      height,
+      createdAt: new Date().toISOString(),
+    }
+    works.push(work)
+    save()
+    res.json({
+      ok: true,
+      work: portfolioWorksFor(req.user).find((item) => item.id === id),
+      user: publicUser(req.user),
+    })
   } catch (error) {
+    if (stored && storedName) {
+      await deleteUploadFile(storedName).catch(() => {})
+    }
     console.error('Не удалось сохранить работу портфолио:', error.message)
-    return res.status(502).json({ error: 'storage_unavailable', message: 'Не удалось сохранить изображение. Попробуйте позже.' })
+    if (!res.headersSent) {
+      res.status(502).json({ error: 'storage_unavailable', message: 'Не удалось сохранить изображение. Попробуйте позже.' })
+    }
+  } finally {
+    portfolioUploadLocks.delete(req.user.id)
   }
-  const work = {
-    id,
-    title,
-    description,
-    storedName,
-    mime: parsed.mime,
-    ext: parsed.ext,
-    size: parsed.buffer.length,
-    width,
-    height,
-    createdAt: new Date().toISOString(),
-  }
-  works.push(work)
-  save()
-  res.json({
-    ok: true,
-    work: portfolioWorksFor(req.user).find((item) => item.id === id),
-    user: publicUser(req.user),
-  })
 })
 
 app.patch('/api/me/portfolio/works/:workId', requireUser, (req, res) => {

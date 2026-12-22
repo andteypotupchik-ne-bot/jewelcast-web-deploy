@@ -198,14 +198,16 @@ export default function ShareModal({
 
   const saveSettings = async () => {
     if (!modelId || savingRef.current) return
-    // Пароль не обрезаем: пробелы и регистр являются частью пароля.
+    // Ведущие и хвостовые пробелы не передаются в HTTP-заголовке пароля,
+    // поэтому нормализуем их при сохранении и проверке (внутренние пробелы сохраняются).
+    const normalizedPassword = password.trim()
     if (password) {
-      if (password.length < 8) {
+      if (normalizedPassword.length < 8) {
         setSettingsMessage('')
         setSettingsError('Минимум 8 символов')
         return
       }
-      if (password.length > 100) {
+      if (normalizedPassword.length > 100) {
         setSettingsMessage('')
         setSettingsError('Максимум 100 символов')
         return
@@ -236,8 +238,8 @@ export default function ShareModal({
     setSettingsMessage('')
     try {
       const payload = { expiresAt: expiresIso, downloadsDisabled: savedDownloadsDisabled }
-      if (removePassword) payload.password = password || null
-      else if (password) payload.password = password
+      if (removePassword) payload.password = normalizedPassword || null
+      else if (normalizedPassword) payload.password = normalizedPassword
       const result = await api.updateShare(modelId, payload)
       onShareSettings?.(result)
       if (!aliveRef.current || sessionRef.current !== session) return

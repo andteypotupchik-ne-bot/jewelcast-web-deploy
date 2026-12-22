@@ -77,6 +77,7 @@ export default function ModelWorkspace() {
   const setStonesUrl = useStore((s) => s.setStonesUrl)
   const clearMeasurements = useStore((s) => s.clearMeasurements)
   const setActiveTool = useStore((s) => s.setActiveTool)
+  const isExporting = useStore((s) => s.isExporting)
   const setIsExporting = useStore((s) => s.setIsExporting)
   const setExportShrink = useStore((s) => s.setExportShrink)
   const setExportInkSaver = useStore((s) => s.setExportInkSaver)
@@ -525,7 +526,7 @@ export default function ModelWorkspace() {
   }
 
   const replyComment = async (comment, reply) => {
-    if (!model) return
+    if (!model) return false
     setError('')
     setBusyCommentId(comment.id)
     try {
@@ -535,8 +536,10 @@ export default function ModelWorkspace() {
         if (selectedComment?.id === comment.id) setSelectedComment(result.comment)
       }
       setToast(reply ? 'Ответ сохранён' : 'Ответ удалён')
+      return true
     } catch (err) {
       setError(describeRequestError(err, 'Не удалось сохранить ответ'))
+      return false
     } finally {
       setBusyCommentId('')
     }
@@ -638,6 +641,10 @@ export default function ModelWorkspace() {
       setError('В демо-режиме экспорт техкарты из кабинета недоступен.')
       return
     }
+    if (isExporting) {
+      setError('Техкарта уже формируется — дождитесь окончания текущего экспорта.')
+      return
+    }
     setExportInkSaver(Boolean(inkSaver))
     setExportShrink(0)
     setExportFormat(format)
@@ -699,6 +706,7 @@ export default function ModelWorkspace() {
     try {
       const result = await api.updateModel(targetId, { name: nextName })
       const savedName = result?.model?.name || nextName
+      useStore.getState().setModelName?.(savedName)
       setData((prev) => prev?.model && prev.model.id === targetId ? { ...prev, model: { ...prev.model, name: savedName } } : prev)
       setRenameOpen(false)
       setToast('Название модели сохранено')
@@ -1022,7 +1030,7 @@ export default function ModelWorkspace() {
             onAnnotationClick={demoReadOnly ? undefined : handleAnnotationClick}
             onSelectAnnotation={handleSelectComment}
             fallbackTestObject={false}
-            onError={(message) => setToast(message || 'Не удалось сформировать техкарту')}
+            onError={(message) => setError(message || 'Не удалось сформировать техкарту')}
           />
           {!modelUrl && (
             <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none px-4">
@@ -1261,7 +1269,7 @@ export default function ModelWorkspace() {
         }
       >
         <p className="text-sm text-muted leading-relaxed">
-          Модель исчезнет из библиотеки и портфолио, публичная ссылка перестанет работать,
+          Модель исчезнет из библиотеки, публичная ссылка перестанет работать,
           а правки, аналитика и файлы будут удалены без возможности восстановления.
           У клиентов, которые уже скачали модель, копия файла останется.
         </p>

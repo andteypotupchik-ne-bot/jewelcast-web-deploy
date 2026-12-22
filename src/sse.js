@@ -43,10 +43,20 @@ export async function streamSSE(url, { method = 'GET', headers = {}, signal, onM
   try {
     const response = await fetch(url, { method, credentials: 'include', headers, signal })
     if (!response.ok) {
+      try {
+        await response.body?.cancel?.()
+      } catch {
+        // тело уже могло быть закрыто
+      }
       throw createStreamError(`SSE ${response.status}`, response.status)
     }
     const contentType = String(response.headers?.get?.('content-type') || '')
     if (contentType.split(';')[0].trim().toLowerCase() !== SSE_CONTENT_TYPE) {
+      try {
+        await response.body?.cancel?.()
+      } catch {
+        // ignore
+      }
       throw createStreamError(
         `Некорректный Content-Type SSE: ${contentType || 'не указан'}`,
         response.status,

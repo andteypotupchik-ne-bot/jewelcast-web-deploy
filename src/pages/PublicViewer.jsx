@@ -124,6 +124,7 @@ export default function PublicViewer() {
   const setStonesUrl = useStore((s) => s.setStonesUrl)
   const clearMeasurements = useStore((s) => s.clearMeasurements)
   const setActiveTool = useStore((s) => s.setActiveTool)
+  const isExporting = useStore((s) => s.isExporting)
   const setIsExporting = useStore((s) => s.setIsExporting)
   const setExportShrink = useStore((s) => s.setExportShrink)
   const setExportInkSaver = useStore((s) => s.setExportInkSaver)
@@ -179,12 +180,16 @@ export default function PublicViewer() {
   const passwordTokenRef = useRef('')
   const stateRef = useRef(state)
   stateRef.current = state
+  const metaRef = useRef(null)
+  metaRef.current = meta
   const mountedRef = useRef(true)
   const metaSeqRef = useRef(0)
   const metaLockRef = useRef(Promise.resolve())
   const localCommentsVersionRef = useRef(0)
   const modelObjectUrlRef = useRef(null)
   const stonesObjectUrlRef = useRef(null)
+  const sheetRef = useRef(null)
+  const sheetCloseRef = useRef(null)
 
   const visitorLabel = meta?.visitor?.label || ''
   const adminPreview = Boolean(meta?.adminPreview)
@@ -249,6 +254,10 @@ export default function PublicViewer() {
       if (stale()) return { ok: false, stale: true }
       if (result?.deleted) {
         forgetPassword()
+        viewerTokenRef.current = ''
+        stonesTokenRef.current = ''
+        tokenUsedRef.current = { model: '', stones: '' }
+        metaRef.current = result
         setMeta(result)
         setError('')
         setPasswordError('')
@@ -263,7 +272,9 @@ export default function PublicViewer() {
           stonesTokenRef.current = result.stonesToken || result.viewerToken
           tokenUsedRef.current = { model: '', stones: '' }
         }
+        metaRef.current = result
         setMeta(result)
+        if (result.model?.name) useStore.getState().setModelName?.(result.model.name)
         // Локальные правки, отправленные/удалённые во время запроса, не
         // перетираем устаревшим ответом сервера.
         if (commentsVersion === localCommentsVersionRef.current) {
@@ -278,6 +289,7 @@ export default function PublicViewer() {
       tokenUsedRef.current = { model: '', stones: '' }
       passwordRef.current = attemptPassword
       if (attemptPassword) storeStoredPassword(token, attemptPassword)
+      metaRef.current = result
       setMeta(result)
       if (commentsVersion === localCommentsVersionRef.current) {
         setComments(result.model.comments || [])
@@ -294,8 +306,32 @@ export default function PublicViewer() {
       if (stale()) return { ok: false, stale: true }
       const status = Number(err?.status || 0)
       const serverMessage = describeLoadError(err, '')
+      const invalidateViewer = () => {
+        viewerTokenRef.current = ''
+        stonesTokenRef.current = ''
+        tokenUsedRef.current = { model: '', stones: '' }
+      }
 
       if (isBackground) {
+        if (status === 401) {
+          invalidateViewer()
+          forgetPassword()
+          setError('')
+          setPasswordInput('')
+          setPasswordError(err?.data?.error === 'bad_password' ? 'Неверный пароль' : '')
+          setSyncError('')
+          setState('locked')
+          return { ok: false, status, error: serverMessage }
+        }
+        if (status === 403 || status === 404 || status === 410) {
+          invalidateViewer()
+          if (status !== 403) forgetPassword()
+          setPasswordError('')
+          setError(serverMessage || (status === 403 ? 'Доступ к модели закрыт' : 'Ссылка больше не работает'))
+          setSyncError('')
+          setState(status === 403 ? 'error' : 'missing')
+          return { ok: false, status, error: serverMessage }
+        }
         // Фоновое обновление не должно ломать уже открытую страницу:
         // показываем мягкий статус с кнопкой «Повторить» и оставляем state='ready'.
         const message = status === 429
@@ -308,6 +344,7 @@ export default function PublicViewer() {
       }
 
       if (status === 401) {
+        invalidateViewer()
         forgetPassword()
         setError('')
         setPasswordInput('')
@@ -319,7 +356,6 @@ export default function PublicViewer() {
       if (status === 429) {
         const message = serverMessage || 'Слишком много попыток. Попробуйте позже.'
         // Фоновое обновление уже открытой страницы не должно превращать её в фатальный экран.
-        forgetPassword()
         if (mode === 'unlock' || stateRef.current === 'locked' || attemptPassword) {
           // Форму пароля не убираем: пользователь должен увидеть сообщение и повторить позже.
           setError('')
@@ -334,6 +370,7 @@ export default function PublicViewer() {
       }
 
       if (status === 404 || status === 410) {
+        invalidateViewer()
         forgetPassword()
         setPasswordError('')
         setError(serverMessage || '')
@@ -341,7 +378,8 @@ export default function PublicViewer() {
         return { ok: false, status, error: serverMessage }
       }
 
-      forgetPassword()
+      // Сетевые/5xx ошибки не должны стирать сохранённый пароль ссылки:
+      // после «Повторить» он должен по-прежнему отправляться на сервер.
       setPasswordError('')
       setError(serverMessage || 'Не удалось подключиться к серверу. Проверьте соединение и попробуйте ещё раз.')
       setState('error')
@@ -380,6 +418,7 @@ export default function PublicViewer() {
       stored = passwordRef.current
     }
     localCommentsVersionRef.current += 1
+    metaRef.current = null
     setState('loading')
     setMeta(null)
     setComments([])
@@ -481,24 +520,41 @@ export default function PublicViewer() {
     const refreshTokens = async () => {
       const generation = ++refreshGeneration
       const commentsVersion = localCommentsVersionRef.current
+      let fresh
       try {
-        const fresh = await requestPublicMeta()
-        // Устаревший ответ (отменённый эффект или более новый refresh) не должен
-        // перетирать токены, meta и comments.
-        if (!isActive() || generation !== refreshGeneration) return false
-        if (fresh?.deleted || !fresh?.viewerToken) return false
-        viewerTokenRef.current = fresh.viewerToken
-        stonesTokenRef.current = fresh.stonesToken || fresh.viewerToken
-        tokenUsedRef.current = { model: '', stones: '' }
-        setMeta(fresh)
-        if (commentsVersion === localCommentsVersionRef.current) {
-          setComments(fresh.model?.comments || [])
-        }
-        setStonesTable(fresh.model?.stonesTable || [])
-        return true
+        fresh = await requestPublicMeta()
       } catch {
         return false
       }
+      // Устаревший ответ (отменённый эффект или более новый refresh) не должен
+      // перетирать токены, meta и comments.
+      if (!isActive() || generation !== refreshGeneration) return false
+      if (fresh?.deleted) {
+        forgetPassword()
+        viewerTokenRef.current = ''
+        stonesTokenRef.current = ''
+        tokenUsedRef.current = { model: '', stones: '' }
+        metaRef.current = fresh
+        setMeta(fresh)
+        setError('')
+        setPasswordError('')
+        setPasswordInput('')
+        setSyncError('')
+        setState('deleted')
+        throw abortError()
+      }
+      if (!fresh?.viewerToken) return false
+      viewerTokenRef.current = fresh.viewerToken
+      stonesTokenRef.current = fresh.stonesToken || fresh.viewerToken
+      tokenUsedRef.current = { model: '', stones: '' }
+      metaRef.current = fresh
+      setMeta(fresh)
+      if (fresh.model?.name) useStore.getState().setModelName?.(fresh.model.name)
+      if (commentsVersion === localCommentsVersionRef.current) {
+        setComments(fresh.model?.comments || [])
+      }
+      setStonesTable(fresh.model?.stonesTable || [])
+      return true
     }
 
     const fetchPreviewBlob = async (url, kind = 'model') => {
@@ -549,17 +605,22 @@ export default function PublicViewer() {
         const nextUrl = URL.createObjectURL(blob)
         const previousUrl = modelObjectUrlRef.current
         modelObjectUrlRef.current = nextUrl
+        const latestMeta = metaRef.current
+        const latestModel = latestMeta?.model || model
+        const latestPart = selectedPart === 'assembly'
+          ? null
+          : (latestModel.parts || []).find((item) => item.id === selectedPart) || part
         setModel(
           nextUrl,
-          part ? `${model.name} · ${part.name}` : model.name,
-          part?.stats || model.stats,
-          part?.meshCheck || model.meshCheck,
+          latestPart ? `${latestModel.name} · ${latestPart.name}` : latestModel.name,
+          latestPart?.stats || latestModel.stats,
+          latestPart?.meshCheck || latestModel.meshCheck,
           {
-            fileName: part?.fileName || model.fileName || model.name,
-            ownerName: model.ownerName || '',
-            partsCount: (model.parts || []).length,
+            fileName: latestPart?.fileName || latestModel.fileName || latestModel.name,
+            ownerName: latestModel.ownerName || '',
+            partsCount: (latestModel.parts || []).length,
             stonesUrl: null,
-            stonesTable: model.stonesTable || [],
+            stonesTable: latestModel.stonesTable || [],
           },
         )
         if (previousUrl && previousUrl !== nextUrl) URL.revokeObjectURL(previousUrl)
@@ -811,6 +872,11 @@ export default function PublicViewer() {
         if (!streamError || [401, 403, 404, 410].includes(status)) {
           const result = await loadMeta({ mode: 'background' })
           if (signal.aborted || disposed) break
+          if (result?.stale) {
+            await wait(150)
+            if (signal.aborted || disposed) break
+            continue
+          }
           if (result?.status === 429) {
             refreshStopped = true
             break
@@ -1013,6 +1079,24 @@ export default function PublicViewer() {
     return () => window.removeEventListener('keydown', onKey)
   }, [panelOpen])
 
+  useEffect(() => {
+    if (!isTouchUi || !panelOpen) return undefined
+    const previous = document.activeElement
+    const frame = requestAnimationFrame(() => {
+      sheetCloseRef.current?.focus?.({ preventScroll: true })
+    })
+    return () => {
+      cancelAnimationFrame(frame)
+      if (previous && typeof previous.focus === 'function' && document.contains(previous)) {
+        try {
+          previous.focus({ preventScroll: true })
+        } catch {
+          previous.focus()
+        }
+      }
+    }
+  }, [isTouchUi, panelOpen])
+
   useEffect(() => () => {
     if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
   }, [])
@@ -1028,15 +1112,51 @@ export default function PublicViewer() {
     if (canDownload) return base
     return base
       .filter((step) => step.target !== 'client-download' && step.target !== 'client-card')
-      .map((step) => (
-        step.target === 'client-more'
-          ? { ...step, text: 'Полный экран, подсказки и меню — в кнопке «⋯» в шапке.' }
+      .map((step) => {
+        if (!isTouchUi || step.target !== 'client-more') return step
+        // В мобильном туре два шага ведут на «⋯»: переписываем только шаг про
+        // техкарту/полный экран, сохраняя инструкцию про повторный запуск тура.
+        return step.title === 'Техкарта и полный экран'
+          ? { ...step, title: 'Полный экран', text: 'Во весь экран — в меню «⋯» в шапке.' }
           : step
-      ))
+      })
   }, [isTouchUi, canDownload])
 
   const annotations = activeComments
   const unresolvedCount = annotations.filter((comment) => !comment.resolved).length
+
+  const handleSheetKeyDown = (event) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation()
+      setPanelOpen(false)
+      return
+    }
+    if (event.key !== 'Tab') return
+    const root = sheetRef.current
+    if (!root) return
+    const items = Array.from(root.querySelectorAll(
+      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    )).filter((element) => {
+      const rect = element.getBoundingClientRect()
+      return rect.width > 0 && rect.height > 0
+    })
+    if (!items.length) {
+      event.preventDefault()
+      return
+    }
+    const first = items[0]
+    const last = items[items.length - 1]
+    if (!root.contains(document.activeElement)) {
+      event.preventDefault()
+      first.focus()
+    } else if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault()
+      last.focus()
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault()
+      first.focus()
+    }
+  }
 
   const handleAnnotationClick = useCallback((point) => {
     if (readOnlyView) return
@@ -1113,6 +1233,10 @@ export default function PublicViewer() {
     try {
       const params = new URLSearchParams({ download: '1' })
       if (selectedPart !== 'assembly') params.set('part', selectedPart)
+      const safeShrink = Number(shrinkPct)
+      if (Number.isFinite(safeShrink) && safeShrink > 0 && safeShrink <= 25) {
+        params.set('shrinkPct', String(safeShrink))
+      }
       const response = await fetch(`/api/public/${token}/model?${params.toString()}`, {
         credentials: 'include',
         headers: getVisitorHeaders(),
@@ -1150,7 +1274,6 @@ export default function PublicViewer() {
           geometry?.dispose?.()
         }
       }
-      await api.publicEvent(token, { type: 'download-model', shrinkPct }).catch(() => {})
       setDownload({ open: false, kind: 'model' })
       setError('')
       setToast('Модель скачана')
@@ -1163,6 +1286,10 @@ export default function PublicViewer() {
 
   const downloadCard = ({ format = 'png', inkSaver = false } = {}) => {
     if (!canDownload) return
+    if (isExporting) {
+      setError('Техкарта уже формируется — дождитесь окончания текущего экспорта.')
+      return
+    }
     setError('')
     setExportInkSaver(Boolean(inkSaver))
     setExportShrink(0)
@@ -1733,7 +1860,7 @@ export default function PublicViewer() {
                   <button
                     type="button"
                     onClick={retryModelLoad}
-                    className="min-h-9 h-9 px-2.5 rounded-lg border border-border text-silver hover:border-silver/50 transition shrink-0"
+                    className="min-h-11 h-11 px-3 desktop:min-h-9 desktop:h-9 desktop:px-2.5 rounded-lg border border-border text-silver hover:border-silver/50 transition shrink-0"
                   >
                     Повторить
                   </button>
@@ -1748,7 +1875,7 @@ export default function PublicViewer() {
                   <button
                     type="button"
                     onClick={retrySync}
-                    className="min-h-9 h-9 px-2.5 rounded-lg border border-border text-silver hover:border-silver/50 transition shrink-0"
+                    className="min-h-11 h-11 px-3 desktop:min-h-9 desktop:h-9 desktop:px-2.5 rounded-lg border border-border text-silver hover:border-silver/50 transition shrink-0"
                   >
                     Повторить
                   </button>
@@ -1811,7 +1938,7 @@ export default function PublicViewer() {
         {!isTouchUi && (
         <aside className="brand-panel hidden desktop:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
           <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} hideComments={portfolioView} />
-          <div className="flex-1 min-h-0 overflow-y-auto">
+          <div className="flex-1 min-h-0 overflow-y-auto" role="tabpanel">
             {tab === 'info' && (
               <ModelInfoPanel
                 model={model}
@@ -1857,11 +1984,18 @@ export default function PublicViewer() {
         <div className="fixed inset-0 z-[70] desktop:hidden">
           <button
             type="button"
+            tabIndex={-1}
             aria-label="Закрыть панель"
             className="absolute inset-0 bg-black/65 desktop:backdrop-blur-[2px]"
             onClick={() => setPanelOpen(false)}
           />
           <div
+            ref={sheetRef}
+            id="public-mobile-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Панель модели"
+            onKeyDown={handleSheetKeyDown}
             className="brand-glass absolute inset-x-0 bottom-0 mx-auto w-full sm:max-w-2xl h-[min(82dvh,720px)] max-h-[calc(100dvh-24px)] bg-panel border-t border-border rounded-t-2xl flex flex-col shadow-2xl overflow-hidden animate-slide-up"
             style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
           >
@@ -1873,6 +2007,7 @@ export default function PublicViewer() {
                 {tab === 'comments' ? 'Правки' : 'Модель'}
               </span>
               <button
+                ref={sheetCloseRef}
                 type="button"
                 onClick={() => setPanelOpen(false)}
                 aria-label="Закрыть панель"
@@ -1882,7 +2017,7 @@ export default function PublicViewer() {
               </button>
             </div>
             <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} hideComments={portfolioView} />
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain" role="tabpanel">
               {tab === 'info' && (
                 <ModelInfoPanel
                   model={model}
@@ -2077,13 +2212,15 @@ function PublicHeader({ minimal }) {
 function PanelTabs({ tab, setTab, commentsCount = 0, hideComments = false }) {
   const tabs = hideComments ? TABS.filter((item) => item.id !== 'comments') : TABS
   return (
-    <div className={`grid ${tabs.length > 1 ? 'grid-cols-2' : 'grid-cols-1'} border-b border-border shrink-0`}>
+    <div role="tablist" aria-label="Разделы панели модели" className={`grid ${tabs.length > 1 ? 'grid-cols-2' : 'grid-cols-1'} border-b border-border shrink-0`}>
       {tabs.map((item) => {
         const active = tab === item.id
         return (
           <button
             key={item.id}
             type="button"
+            role="tab"
+            aria-selected={active}
             onClick={() => setTab(item.id)}
             className={`h-12 flex items-center justify-center gap-1.5 text-[11px] font-medium border-b-2 transition-colors ${
               active ? 'brand-tab-active border-silver text-white bg-panelLight/40' : 'border-transparent text-muted hover:text-silver'

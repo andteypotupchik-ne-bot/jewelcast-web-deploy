@@ -22,6 +22,7 @@ export default function VerifyEmail() {
   const requestRef = useRef({ token: '', promise: null })
   const [state, setState] = useState(token ? 'loading' : 'error')
   const [error, setError] = useState('')
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     if (!token) {
@@ -50,7 +51,7 @@ export default function VerifyEmail() {
     return () => {
       alive = false
     }
-  }, [token, refresh])
+  }, [token, refresh, attempt])
 
   return (
     <div className="brand-bg min-h-screen bg-bg text-text relative overflow-hidden flex flex-col">
@@ -88,13 +89,33 @@ export default function VerifyEmail() {
                 <p role="alert" className="text-xs text-muted leading-relaxed">
                   {error || 'В ссылке нет токена подтверждения. Запросите новое письмо в профиле.'}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => navigate('/', { replace: true })}
-                  className="w-full h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
-                >
-                  На главную
-                </button>
+                <div className="flex flex-col gap-2">
+                  {token && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        requestRef.current = { token: '', promise: null }
+                        setError('')
+                        setState('loading')
+                        setAttempt((value) => value + 1)
+                      }}
+                      className="w-full h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+                    >
+                      Повторить
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => navigate('/', { replace: true })}
+                    className={`w-full h-11 rounded-lg text-sm font-semibold hover:opacity-90 transition ${
+                      token
+                        ? 'border border-border bg-panel text-silver hover:border-silver/50'
+                        : 'bg-silver text-bg'
+                    }`}
+                  >
+                    На главную
+                  </button>
+                </div>
               </>
             )}
           </div>

@@ -9,6 +9,22 @@ import { createPreviewToken } from './preview.js'
 const DAY_MS = 24 * 60 * 60 * 1000
 const SESSION_TTL = 30 * DAY_MS
 
+function adminSessionTtlMs() {
+  const raw = String(process.env.ADMIN_SESSION_TTL_HOURS ?? '').trim()
+  const hours = raw ? Number(raw) : 12
+  const safeHours = Number.isFinite(hours) && hours >= 0 ? hours : 12
+  return Math.min(7 * DAY_MS, Math.max(60 * 60 * 1000, Math.floor(safeHours * 60 * 60 * 1000)))
+}
+
+function isSessionActive(session, user, now = Date.now()) {
+  if (!session?.userId) return false
+  const created = dateMs(session.createdAt)
+  if (!created) return false
+  const isAdminSession = session.adminSession === true || isAdminUser(user)
+  const age = now - created
+  return age >= 0 && age <= (isAdminSession ? adminSessionTtlMs() : SESSION_TTL)
+}
+
 function dateMs(value) {
   const time = new Date(value).getTime()
   return Number.isFinite(time) ? time : 0
@@ -25,8 +41,15 @@ function isLinkExpired(model) {
   return Number.isFinite(time) && time < Date.now()
 }
 
-function isLinkAlive(model) {
-  return Boolean(model && model.shareToken && !model.shareRevokedAt && !model.deletedAt && !isLinkExpired(model))
+function isLinkAlive(model, owner = null) {
+  return Boolean(
+    model
+    && model.shareToken
+    && !model.shareRevokedAt
+    && !model.deletedAt
+    && !isLinkExpired(model)
+    && !owner?.blocked,
+  )
 }
 
 function modelStorageBytes(model) {
@@ -68,6 +91,7 @@ function safeUserRow(user, stats = {}, sessionsCount = 0) {
     emailVerified: Boolean(user.emailVerified),
     isAdmin: isAdminUser(user),
     isOwner: isOwnerUser(user),
+    isDemo: isDemoUser(user),
     blocked: Boolean(user.blocked),
     blockedAt: user.blockedAt || null,
     blockedReason: user.blockedReason || null,
@@ -96,11 +120,11 @@ function safeModelRow(model, owner) {
     createdAt: model.createdAt || null,
     updatedAt: model.updatedAt || null,
     deletedAt: model.deletedAt || null,
-    shareAlive: isLinkAlive(model),
+    shareAlive: isLinkAlive(model, owner),
     shareHasPassword: Boolean(model.sharePasswordHash),
     shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
     shareExpiresAt: model.shareExpiresAt || null,
-    portfolioVisible: Boolean(model.portfolioVisible),
+    demoProtected: Boolean(owner && isDemoUser(owner)),
   }
 }
 
@@ -142,17 +166,10 @@ function buildOverview({ metrics, streamCounts }) {
   const users = Array.isArray(db.users) ? db.users : []
   const models = Array.isArray(db.models) ? db.models : []
   const activeModels = models.filter((model) => !model.deletedAt)
-  const adminTtlHours = Number(process.env.ADMIN_SESSION_TTL_HOURS)
-  const adminTtlMs = (Number.isFinite(adminTtlHours) && adminTtlHours >= 1
-    ? Math.min(7 * 24, Math.max(1, adminTtlHours)) * 60 * 60 * 1000
-    : 12 * 60 * 60 * 1000)
   const usersById = new Map(users.map((user) => [user.id, user]))
-  const activeSessions = Object.values(db.sessions || {}).filter((session) => {
-    if (!session) return false
-    const age = now - dateMs(session.createdAt)
-    const isAdmin = session.adminSession === true || isAdminUser(usersById.get(session.userId))
-    return age >= 0 && age <= (isAdmin ? adminTtlMs : SESSION_TTL)
-  }).length
+  const activeSessions = Object.values(db.sessions || {}).filter((session) => (
+    isSessionActive(session, usersById.get(session?.userId), now)
+  )).length
 
   let views = 0
   let downloads = 0
@@ -161,7 +178,6 @@ function buildOverview({ metrics, streamCounts }) {
   let storageBytes = 0
   let activeLinks = 0
   let passwordLinks = 0
-  let publicPortfolioModels = 0
   for (const model of activeModels) {
     const counts = modelCountsFor(model)
     views += counts.views
@@ -169,12 +185,15 @@ function buildOverview({ metrics, streamCounts }) {
     comments += counts.comments
     visitors += counts.visitors
     storageBytes += modelStorageBytes(model)
-    if (isLinkAlive(model)) {
+    if (isLinkAlive(model, usersById.get(model.ownerId))) {
       activeLinks += 1
       if (model.sharePasswordHash) passwordLinks += 1
     }
-    if (model.portfolioVisible) publicPortfolioModels += 1
   }
+  const portfolioWorks = users.reduce(
+    (sum, user) => sum + (Array.isArray(user.portfolioWorks) ? user.portfolioWorks.length : 0),
+    0,
+  )
 
   const recentUsers = [...users]
     .sort((a, b) => dateMs(b.createdAt) - dateMs(a.createdAt))
@@ -218,7 +237,7 @@ function buildOverview({ metrics, streamCounts }) {
       deleted: models.length - activeModels.length,
       publicLinks: activeLinks,
       passwordLinks,
-      portfolioVisible: publicPortfolioModels,
+      portfolioWorks,
       storageBytes,
     },
     engagement: { views, downloads, comments, visitors },
@@ -402,9 +421,11 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
       }
       stats.set(model.ownerId, current)
     }
+    const usersById = new Map((db.users || []).map((user) => [user.id, user]))
+    const now = Date.now()
     const sessionsByUser = new Map()
     for (const session of Object.values(db.sessions || {})) {
-      if (!session?.userId) continue
+      if (!isSessionActive(session, usersById.get(session?.userId), now)) continue
       sessionsByUser.set(session.userId, (sessionsByUser.get(session.userId) || 0) + 1)
     }
     return { stats, sessionsByUser }
@@ -515,6 +536,9 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
     for (const session of Object.values(db.sessions || {})) {
       if (session?.userId === target.id) session.adminSession = true
     }
+    // У уже открытых SSE-потоков мог истечь старый (длинный) срок — закрываем,
+    // чтобы клиент переподключился с админским TTL.
+    closeUserStreams(target.id)
     addAudit(req, 'admin.add', { type: 'user', id: target.id, label: target.email }, { email: target.email })
     await persistNow()
     res.json({
@@ -609,8 +633,8 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
       revokeUserSecrets(target)
       for (const [token, session] of Object.entries(db.sessions || {})) {
         if (session?.userId === target.id) {
+          if (isSessionActive(session, target)) revokedSessions += 1
           delete db.sessions[token]
-          revokedSessions += 1
         }
       }
       closeUserStreams(target.id)
@@ -642,8 +666,8 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
     let revokedSessions = 0
     for (const [token, session] of Object.entries(db.sessions || {})) {
       if (session?.userId === target.id) {
+        if (isSessionActive(session, target)) revokedSessions += 1
         delete db.sessions[token]
-        revokedSessions += 1
       }
     }
     revokeUserSecrets(target)
@@ -659,6 +683,10 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
   router.post('/models/:id/revoke-link', writeLimit, async (req, res) => {
     const model = (db.models || []).find((item) => item.id === req.params.id && !item.deletedAt)
     if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+    const owner = (db.users || []).find((user) => user.id === model.ownerId)
+    if (owner && isDemoUser(owner)) {
+      return res.status(403).json({ error: 'demo_protected', message: 'Ссылку демо-модели нельзя отозвать из админки' })
+    }
     if (!model.shareToken) return res.status(400).json({ error: 'no_link', message: 'У модели нет публичной ссылки' })
     model.shareRevokedAt = new Date().toISOString()
     model.updatedAt = model.shareRevokedAt
@@ -689,6 +717,10 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
   router.delete('/models/:id', writeLimit, async (req, res) => {
     const model = (db.models || []).find((item) => item.id === req.params.id && !item.deletedAt)
     if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+    const owner = (db.users || []).find((user) => user.id === model.ownerId)
+    if (owner && isDemoUser(owner)) {
+      return res.status(403).json({ error: 'demo_protected', message: 'Демо-модель защищена и восстанавливается при запуске' })
+    }
     if (isModelUploadBusy(model)) {
       return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения загрузки файлов модели' })
     }

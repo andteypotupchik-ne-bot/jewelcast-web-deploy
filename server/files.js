@@ -38,13 +38,24 @@ function writeLocalAtomic(target, buffer) {
 
 export async function saveUploadFile(name, buffer) {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true })
-  writeLocalAtomic(localFilePath(name), buffer)
-  if (isS3Configured()) {
-    await putS3File(name, buffer)
-    return
-  }
-  if (isPgReady()) {
-    await writeRemoteFile(name, buffer)
+  const local = localFilePath(name)
+  writeLocalAtomic(local, buffer)
+  try {
+    if (isS3Configured()) {
+      await putS3File(name, buffer)
+      return
+    }
+    if (isPgReady()) {
+      await writeRemoteFile(name, buffer)
+    }
+  } catch (error) {
+    // Локальная копия не должна оставаться сиротой, если удалённое хранилище не приняло файл.
+    try {
+      fs.rmSync(local, { force: true })
+    } catch {
+      // ignore
+    }
+    throw error
   }
 }
 

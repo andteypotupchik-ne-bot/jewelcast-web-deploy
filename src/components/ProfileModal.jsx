@@ -113,6 +113,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   const [deleteError, setDeleteError] = useState('')
   const [twoFactorStatus, setTwoFactorStatus] = useState({ enabled: false, method: null, recoveryCodesLeft: 0 })
   const [twoFactorStatusLoading, setTwoFactorStatusLoading] = useState(true)
+  const [twoFactorStatusError, setTwoFactorStatusError] = useState('')
   const [twoFactorSetup, setTwoFactorSetup] = useState(null)
   const [twoFactorEmailSetup, setTwoFactorEmailSetup] = useState(null)
   const [twoFactorSetupPassword, setTwoFactorSetupPassword] = useState('')
@@ -207,6 +208,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     setDeleteError('')
     setTwoFactorStatus({ enabled: false, method: null, recoveryCodesLeft: 0 })
     setTwoFactorStatusLoading(true)
+    setTwoFactorStatusError('')
     setTwoFactorSetup(null)
     setTwoFactorEmailSetup(null)
     setTwoFactorSetupPassword('')
@@ -258,6 +260,26 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     })
   }
 
+  const retryTwoFactorStatus = async () => {
+    const session = sessionRef.current
+    setTwoFactorStatusLoading(true)
+    setTwoFactorStatusError('')
+    try {
+      const status = await api.getTwoFactorStatus()
+      if (session !== sessionRef.current) return
+      setTwoFactorStatus({
+        enabled: Boolean(status?.enabled),
+        method: status?.method || null,
+        recoveryCodesLeft: Number(status?.recoveryCodesLeft) || 0,
+      })
+    } catch (err) {
+      if (session !== sessionRef.current) return
+      setTwoFactorStatusError(twoFactorErrorMessage(err, 'Не удалось загрузить статус двухфакторной аутентификации'))
+    } finally {
+      if (session === sessionRef.current) setTwoFactorStatusLoading(false)
+    }
+  }
+
   useEffect(() => {
     if (!open) {
       autoLinkedRef.current = false
@@ -278,6 +300,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       .then((status) => {
         if (!alive) return
         setTwoFactorStatusLoading(false)
+        setTwoFactorStatusError('')
         if (!status) return
         setTwoFactorStatus({
           enabled: Boolean(status.enabled),
@@ -288,7 +311,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       .catch((err) => {
         if (!alive) return
         setTwoFactorStatusLoading(false)
-        setTwoFactorError(twoFactorErrorMessage(err, 'Не удалось загрузить статус двухфакторной аутентификации'))
+        setTwoFactorStatusError(twoFactorErrorMessage(err, 'Не удалось загрузить статус двухфакторной аутентификации'))
       })
     api.getConfig()
       .then((data) => {
@@ -301,7 +324,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
         setTgLoading(false)
         const nextStatus = status || { configured: false, linked: false }
         setTgStatus(nextStatus)
-        if (autoConnectRef.current && nextStatus.configured && !nextStatus.linked && !autoLinkedRef.current) {
+        if (!demoReadOnly && autoConnectRef.current && nextStatus.configured && !nextStatus.linked && !autoLinkedRef.current) {
           autoLinkedRef.current = true
           setTgBusy(true)
           api.linkTelegram()
@@ -1275,12 +1298,10 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
             <div>
               <div className="text-[11px] uppercase tracking-wider text-muted">Двухфакторная аутентификация</div>
               <div className="text-[10px] text-muted mt-1 leading-relaxed">
-                {user?.isAdmin
-                  ? 'Обязательна для доступа к админ-панели. Можно использовать код на email или приложение-аутентификатор (TOTP).'
-                  : 'Дополнительная защита входа: код на email или приложение-аутентификатор (TOTP).'}
+                Дополнительная защита входа: код на email или приложение-аутентификатор (TOTP). Для доступа к админ-панели 2FA может быть обязательна по настройкам сервера.
               </div>
             </div>
-            {!twoFactorStatusLoading && (
+            {!twoFactorStatusLoading && !twoFactorStatusError && (
               <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-full border text-[10px] ${
                 twoFactorStatus.enabled
                   ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
@@ -1296,6 +1317,17 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
             <div className="flex items-center gap-2 text-[11px] text-muted" role="status">
               <Spinner className="w-3.5 h-3.5" />
               Проверяем статус двухфакторной аутентификации…
+            </div>
+          ) : twoFactorStatusError ? (
+            <div role="alert" className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2.5 text-xs text-danger space-y-2">
+              <div>{twoFactorStatusError}</div>
+              <button
+                type="button"
+                onClick={retryTwoFactorStatus}
+                className="h-11 desktop:h-9 px-3 rounded-lg border border-border bg-bg/40 text-xs text-silver hover:border-silver/50 transition inline-flex items-center gap-2"
+              >
+                Повторить
+              </button>
             </div>
           ) : (
             <>

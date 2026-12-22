@@ -168,10 +168,14 @@ export default function CommentsPanel({
                 <div className="text-xs font-semibold text-text">Правок пока нет</div>
                 <div className="mt-1 text-[11px]">
                   {isDesigner
-                    ? 'Оставьте первую правку — она появится меткой на модели.'
-                    : onNoEdits
-                      ? 'Оставьте правку по кнопке ниже или нажмите «Всё готово».'
-                      : 'Нажмите кнопку ниже и кликните по изделию в нужном месте.'}
+                    ? onStartComment
+                      ? 'Оставьте первую правку — она появится меткой на модели.'
+                      : 'Когда клиент оставит правку, она появится здесь.'
+                    : onStartComment
+                      ? onNoEdits
+                        ? 'Оставьте правку по кнопке ниже или нажмите «Всё готово».'
+                        : 'Нажмите кнопку ниже и кликните по изделию в нужном месте.'
+                      : 'В этом режиме правки недоступны.'}
                 </div>
                 {onStartComment && (
                   <button
@@ -364,12 +368,18 @@ export default function CommentsPanel({
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => {
+                        onClick={async () => {
                           if (busy) return
                           const nextReply = replyText.trim()
-                          setReplyId(null)
-                          setReplyText('')
-                          onReply?.(comment, nextReply)
+                          try {
+                            const saved = await onReply?.(comment, nextReply)
+                            if (saved !== false) {
+                              setReplyId(null)
+                              setReplyText('')
+                            }
+                          } catch {
+                            // Ошибку показывает родитель; черновик ответа сохраняем.
+                          }
                         }}
                         className="flex-1 h-11 desktop:h-8 rounded-lg bg-silver text-bg text-xs desktop:text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
                       >

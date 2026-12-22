@@ -38,6 +38,8 @@ function describeRequestError(error, fallback) {
 export default function StonesModal({ open, onClose, model, onChanged }) {
   const [rows, setRows] = useState([])
   const [direct, setDirect] = useState(null)
+  const [configError, setConfigError] = useState('')
+  const [configAttempt, setConfigAttempt] = useState(0)
   const [uploading, setUploading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [removing, setRemoving] = useState(false)
@@ -67,12 +69,12 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
   useEffect(() => {
     openRef.current = open
     sessionRef.current += 1
-    const session = sessionRef.current
     opRef.current += 1
     busyRef.current = false
     if (!open) return undefined
     setRows(initialRows(model))
     setDirect(null)
+    setConfigError('')
     setError('')
     setNotice('')
     setRemoveArmed(false)
@@ -80,19 +82,31 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
     setSaving(false)
     setRemoving(false)
     setFocusKey('')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, model?.id])
+
+  useEffect(() => {
+    if (!open) return undefined
     let alive = true
+    const session = sessionRef.current
+    setDirect(null)
+    setConfigError('')
     api.getConfig()
       .then((data) => {
-        if (alive && aliveRef.current && sessionRef.current === session) setDirect(Boolean(data?.uploads?.direct))
+        if (alive && aliveRef.current && sessionRef.current === session) {
+          setDirect(Boolean(data?.uploads?.direct))
+          setConfigError('')
+        }
       })
-      .catch(() => {
-        if (alive && aliveRef.current && sessionRef.current === session) setDirect(false)
+      .catch((err) => {
+        if (!alive || !aliveRef.current || sessionRef.current !== session) return
+        setDirect(null)
+        setConfigError(describeRequestError(err, 'Не удалось проверить хранилище загрузок'))
       })
     return () => {
       alive = false
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, model?.id])
+  }, [open, model?.id, configAttempt])
 
   useEffect(() => {
     if (!error) return
@@ -163,6 +177,10 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
     }
     if (file.size > MAX_STONES_MB * 1024 * 1024) {
       reject(`Файл камней больше ${MAX_STONES_MB} МБ`)
+      return
+    }
+    if (configError) {
+      reject(configError)
       return
     }
     if (direct === null) {
@@ -314,6 +332,20 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
           не сглаживается, не входит в расчёт веса и геометрии и не попадает в виды техкарты. На техкарту
           выводится только таблица размеров и количества.
         </div>
+
+        {configError && (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger/10 px-3.5 py-2.5 text-xs text-danger leading-relaxed">
+            <span className="min-w-0 flex-1">{configError}. Импорт STL камней временно недоступен.</span>
+            <button
+              type="button"
+              onClick={() => setConfigAttempt((value) => value + 1)}
+              disabled={busy}
+              className="h-11 desktop:h-9 px-3 rounded-lg border border-border bg-bg/40 text-xs text-silver hover:border-silver/50 transition disabled:opacity-40 shrink-0"
+            >
+              Повторить
+            </button>
+          </div>
+        )}
 
         <section className="border-t border-border pt-4">
           <div className="flex items-start justify-between gap-3">

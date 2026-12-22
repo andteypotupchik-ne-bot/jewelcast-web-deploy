@@ -124,8 +124,9 @@ async function request(path, options = {}) {
         let data = null
         try {
           data = await response.json()
-        } catch {
+        } catch (parseError) {
           if (timedOut) throw new ApiError(TIMEOUT_ERROR_MESSAGE, 0)
+          if (signal?.aborted) throw parseError
           data = null
         }
         const apiError = new ApiError(data?.message || 'Ошибка запроса', response.status, data)
@@ -137,8 +138,10 @@ async function request(path, options = {}) {
     let data = null
     try {
       data = await response.json()
-    } catch {
+    } catch (parseError) {
       if (timedOut) throw new ApiError(TIMEOUT_ERROR_MESSAGE, 0)
+      if (signal?.aborted) throw parseError
+      if (response.ok) throw new ApiError(NETWORK_ERROR_MESSAGE, 0)
       data = null
     }
     if (!response.ok) {

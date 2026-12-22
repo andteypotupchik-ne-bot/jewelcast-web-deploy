@@ -347,11 +347,11 @@ export default function Library() {
       return
     }
     try {
-      if (!localStorage.getItem(TOUR_KEY)) setTourOpen(true)
+      if (!user?.isDemo && !localStorage.getItem(TOUR_KEY)) setTourOpen(true)
     } catch {
       // localStorage недоступен — просто не показываем авто-туториал
     }
-  }, [data])
+  }, [data, user?.isDemo])
 
   const closeTour = () => {
     setTourOpen(false)
@@ -365,12 +365,12 @@ export default function Library() {
   const handleTourAction = (actionId) => {
     if (actionId !== 'telegram') return
     closeTour()
-    setProfileAutoConnect(true)
+    setProfileAutoConnect(!user?.isDemo)
     setProfileOpen(true)
   }
 
   const openProfile = (autoConnect = false) => {
-    setProfileAutoConnect(autoConnect)
+    setProfileAutoConnect(Boolean(autoConnect) && !user?.isDemo)
     setProfileOpen(true)
   }
 
@@ -407,6 +407,19 @@ export default function Library() {
   }, [models])
 
   const isFiltering = Boolean(query.trim()) || filter !== 'all'
+
+  const openModel = (model) => {
+    setActionError('')
+    if (isDemo) {
+      if (model?.shareToken && linkState(model) === 'active') {
+        navigate(`/v/${model.shareToken}`)
+      } else {
+        setActionError('В демо-режиме модель доступна только по активной публичной ссылке.')
+      }
+      return
+    }
+    navigate(`/model/${model.id}`)
+  }
 
   const openShare = async (model) => {
     if (isDemo && linkState(model) !== 'active') {
@@ -576,7 +589,12 @@ export default function Library() {
                         type="button"
                         onClick={() => {
                           setNotifOpen(false)
-                          if (item.modelId) navigate(`/model/${item.modelId}`)
+                          if (isDemo) {
+                            const target = models.find((model) => model.id === item.modelId)
+                            if (target) openModel(target)
+                          } else if (item.modelId) {
+                            navigate(`/model/${item.modelId}`)
+                          }
                         }}
                         className="w-full min-h-12 text-left px-2.5 py-2 rounded-lg hover:bg-panelLight/70 transition-colors"
                       >
@@ -797,7 +815,7 @@ export default function Library() {
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-amber-100">Демо-режим: только просмотр</div>
                 <div className="text-xs text-amber-200/80 leading-relaxed mt-0.5">
-                  Можно смотреть модель, аналитику и открывать публичную ссылку. Загрузка, удаление и изменение настроек отключены — создайте свой кабинет, чтобы работать с моделями.
+                  Можно открыть модель по активной публичной ссылке с 3D-просмотром. Загрузка, удаление и изменение настроек отключены — создайте свой кабинет, чтобы работать с моделями.
                 </div>
               </div>
             </div>
@@ -1013,8 +1031,8 @@ export default function Library() {
             >
               <button
                 type="button"
-                onClick={() => navigate(`/model/${model.id}`)}
-                aria-label={`Открыть модель ${model.name}`}
+                onClick={() => openModel(model)}
+                aria-label={isDemo ? `Открыть публичную ссылку модели ${model.name}` : `Открыть модель ${model.name}`}
                 className="relative h-44 bg-gradient-to-br from-panelLight to-bg flex items-center justify-center overflow-hidden text-left"
               >
                 {model.thumbnail ? (
@@ -1067,7 +1085,7 @@ export default function Library() {
                 <div className="mt-4 pt-3 border-t border-border/70 flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => navigate(`/model/${model.id}`)}
+                    onClick={() => openModel(model)}
                     className="flex-1 h-11 desktop:h-9 px-3 rounded-lg bg-panelLight border border-border text-xs font-semibold text-silver hover:border-silver/40 transition"
                   >
                     Открыть

@@ -828,34 +828,6 @@ export default function Admin() {
     )
   }
 
-  if (user && !user.twoFactorEnabled) {
-    return (
-      <AccessScreen
-        title="Нужна двухфакторная аутентификация"
-        description={
-          <>
-            <p>Для доступа к админ-панели включите двухфакторную аутентификацию в профиле: доступен код на email или приложение-аутентификатор (TOTP).</p>
-            <p>Откройте кабинет, нажмите на аватар, выберите «Профиль» → «Безопасность» и включите 2FA, затем войдите заново.</p>
-          </>
-        }
-      >
-        <Link
-          to="/library"
-          className="inline-flex h-11 px-4 items-center justify-center rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
-        >
-          Открыть кабинет и профиль
-        </Link>
-        <button
-          type="button"
-          onClick={handleReauth}
-          className="inline-flex h-11 px-4 items-center justify-center rounded-lg border border-border text-sm text-silver hover:border-silver/50 transition"
-        >
-          Войти заново
-        </button>
-      </AccessScreen>
-    )
-  }
-
   return (
     <div className="brand-bg min-h-screen bg-bg text-text relative">
       <div className="pointer-events-none absolute inset-0 opacity-50 [background:radial-gradient(ellipse_at_15%_0%,rgba(192,197,206,0.12),transparent_50%)]" />
@@ -954,7 +926,7 @@ export default function Admin() {
             <SystemStatus system={overview.system} />
             <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
               <Stat label="Пользователи" value={num(overview.users.total)} hint={`+${num(overview.users.new7d)} за 7 дней · ${num(overview.users.admins)} админ.`} />
-              <Stat label="Модели" value={num(overview.models.active)} hint={`${num(overview.models.deleted)} удалено · ${num(overview.models.portfolioVisible)} в портфолио`} />
+              <Stat label="Модели" value={num(overview.models.active)} hint={`${num(overview.models.deleted)} удалено · ${num(overview.models.portfolioWorks)} работ в портфолио`} />
               <Stat label="Хранилище" value={formatBytes(overview.models.storageBytes || 0)} hint="STL и детали активных моделей" />
               <Stat label="Активные ссылки" value={num(overview.models.publicLinks)} hint={`${num(overview.models.passwordLinks)} с паролем`} accent />
               <Stat label="Просмотры" value={num(overview.engagement.views)} hint={`${num(overview.engagement.visitors)} гостей`} />
@@ -1063,7 +1035,7 @@ export default function Admin() {
                   <Stat label="Скачивания" value={num(analytics.totals.downloads)} hint={`за ${analytics.days} дн.`} />
                   <Stat label="Правки" value={num(analytics.totals.comments)} hint={`за ${analytics.days} дн.`} />
                   <Stat label="Новые пользователи" value={num(analytics.totals.users)} hint={`${analytics.range.from} — ${analytics.range.to}`} />
-                  <Stat label="Новые модели" value={num(analytics.totals.models)} hint={`${num(analytics.totals.events)} событий`} />
+                  <Stat label="Новые модели" value={num(analytics.totals.models)} hint={`${num(analytics.totals.events)} событий за период`} />
                 </div>
 
                 <div className="grid lg:grid-cols-2 gap-4">
@@ -1164,7 +1136,11 @@ export default function Admin() {
               }
             >
               {!usersData ? (
-                <div className="flex justify-center py-10" role="status" aria-label="Загрузка пользователей"><Spinner className="w-5 h-5 text-silver" label="" /></div>
+                loading ? (
+                  <div className="flex justify-center py-10" role="status" aria-label="Загрузка пользователей"><Spinner className="w-5 h-5 text-silver" label="" /></div>
+                ) : (
+                  <div className="text-xs text-muted py-6 text-center" role="alert">Не удалось загрузить пользователей. Нажмите «Повторить» выше.</div>
+                )
               ) : usersData.users.length === 0 ? (
                 <div className="text-xs text-muted py-6 text-center">Пользователи не найдены.</div>
               ) : (
@@ -1183,6 +1159,7 @@ export default function Admin() {
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="text-sm text-silver font-semibold truncate max-w-[220px]">{item.name || 'Без имени'}</span>
                                 {item.isAdmin && <Badge tone="silver">{item.isOwner ? 'владелец' : 'админ'}</Badge>}
+                                {item.isDemo && <Badge tone="gold">демо</Badge>}
                                 {item.blocked && <Badge tone="danger">заблокирован</Badge>}
                                 {item.emailVerified && <Badge tone="green">email ✓</Badge>}
                                 {item.telegramLinked && <Badge tone="gold">Telegram</Badge>}
@@ -1208,7 +1185,7 @@ export default function Admin() {
                             >
                               Профиль
                             </a>
-                            {!item.isAdmin && (
+                            {!item.isAdmin && !item.isDemo && (
                               <button
                                 type="button"
                                 disabled={Boolean(busy) || item.blocked}
@@ -1235,14 +1212,15 @@ export default function Admin() {
                             </button>
                             <button
                               type="button"
-                              disabled={Boolean(busy) || locked}
+                              disabled={Boolean(busy) || locked || item.isDemo}
+                              title={item.isDemo ? 'Демо-аккаунт защищён от блокировки' : undefined}
                               onClick={() => {
                                 const next = !item.blocked
                                 askConfirm({
                                   title: next ? 'Заблокировать пользователя?' : 'Разблокировать пользователя?',
                                   message: next
-                                    ? `Заблокировать ${item.email}? Пользователь потеряет доступ к аккаунту, все его сессии будут завершены. Публичные ссылки продолжат работать.`
-                                    : `Разблокировать ${item.email}? Пользователь снова сможет входить в аккаунт.`,
+                                    ? `Заблокировать ${item.email}? Пользователь потеряет доступ к аккаунту, все его сессии будут завершены, а публичные ссылки этого пользователя перестанут открываться.`
+                                    : `Разблокировать ${item.email}? Пользователь снова сможет входить в аккаунт и открывать свои публичные ссылки.`,
                                   confirmLabel: next ? 'Заблокировать' : 'Разблокировать',
                                   tone: next ? 'danger' : 'silver',
                                   onConfirm: () => runAction(
@@ -1311,7 +1289,11 @@ export default function Admin() {
               </label>
 
               {!modelsData ? (
-                <div className="flex justify-center py-10" role="status" aria-label="Загрузка моделей"><Spinner className="w-5 h-5 text-silver" label="" /></div>
+                loading ? (
+                  <div className="flex justify-center py-10" role="status" aria-label="Загрузка моделей"><Spinner className="w-5 h-5 text-silver" label="" /></div>
+                ) : (
+                  <div className="text-xs text-muted py-6 text-center" role="alert">Не удалось загрузить модели. Нажмите «Повторить» выше.</div>
+                )
               ) : modelsData.models.length === 0 ? (
                 <div className="text-xs text-muted py-6 text-center">Модели не найдены.</div>
               ) : (
@@ -1325,7 +1307,7 @@ export default function Admin() {
                             {model.shareAlive && <Badge tone="green">ссылка активна</Badge>}
                             {model.shareAlive && model.shareHasPassword && <Badge tone="gold">пароль</Badge>}
                             {model.shareAlive && model.shareDownloadsDisabled && <Badge tone="muted">без скачивания</Badge>}
-                            {model.portfolioVisible && <Badge tone="silver">портфолио</Badge>}
+                            {model.demoProtected && <Badge tone="gold">демо</Badge>}
                             {model.deletedAt && <Badge tone="danger">удалена</Badge>}
                           </div>
                           <div className="text-[11px] text-muted mt-1 break-all">
@@ -1351,7 +1333,8 @@ export default function Admin() {
                             </button>
                             <button
                               type="button"
-                              disabled={Boolean(busy) || !model.shareAlive}
+                              disabled={Boolean(busy) || !model.shareAlive || model.demoProtected}
+                              title={model.demoProtected ? 'Демо-модель защищена' : undefined}
                               onClick={() => askConfirm({
                                 title: 'Отозвать публичную ссылку?',
                                 message: `Отозвать публичную ссылку модели «${model.name}»? Она сразу перестанет открываться у всех клиентов.`,
@@ -1366,7 +1349,8 @@ export default function Admin() {
                             </button>
                             <button
                               type="button"
-                              disabled={Boolean(busy)}
+                              disabled={Boolean(busy) || model.demoProtected}
+                              title={model.demoProtected ? 'Демо-модель защищена и восстанавливается при запуске' : undefined}
                               onClick={() => askConfirm({
                                 title: 'Удалить модель?',
                                 message: `Удалить модель «${model.name}» вместе с STL и файлами деталей? Действие необратимо.`,
@@ -1438,7 +1422,11 @@ export default function Admin() {
               </form>
 
               {!adminsData ? (
-                <div className="flex justify-center py-10" role="status" aria-label="Загрузка администраторов"><Spinner className="w-5 h-5 text-silver" label="" /></div>
+                loading ? (
+                  <div className="flex justify-center py-10" role="status" aria-label="Загрузка администраторов"><Spinner className="w-5 h-5 text-silver" label="" /></div>
+                ) : (
+                  <div className="text-xs text-muted py-6 text-center" role="alert">Не удалось загрузить администраторов. Нажмите «Повторить» выше.</div>
+                )
               ) : adminsData.admins.length === 0 ? (
                 <div className="text-xs text-muted py-6 text-center">Администраторов пока нет.</div>
               ) : (
@@ -1510,7 +1498,11 @@ export default function Admin() {
             </Card>
             <Card title="Журнал действий администраторов">
               {!auditData ? (
-                <div className="flex justify-center py-10" role="status" aria-label="Загрузка журнала"><Spinner className="w-5 h-5 text-silver" label="" /></div>
+                loading ? (
+                  <div className="flex justify-center py-10" role="status" aria-label="Загрузка журнала"><Spinner className="w-5 h-5 text-silver" label="" /></div>
+                ) : (
+                  <div className="text-xs text-muted py-6 text-center" role="alert">Не удалось загрузить журнал. Нажмите «Повторить» выше.</div>
+                )
               ) : auditData.entries.length === 0 ? (
                 <div className="text-xs text-muted py-6 text-center">Пока нет записей — здесь появятся действия модерации.</div>
               ) : (

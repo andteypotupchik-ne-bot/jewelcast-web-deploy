@@ -555,9 +555,10 @@ test('hardening: portfolio gallery, email validation, blocked reset, TOTP, STL, 
     assert.equal(setup.status, 200)
     const secret = setup.data.secret
     assert.equal(typeof secret, 'string')
+    const enrollmentCode = generateTotp(secret)
     const enabled = await client.request('/api/me/2fa/enable', {
       method: 'POST',
-      json: { code: generateTotp(secret) },
+      json: { code: enrollmentCode },
     })
     assert.equal(enabled.status, 200)
     assert.equal(enabled.data.method, 'totp')
@@ -572,13 +573,26 @@ test('hardening: portfolio gallery, email validation, blocked reset, TOTP, STL, 
     assert.equal(login1.status, 200)
     assert.equal(login1.data.twoFactorRequired, true)
     assert.equal(login1.data.method, 'totp')
-    const code = generateTotp(secret)
+    const code = generateTotp(secret, { offset: 1 })
     const verified = await first.request('/api/auth/2fa', {
       method: 'POST',
       json: { challengeToken: login1.data.challengeToken, code },
     })
     assert.equal(verified.status, 200)
     assert.equal(verified.data.user.email, email)
+
+    // Код, использованный при включении 2FA, больше не принимается для входа.
+    const enrollReplayClient = createClient(base)
+    const enrollReplayLogin = await enrollReplayClient.request('/api/auth/login', {
+      method: 'POST',
+      json: { email, password: 'totp-pass-123' },
+    })
+    const enrollReplay = await enrollReplayClient.request('/api/auth/2fa', {
+      method: 'POST',
+      json: { challengeToken: enrollReplayLogin.data.challengeToken, code: enrollmentCode },
+    })
+    assert.equal(enrollReplay.status, 401)
+    assert.equal(enrollReplay.data.error, 'bad_two_factor_code')
 
     const second = createClient(base)
     const login2 = await second.request('/api/auth/login', {
@@ -718,7 +732,7 @@ test('hardening: portfolio gallery, email validation, blocked reset, TOTP, STL, 
     assert.equal(allowed.status, 200)
     assert.equal(allowed.data.shareDownloadsDisabled, false)
 
-    const download = await browserFetch(`${base}/api/public/${token}/model?download=1`, {
+    const download = await browserFetch(`${base}/api/public/${token}/model?download=1&shrinkPct=4`, {
       headers: { 'x-visitor-id': visitor },
     })
     assert.equal(download.status, 200)
@@ -736,9 +750,11 @@ test('hardening: portfolio gallery, email validation, blocked reset, TOTP, STL, 
 
     const ownerModel = await owner.request(`/api/models/${modelId}`)
     assert.equal(ownerModel.status, 200)
-    const downloadEvent = ownerModel.data.model.events.find((event) => event.type === 'download-model')
-    assert.ok(downloadEvent)
+    const downloadEvents = ownerModel.data.model.events.filter((event) => event.type === 'download-model')
+    assert.equal(downloadEvents.length, 1)
+    const downloadEvent = downloadEvents[0]
     assert.equal(downloadEvent.visitorId, visitor)
+    assert.equal(downloadEvent.meta?.shrinkPct, 4)
   })
 })
 

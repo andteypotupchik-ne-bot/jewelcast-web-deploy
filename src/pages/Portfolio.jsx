@@ -160,6 +160,7 @@ export default function Portfolio() {
   const [notice, setNotice] = useState('')
   const [worksError, setWorksError] = useState('')
   const [copiedLink, setCopiedLink] = useState(false)
+  const [copyError, setCopyError] = useState('')
 
   const avatarInputRef = useRef(null)
   const copiedTimerRef = useRef(null)
@@ -341,9 +342,12 @@ export default function Portfolio() {
   }
 
   const copyPortfolioLink = async () => {
+    setCopyError('')
     const url = window.location.href
+    let copied = false
     try {
       await navigator.clipboard.writeText(url)
+      copied = true
     } catch {
       const input = document.createElement('input')
       input.value = url
@@ -352,8 +356,17 @@ export default function Portfolio() {
       input.style.opacity = '0'
       document.body.appendChild(input)
       input.select()
-      try { document.execCommand('copy') } catch { /* noop */ }
+      try {
+        copied = document.execCommand('copy') === true
+      } catch {
+        copied = false
+      }
       input.remove()
+    }
+    if (!copied) {
+      setCopiedLink(false)
+      setCopyError('Не удалось скопировать ссылку автоматически — выделите и скопируйте адрес из строки браузера.')
+      return
     }
     setCopiedLink(true)
     if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
@@ -614,6 +627,9 @@ export default function Portfolio() {
                     <div className="rounded-lg border border-amber-400/25 bg-amber-400/10 px-3 py-2 text-[11px] leading-relaxed text-amber-200">
                       Достигнут лимит {MAX_PORTFOLIO_WORKS} работ. Удалите одну из работ, чтобы добавить новую.
                     </div>
+                  )}
+                  {copyError && (
+                    <div role="alert" className="text-[11px] leading-relaxed text-danger">{copyError}</div>
                   )}
                   <span role="status" aria-live="polite" className="sr-only">
                     {copiedLink ? 'Ссылка на портфолио скопирована' : ''}

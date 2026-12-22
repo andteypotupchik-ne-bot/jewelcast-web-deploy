@@ -53,6 +53,8 @@ export default function Landing() {
   const [emailConfigured, setEmailConfigured] = useState(false)
   const [supportEmail, setSupportEmail] = useState('')
   const [configLoaded, setConfigLoaded] = useState(false)
+  const [configError, setConfigError] = useState('')
+  const [configAttempt, setConfigAttempt] = useState(0)
   const errorRef = useRef(null)
   const nameRef = useRef(null)
   const emailRef = useRef(null)
@@ -68,19 +70,24 @@ export default function Landing() {
     }
     api.getConfig()
       .then((data) => {
-        if (!alive || !data) return
+        if (!alive) return
+        if (!data) throw new Error('Пустой ответ сервера')
+        setConfigError('')
         setEmailConfigured(Boolean(data.email?.configured))
         const support = typeof data.supportEmail === 'string' ? data.supportEmail.trim() : ''
         setSupportEmail(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(support) ? support : '')
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (!alive) return
+        setConfigError(friendlyError(err, 'Не удалось проверить доступность восстановления пароля'))
+      })
       .finally(() => {
         if (alive) setConfigLoaded(true)
       })
     return () => {
       alive = false
     }
-  }, [])
+  }, [configAttempt])
 
   useEffect(() => {
     if (!error) return
@@ -279,8 +286,9 @@ export default function Landing() {
     setMode('forgot')
   }
 
-  const forgotUnavailable = !verificationChallenge && mode === 'forgot' && configLoaded && !emailConfigured
+  const forgotUnavailable = !verificationChallenge && mode === 'forgot' && configLoaded && !configError && !emailConfigured
   const forgotChecking = !verificationChallenge && mode === 'forgot' && !configLoaded
+  const forgotConfigError = !verificationChallenge && mode === 'forgot' && configLoaded && Boolean(configError)
   const visibleFieldKeys = verificationChallenge
     ? ['code']
     : mode === 'forgot'
@@ -411,6 +419,22 @@ export default function Landing() {
                     <Spinner className="w-4 h-4" label="" />
                     Проверяем доступность восстановления пароля…
                   </div>
+                ) : forgotConfigError ? (
+                  <div role="alert" className="rounded-xl border border-danger/30 bg-danger/10 px-3.5 py-3 space-y-2.5">
+                    <div className="text-sm font-semibold text-white">Не удалось проверить восстановление пароля</div>
+                    <p className="text-xs text-silver/90 leading-relaxed">{configError}</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfigLoaded(false)
+                        setConfigError('')
+                        setConfigAttempt((value) => value + 1)
+                      }}
+                      className="h-11 px-3.5 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition"
+                    >
+                      Повторить
+                    </button>
+                  </div>
                 ) : forgotUnavailable ? (
                   <div role="status" className="rounded-xl border border-border bg-bg/60 px-3.5 py-3 space-y-2">
                     <div className="text-sm font-semibold text-white">Восстановление пароля по почте пока недоступно</div>
@@ -512,7 +536,7 @@ export default function Landing() {
                   </div>
                 )}
 
-                {!forgotUnavailable && !forgotChecking && (
+                {!forgotUnavailable && !forgotChecking && !forgotConfigError && (
                   <button
                     type="submit"
                     disabled={busy}

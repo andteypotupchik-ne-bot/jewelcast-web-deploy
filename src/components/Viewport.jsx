@@ -184,20 +184,30 @@ function hasGeometryData(geometry) {
 // Загружаем динамические blob URL вручную: useLoader кэширует результат по URL
 // навсегда, из-за чего каждая новая модель оставляла бы геометрию и буферы в памяти.
 function useSTLGeometry(url) {
-  const [entry, setEntry] = useState({ url: null, geometry: null })
+  const [entry, setEntry] = useState({ url: null, geometry: null, loading: false, error: '' })
+  const [retryKey, setRetryKey] = useState(0)
   useEffect(() => {
     if (!url) {
-      setEntry({ url: null, geometry: null })
+      setEntry({ url: null, geometry: null, loading: false, error: '' })
       return undefined
     }
     let cancelled = false
     let geometry = null
     const controller = new AbortController()
-    setEntry((prev) => (prev.url === url ? prev : { url: null, geometry: null }))
+    setEntry({ url, geometry: null, loading: true, error: '' })
     const load = async () => {
       try {
         const response = await fetch(url, { signal: controller.signal })
-        if (!response.ok) throw new Error(`Не удалось загрузить STL (${response.status})`)
+        if (!response.ok) {
+          let message = `Не удалось загрузить STL (${response.status})`
+          try {
+            const data = await response.json()
+            if (data?.message) message = data.message
+          } catch {
+            // ответ не JSON — оставляем общий текст
+          }
+          throw new Error(message)
+        }
         const buffer = await response.arrayBuffer()
         if (cancelled) return
         const parsed = new STLLoader().parse(buffer)
@@ -206,9 +216,10 @@ function useSTLGeometry(url) {
           throw new Error('В STL нет геометрии')
         }
         geometry = parsed
-        setEntry({ url, geometry })
-      } catch {
-        if (!cancelled) setEntry({ url, geometry: null })
+        setEntry({ url, geometry, loading: false, error: '' })
+      } catch (err) {
+        if (cancelled || err?.name === 'AbortError') return
+        setEntry({ url, geometry: null, loading: false, error: err?.message || 'Не удалось загрузить STL' })
       }
     }
     load()
@@ -220,8 +231,12 @@ function useSTLGeometry(url) {
         geometry = null
       }
     }
-  }, [url])
-  return entry.url === url ? entry.geometry : null
+  }, [url, retryKey])
+  const retry = useCallback(() => setRetryKey((value) => value + 1), [])
+  const current = entry.url === url
+    ? entry
+    : { url, geometry: null, loading: Boolean(url), error: '' }
+  return { geometry: current.geometry, loading: current.loading, error: current.error, retry }
 }
 
 function useSmoothedGeometry(source, cacheKey) {
@@ -452,8 +467,10 @@ function Viewport({
   const clippingHeight = useStore((s) => s.clippingHeight)
   const clippingAxis = useStore((s) => s.clippingAxis)
   const modelStats = useStore((s) => s.modelStats)
-  const modelGeometry = useSTLGeometry(modelUrl)
-  const stonesGeometry = useSTLGeometry(stonesUrl)
+  const modelGeometryState = useSTLGeometry(modelUrl)
+  const stonesGeometryState = useSTLGeometry(stonesUrl)
+  const modelGeometry = modelGeometryState.geometry
+  const stonesGeometry = stonesGeometryState.geometry
   const coarse = useCoarsePointer()
   const polygonCount = Number(modelStats?.polygons) || 0
   const heavyModel = polygonCount > 60_000 || (Boolean(stonesUrl) && polygonCount > 30_000)
@@ -545,6 +562,46 @@ function Viewport({
           </GizmoHelper>
         </Canvas>
       </ViewportBoundary>
+
+      {modelUrl && modelGeometryState.loading && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center px-4" role="status">
+          <div className="brand-glass flex items-center gap-2.5 rounded-2xl border border-border bg-panel/95 px-4 py-3 text-xs text-silver shadow-xl">
+            <span className="inline-block w-4 h-4 rounded-full border-2 border-silver/30 border-t-silver animate-spin" aria-hidden="true" />
+            Загружаем 3D-геометрию…
+          </div>
+        </div>
+      )}
+
+      {modelUrl && modelGeometryState.error && (
+        <div className="absolute inset-0 z-10 flex items-center justify-center px-4">
+          <div role="alert" className="brand-glass max-w-sm rounded-2xl border border-danger/40 bg-panel/95 px-4 py-3.5 text-center text-xs text-silver shadow-xl">
+            <div className="font-semibold text-danger">Не удалось загрузить модель</div>
+            <div className="mt-1 text-muted leading-relaxed break-words">{modelGeometryState.error}</div>
+            <button
+              type="button"
+              onClick={modelGeometryState.retry}
+              className="mt-3 min-h-11 h-11 px-4 rounded-xl bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+            >
+              Повторить
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!modelGeometryState.error && stonesUrl && stonesGeometryState.error && (
+        <div className="absolute inset-x-0 bottom-20 z-10 flex justify-center px-4 pointer-events-none">
+          <div role="alert" className="brand-glass pointer-events-auto flex max-w-[min(92vw,420px)] items-center gap-2 rounded-xl border border-amber-400/35 bg-panel/95 px-3 py-1.5 text-[11px] text-amber-100 shadow-xl">
+            <span className="flex-1 leading-relaxed">Камни не загружены: {stonesGeometryState.error}</span>
+            <button
+              type="button"
+              onClick={stonesGeometryState.retry}
+              className="min-h-11 h-11 px-3 desktop:min-h-9 desktop:h-9 desktop:px-2.5 rounded-lg border border-border text-silver hover:border-silver/50 transition shrink-0"
+            >
+              Повторить
+            </button>
+          </div>
+        </div>
+      )}
 
       {contextLost && (
         <div role="alert" className="absolute inset-0 z-20 flex items-center justify-center bg-bg/95 px-4">
@@ -748,6 +805,13 @@ function ModelViewer({
   useFitCamera(modelRadius)
   useOrbitLimits(modelRadius, coarse)
 
+  const clipPlane = useMemo(() => {
+    const normal = new THREE.Vector3(0, -1, 0)
+    if (clippingAxis === 'x') normal.set(-1, 0, 0)
+    if (clippingAxis === 'z') normal.set(0, 0, -1)
+    return new THREE.Plane(normal, clippingHeight)
+  }, [clippingHeight, clippingAxis])
+
   const handleClick = (e) => {
     if (!isValid) return
     if (activeTool !== 'measure' && activeTool !== 'comment') return
@@ -756,6 +820,7 @@ function ModelViewer({
 
     const point = e.point.clone()
     if (Number.isNaN(point.x) || Number.isNaN(point.y) || Number.isNaN(point.z)) return
+    if (clippingEnabled && clipPlane.distanceToPoint(point) < 0) return
 
     if (activeTool === 'comment') {
       onAnnotationClick?.(point)
@@ -769,13 +834,6 @@ function ModelViewer({
       setMeasureStart(null)
     }
   }
-
-  const clipPlane = useMemo(() => {
-    const normal = new THREE.Vector3(0, -1, 0)
-    if (clippingAxis === 'x') normal.set(-1, 0, 0)
-    if (clippingAxis === 'z') normal.set(0, 0, -1)
-    return new THREE.Plane(normal, clippingHeight)
-  }, [clippingHeight, clippingAxis])
 
   if (!isValid || !centered) return null
 
@@ -828,10 +886,11 @@ function ModelViewer({
           viewMode={viewMode}
           clippingEnabled={clippingEnabled}
           clipPlane={clipPlane}
+          onClick={handleClick}
         />
       )}
 
-      {measureStart && (
+      {activeTool === 'measure' && measureStart && (
         <mesh position={measureStart}>
           <sphereGeometry args={[0.08, 16, 16]} />
           <meshBasicMaterial color="#000000" />
@@ -868,7 +927,7 @@ function ModelViewer({
                   event.stopPropagation()
                   onSelectAnnotation?.(annotation)
                 }}
-                className={`flex items-center justify-center w-8 h-8 desktop:w-6 desktop:h-6 rounded-full text-xs desktop:text-[11px] font-bold shadow-lg border transition-transform hover:scale-110 ${
+                className={`flex items-center justify-center w-11 h-11 desktop:w-6 desktop:h-6 rounded-full text-xs desktop:text-[11px] font-bold shadow-lg border transition-transform hover:scale-110 ${
                   hidden
                     ? 'bg-panelLight/80 text-muted border-dashed border-border'
                     : resolved
@@ -889,7 +948,7 @@ function ModelViewer({
   )
 }
 
-function StonesModel({ source, center, viewMode, clippingEnabled, clipPlane }) {
+function StonesModel({ source, center, viewMode, clippingEnabled, clipPlane, onClick = null }) {
   const gemEnvMap = useGemEnvironmentTexture()
   const geometry = useMemo(() => {
     if (!hasGeometryData(source)) return null
@@ -936,14 +995,14 @@ function StonesModel({ source, center, viewMode, clippingEnabled, clipPlane }) {
 
   if (viewMode === 'wireframe') {
     return (
-      <mesh geometry={geometry} renderOrder={3}>
+      <mesh geometry={geometry} renderOrder={3} onClick={onClick}>
         <meshBasicMaterial color="#f2f7fa" wireframe {...clipProps} />
       </mesh>
     )
   }
   if (viewMode === 'xray') {
     return (
-      <mesh geometry={geometry} renderOrder={3}>
+      <mesh geometry={geometry} renderOrder={3} onClick={onClick}>
         <meshPhysicalMaterial
           color="#f0f5f8"
           transparent
@@ -961,7 +1020,7 @@ function StonesModel({ source, center, viewMode, clippingEnabled, clipPlane }) {
   }
   return (
     <>
-      <mesh geometry={geometry} renderOrder={3}>
+      <mesh geometry={geometry} renderOrder={3} onClick={onClick}>
         <meshPhysicalMaterial
           color="#ffffff"
           metalness={0}

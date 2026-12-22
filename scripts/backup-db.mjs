@@ -121,6 +121,42 @@ async function listS3Objects(client, config) {
   return objects
 }
 
+function collectStoredNames(value, out = new Set(), depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 20) return out
+  if (Array.isArray(value)) {
+    for (const item of value) collectStoredNames(item, out, depth + 1)
+    return out
+  }
+  // Мягко удалённые модели остаются в состоянии для аналитики, но их файлы
+  // уже удалены из хранилища — ссылки на них не считаем обязательными.
+  if (value.deletedAt) return out
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === 'storedName' && typeof entry === 'string' && entry) {
+      out.add(entry)
+    } else if (entry && typeof entry === 'object') {
+      collectStoredNames(entry, out, depth + 1)
+    }
+  }
+  return out
+}
+
+function assertStateFilesPresent(state, files, label) {
+  let stateObject = state
+  if (typeof stateObject === 'string') {
+    try {
+      stateObject = JSON.parse(stateObject)
+    } catch {
+      throw new Error(`${label}: не удалось разобрать состояние для проверки файлов`)
+    }
+  }
+  const available = new Set(files.map((file) => file.name))
+  const missing = [...collectStoredNames(stateObject)].filter((name) => !available.has(name))
+  if (missing.length > 0) {
+    const sample = missing.slice(0, 5).join(', ')
+    throw new Error(`${label}: в состоянии есть ссылки на отсутствующие файлы (${missing.length}): ${sample}`)
+  }
+}
+
 async function downloadS3Object(client, config, object, filesDir) {
   const response = await client.send(new GetObjectCommand({ Bucket: config.bucket, Key: object.key }))
   if (!response.Body) return null
@@ -152,14 +188,21 @@ if (connectionString) {
     application_name: 'jewelcast-backup',
   })
   let sourceClient = null
+  let txClient = null
   try {
-    const stateResult = await pool.query("select data, updated_at from jewelcast_state where id = 'main'")
+    // Снимаем состояние и таблицу файлов в одном согласованном снимке Postgres.
+    txClient = await pool.connect()
+    await txClient.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+    const stateResult = await txClient.query("select data, updated_at from jewelcast_state where id = 'main'")
+    const filesResult = await txClient.query('select name, data, updated_at from jewelcast_files order by name')
+    await txClient.query('COMMIT')
+    txClient.release()
+    txClient = null
     const stateRow = stateResult.rows[0]
     if (!stateRow) throw new Error('В Postgres нет состояния jewelcast_state (id=main)')
     const stateBuffer = Buffer.from(JSON.stringify(stateRow.data, null, 2))
     fs.writeFileSync(path.join(outDir, 'state.json'), stateBuffer)
 
-    const filesResult = await pool.query('select name, data, updated_at from jewelcast_files order by name')
     const filesDir = path.join(outDir, 'files')
     fs.mkdirSync(filesDir, { recursive: true })
 
@@ -203,6 +246,7 @@ if (connectionString) {
       }
     }
 
+    assertStateFilesPresent(stateRow.data, files, 'Бэкап Postgres')
     const stateSha256 = sha256(stateBuffer)
     fs.writeFileSync(
       path.join(outDir, 'manifest.json'),
@@ -222,6 +266,14 @@ if (connectionString) {
     console.log(`Бэкап Postgres сохранён: ${outDir}`)
     console.log(`Файлов: ${files.length} (из S3: ${fromS3}), размер состояния: ${stateBuffer.length} байт`)
   } finally {
+    if (txClient) {
+      try {
+        await txClient.query('ROLLBACK')
+      } catch {
+        // транзакция уже завершена
+      }
+      txClient.release()
+    }
     sourceClient?.destroy()
     await pool.end()
   }
@@ -280,6 +332,13 @@ if (connectionString) {
       client.destroy()
     }
   }
+  let dbObject
+  try {
+    dbObject = JSON.parse(dbBuffer.toString('utf8'))
+  } catch {
+    throw new Error('Локальная база повреждена: не удалось разобрать db.json')
+  }
+  assertStateFilesPresent(dbObject, files, 'Локальный бэкап')
   const dbSha256 = sha256(dbBuffer)
   fs.writeFileSync(
     path.join(outDir, 'manifest.json'),

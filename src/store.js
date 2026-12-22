@@ -26,7 +26,6 @@ const VIEWER_SESSION_DEFAULTS = {
   exportShrink: 0,
   exportFormat: 'png',
   exportInkSaver: false,
-  isCalcOpen: false,
 }
 
 function createViewerSessionState() {
@@ -48,6 +47,7 @@ export const useStore = create((set) => ({
   },
   // Для линейки
   setMeasureStart: (p) => set({ measureStart: p }),
+  setModelName: (name) => set({ modelName: name }),
   setModel: (url, name, stats, meshCheck, meta = {}) =>
     set({
       modelUrl: url,
@@ -81,7 +81,10 @@ export const useStore = create((set) => ({
 
   setActiveMaterial: (id) => set({ activeMaterialId: id }),
   setViewMode: (mode) => set({ viewMode: mode }),
-  setActiveTool: (tool) => set({ activeTool: tool }),
+  setActiveTool: (tool) => set((state) => ({
+    activeTool: tool,
+    measureStart: tool === 'measure' ? state.measureStart : null,
+  })),
 
   addMeasurement: (m) => set((state) => ({ measurements: [...state.measurements, m] })),
   clearMeasurements: () => set({ measurements: [], measureStart: null }),
@@ -101,8 +104,6 @@ export const useStore = create((set) => ({
   setExportShrink: (val) => set({ exportShrink: val }),
   setExportFormat: (val) => set({ exportFormat: val }),
   setExportInkSaver: (val) => set({ exportInkSaver: Boolean(val) }),
-    // Модальное окно расчетов
-  setIsCalcOpen: (val) => set({ isCalcOpen: val }),
   // Дублирует именованный экспорт ниже для вызова через useStore.getState().
   resetViewerSessionState: () => set(createViewerSessionState()),
 }))

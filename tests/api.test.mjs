@@ -1663,7 +1663,7 @@ test('admin 2FA: setup, login challenge, recovery codes, disable and admin gate'
 
   const enable = await owner.request('/api/me/2fa/enable', {
     method: 'POST',
-    json: { code: generateTotp(setup.data.secret) },
+    json: { code: generateTotp(setup.data.secret, { offset: -1 }) },
   })
   assert.equal(enable.status, 200)
   assert.equal(enable.data.recoveryCodes.length, 10)

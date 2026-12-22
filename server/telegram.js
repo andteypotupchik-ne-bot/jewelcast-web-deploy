@@ -203,8 +203,8 @@ export function buildCommentNotification({ model, comment, visitorLabel, appUrl 
   const who = String(visitorLabel || comment?.authorName || 'Клиент').slice(0, 120)
   const rawText = String(comment?.text || '').trim()
   const textPreview = (rawText || 'Без текста — оставлена метка или рисунок на модели').slice(0, 600)
-  const modelUrl = `${base}/#/model/${encodeURIComponent(model.id)}`
-  const publicUrl = model.shareToken && !model.shareRevokedAt
+  const modelUrl = base ? `${base}/#/model/${encodeURIComponent(model.id)}` : ''
+  const publicUrl = base && model.shareToken && !model.shareRevokedAt
     ? `${base}/#/v/${encodeURIComponent(model.shareToken)}`
     : null
 
@@ -239,7 +239,7 @@ export function buildCommentNotification({ model, comment, visitorLabel, appUrl 
 
   return {
     html,
-    text: `${html.replace(/<[^>]+>/g, '')}\n\n${modelUrl}`,
+    text: `${html.replace(/<[^>]+>/g, '')}${modelUrl ? `\n\n${modelUrl}` : ''}`,
     photoCaption,
     modelUrl,
     publicUrl,

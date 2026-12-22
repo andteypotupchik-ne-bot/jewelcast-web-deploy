@@ -27,7 +27,7 @@ function describeRequestError(error, fallback) {
   return message || fallback
 }
 
-export default function UploadModal({ open, onClose, onUploaded, portfolioDefault = false }) {
+export default function UploadModal({ open, onClose, onUploaded }) {
   const [prepared, setPrepared] = useState(null)
   const [parts, setParts] = useState([])
   const [busy, setBusy] = useState(false)
@@ -35,7 +35,9 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
   const [phase, setPhase] = useState('')
   const [error, setError] = useState('')
   const [dragging, setDragging] = useState(false)
-  const [directUpload, setDirectUpload] = useState(false)
+  const [directUpload, setDirectUpload] = useState(null)
+  const [configError, setConfigError] = useState('')
+  const [configAttempt, setConfigAttempt] = useState(0)
   const mainInputRef = useRef(null)
   const partsInputRef = useRef(null)
   const aliveRef = useRef(true)
@@ -76,15 +78,22 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
   useEffect(() => {
     if (!open) return undefined
     let alive = true
+    setDirectUpload(null)
+    setConfigError('')
     api.getConfig()
       .then((data) => {
-        if (alive) setDirectUpload(Boolean(data?.uploads?.direct))
+        if (!alive) return
+        setDirectUpload(Boolean(data?.uploads?.direct))
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (!alive) return
+        setDirectUpload(null)
+        setConfigError(describeRequestError(err, 'Не удалось проверить хранилище загрузок'))
+      })
     return () => {
       alive = false
     }
-  }, [open])
+  }, [open, configAttempt])
 
   const pickAssembly = async (file) => {
     if (!file || pickLockRef.current || partsLockRef.current || uploadLockRef.current) return
@@ -173,6 +182,10 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
 
   const upload = async () => {
     if (!prepared || uploadLockRef.current || pickLockRef.current || partsLockRef.current) return
+    if (directUpload === null) {
+      setError(configError || 'Подождите секунду — проверяем хранилище загрузок')
+      return
+    }
     const selected = prepared
     const selectedParts = parts
     const totalBytes = (selected.file?.size || 0)
@@ -185,7 +198,7 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
     uploadLockRef.current = true
     const stillCurrent = () => aliveRef.current && openRef.current && seq === uploadSeqRef.current
     setBusy(true)
-    setPhase(selectedParts.length ? 'Загружаем сборку и детали…' : (portfolioDefault ? 'Загружаем модель в портфолио…' : 'Загружаем модель в библиотеку…'))
+    setPhase(selectedParts.length ? 'Загружаем сборку и детали…' : 'Загружаем модель в библиотеку…')
     setError('')
     try {
       let payload
@@ -249,7 +262,7 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
         }
       }
       if (!stillCurrent()) return
-      const data = await api.uploadModel(portfolioDefault ? { ...payload, portfolioVisible: true } : payload)
+      const data = await api.uploadModel(payload)
       if (aliveRef.current && data?.model) onUploaded?.(data.model)
       if (stillCurrent()) onClose?.()
     } catch (err) {
@@ -282,21 +295,19 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
     <Modal
       open={open}
       onClose={busy ? undefined : onClose}
-      title={portfolioDefault ? 'Новая модель в портфолио' : 'Новая модель'}
-      subtitle={portfolioDefault
-        ? 'STL до 150 МБ · модель появится в портфолио, гости смогут только смотреть её без скачивания'
-        : 'Сборка и детали в STL: файл до 150 МБ, суммарно до 200 МБ'}
+      title="Новая модель"
+      subtitle="Сборка и детали в STL: файл до 150 МБ, суммарно до 200 МБ"
       width="max-w-2xl"
       footer={
         <div className="flex gap-2">
           <button
             type="button"
             onClick={upload}
-            disabled={!prepared || busy || partsBusy}
+            disabled={!prepared || busy || partsBusy || directUpload === null}
             className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center justify-center gap-2"
           >
             {busy && <Spinner className="w-4 h-4" />}
-            {busy ? phase || 'Загрузка…' : `${portfolioDefault ? 'Добавить в портфолио' : 'Добавить в библиотеку'}${parts.length ? ` · ${parts.length} дет.` : ''}`}
+            {busy ? phase || 'Загрузка…' : `Добавить в библиотеку${parts.length ? ` · ${parts.length} дет.` : ''}`}
           </button>
           <button
             type="button"
@@ -311,6 +322,20 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
     >
       <div className="space-y-4">
         {smoothingNote}
+
+        {configError && (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger/10 px-3.5 py-2.5 text-xs text-danger leading-relaxed">
+            <span className="min-w-0 flex-1">{configError}. Без проверки хранилища большие файлы могут не загрузиться.</span>
+            <button
+              type="button"
+              onClick={() => setConfigAttempt((value) => value + 1)}
+              disabled={busy}
+              className="h-11 desktop:h-9 px-3 rounded-lg border border-border bg-bg/40 text-xs text-silver hover:border-silver/50 transition disabled:opacity-40 shrink-0"
+            >
+              Повторить
+            </button>
+          </div>
+        )}
 
         {!prepared && (
           <div
