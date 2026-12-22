@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave, isAdminUser, isDemoUser, sanitizePortfolioLinks } from './db.js'
 import { initPostgres, isPgReady, pgConfigured, closePool, pingPostgres } from './pg.js'
 import { createAdminRouter } from './admin.js'
-import { createViewerSession, verifyViewerSession, createPreviewMaskStream } from './viewer.js'
+import { createViewerSession, verifyViewerSession, createPreviewMaskStream, viewCookieName } from './viewer.js'
 import { getPreviewToken } from './preview.js'
 import { saveUploadFile, ensureLocalFile, deleteUploadFile, getFileStorageBackend } from './files.js'
 import { sanitizeVisitorId, sanitizeImageDataUrl, sanitizeHttpUrl, safeThumbnail, sanitizeStonesTable, decodeBase64Strict, looksLikeStl, looksLikeStlPrefix } from './validation.js'
@@ -3109,17 +3109,26 @@ function isSameOriginBrowserRequest(req) {
   }
 }
 
+function setViewCookie(res, accessToken, cookieSecret) {
+  res.setHeader(
+    'Set-Cookie',
+    `${viewCookieName(accessToken)}=${cookieSecret}; Path=/api/public; HttpOnly; SameSite=Lax; Max-Age=900${cookieSecureFlag()}`,
+  )
+}
+
 function requireViewerSession(req, res, model, visitorId, kind = 'model') {
   const viewerToken = String(req.headers['x-jewelcast-view'] || '')
   if (!isSameOriginBrowserRequest(req)) {
     res.status(403).json({ error: 'viewer_session_required', message: 'Обновите страницу, чтобы продолжить просмотр' })
     return null
   }
+  const cookieSecret = parseCookies(req.headers.cookie || '')[viewCookieName(req.params.token)] || ''
   const ok = verifyViewerSession(viewerToken, {
     modelId: model.id,
     accessToken: req.params.token,
     visitorId: visitorId || '',
     kind,
+    cookieSecret,
     consume: true,
   })
   if (!ok) {
@@ -3144,8 +3153,10 @@ app.get('/api/public/:token', async (req, res) => {
   const visitorId = sanitizeVisitorId(rawVisitor)
   if (!preview && !portfolioView && rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
   if (preview || portfolioView) {
-    const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'model' })
-    const stonesToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'stones' })
+    const cookieSecret = crypto.randomBytes(16).toString('hex')
+    const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'model', cookieSecret })
+    const stonesToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'stones', cookieSecret })
+    setViewCookie(res, req.params.token, cookieSecret)
     return res.json({
       deleted: false,
       viewerToken,
@@ -3196,8 +3207,10 @@ app.get('/api/public/:token', async (req, res) => {
     }
     saveSoon()
   }
-  const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'model' })
-  const stonesToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'stones' })
+  const cookieSecret = crypto.randomBytes(16).toString('hex')
+  const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'model', cookieSecret })
+  const stonesToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '', kind: 'stones', cookieSecret })
+  setViewCookie(res, req.params.token, cookieSecret)
   res.json({
     deleted: false,
     viewerToken,

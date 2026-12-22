@@ -20,7 +20,11 @@ function prune(now = Date.now()) {
   }
 }
 
-export function createViewerSession({ modelId, accessToken, visitorId = '', kind = 'model' }) {
+export function viewCookieName(accessToken) {
+  return `jcv_${digest(accessToken).toString('hex').slice(0, 16)}`
+}
+
+export function createViewerSession({ modelId, accessToken, visitorId = '', kind = 'model', cookieSecret = '' }) {
   prune()
   const viewerToken = crypto.randomBytes(24).toString('hex')
   viewSessions.set(viewerToken, {
@@ -28,12 +32,13 @@ export function createViewerSession({ modelId, accessToken, visitorId = '', kind
     accessTokenHash: digest(accessToken).toString('hex'),
     visitorId: String(visitorId || ''),
     kind: kind === 'stones' ? 'stones' : 'model',
+    cookieHash: cookieSecret ? digest(cookieSecret).toString('hex') : '',
     expiresAt: Date.now() + VIEW_SESSION_TTL_MS,
   })
   return viewerToken
 }
 
-export function verifyViewerSession(viewerToken, { modelId, accessToken, visitorId = '', kind = 'model', consume = false }) {
+export function verifyViewerSession(viewerToken, { modelId, accessToken, visitorId = '', kind = 'model', cookieSecret = '', consume = false }) {
   if (typeof viewerToken !== 'string' || !/^[a-f0-9]{48}$/.test(viewerToken)) return false
   const item = viewSessions.get(viewerToken)
   if (!item) return false
@@ -44,6 +49,11 @@ export function verifyViewerSession(viewerToken, { modelId, accessToken, visitor
   if (item.modelId !== String(modelId || '')) return false
   if (item.kind !== (kind === 'stones' ? 'stones' : 'model')) return false
   if (item.visitorId && item.visitorId !== String(visitorId || '')) return false
+  if (item.cookieHash) {
+    if (!cookieSecret) return false
+    const actualCookie = digest(cookieSecret).toString('hex')
+    if (actualCookie !== item.cookieHash) return false
+  }
   const expected = Buffer.from(item.accessTokenHash, 'hex')
   const actual = digest(accessToken)
   const ok = expected.length === actual.length && crypto.timingSafeEqual(expected, actual)

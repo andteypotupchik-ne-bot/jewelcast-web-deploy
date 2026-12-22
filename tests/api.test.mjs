@@ -16,15 +16,31 @@ function decodePreviewResponse(bytes, viewerToken) {
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const rawFetch = globalThis.fetch
+const viewCookieJar = new Map()
 
-// Тесты браузерных публичных эндпоинтов по умолчанию шлют браузерные заголовки;
-// для проверки запрета прямых запросов используется rawFetch.
+// Тесты браузерных публичных эндпоинтов по умолчанию шлют браузерные заголовки
+// и сохраняют HttpOnly-cookie просмотра; для проверки запрета прямых запросов используется rawFetch.
 async function fetch(url, options = {}) {
   const href = typeof url === 'string' ? url : String(url?.url || url)
   if (!href.includes('/api/public/')) return rawFetch(url, options)
   const headers = new Headers(options.headers || {})
   if (!headers.has('sec-fetch-site')) headers.set('sec-fetch-site', 'same-origin')
-  return rawFetch(url, { ...options, headers })
+  const existingCookie = headers.get('cookie') || ''
+  const viewCookies = [...viewCookieJar.entries()].map(([name, value]) => `${name}=${value}`).join('; ')
+  if (viewCookies) headers.set('cookie', existingCookie ? `${existingCookie}; ${viewCookies}` : viewCookies)
+  const response = await rawFetch(url, { ...options, headers })
+  const setCookies = response.headers.getSetCookie?.() || []
+  for (const raw of setCookies) {
+    const pair = raw.split(';')[0] || ''
+    const index = pair.indexOf('=')
+    if (index < 0) continue
+    const name = pair.slice(0, index).trim()
+    const value = pair.slice(index + 1).trim()
+    if (!name.startsWith('jcv_')) continue
+    if (value) viewCookieJar.set(name, value)
+    else viewCookieJar.delete(name)
+  }
+  return response
 }
 
 function freePort() {
@@ -681,6 +697,8 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
 
     const meta = await fetch(`${base}/api/public/${shareToken}`, { headers: { 'x-visitor-id': VISITOR_A } })
     assert.equal(meta.status, 200)
+    const metaCookies = meta.headers.getSetCookie()
+    assert.ok(metaCookies.some((raw) => raw.startsWith('jcv_') && raw.includes('HttpOnly')))
     const metaBody = await meta.json()
     assert.equal(metaBody.model.name, 'QA Кольцо')
     assert.equal(metaBody.model.shareToken, undefined)
@@ -703,6 +721,10 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
       headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.viewerToken },
     })
     assert.equal(headlessViewer.status, 403)
+    const noCookieViewer = await rawFetch(`${base}/api/public/${shareToken}/model`, {
+      headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.viewerToken, 'sec-fetch-site': 'same-origin' },
+    })
+    assert.equal(noCookieViewer.status, 403)
     const foreignViewerToken = await fetch(`${base}/api/public/${shareToken}/model`, {
       headers: { 'x-visitor-id': VISITOR_B, 'x-jewelcast-view': metaBody.viewerToken, 'sec-fetch-site': 'same-origin' },
     })
