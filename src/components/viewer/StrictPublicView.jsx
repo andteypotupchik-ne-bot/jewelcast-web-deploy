@@ -45,6 +45,7 @@ export default function StrictPublicView({
   model,
   ownerPreview = false,
   adminPreview = false,
+  demoLink = false,
   requested = false,
   onRequest3d,
   onFinish,
@@ -317,7 +318,7 @@ export default function StrictPublicView({
   }
 
   const readOnlyPreview = ownerPreview || adminPreview
-  const shareActions = !readOnlyPreview && (onFinish || onDeleteForMe)
+  const shareActions = !readOnlyPreview && ((onFinish && !demoLink) || onDeleteForMe)
 
   return (
     <main id="main-content" className="brand-bg viewport-shell flex flex-col bg-bg text-text overflow-hidden">
@@ -519,7 +520,15 @@ export default function StrictPublicView({
             </div>
           )}
 
-          {!readOnlyPreview && onRequest3d && (
+          {!readOnlyPreview && demoLink && (
+            <div className="rounded-2xl border border-border bg-panel p-4 text-xs text-muted leading-relaxed">
+              Это демо-ссылка строгого просмотра: доступны три 2D-проекции («Оборот», «Наклон», «Поворот»)
+              с защитой кадров от ИИ-распознавания. Запрос 3D-правок и закрытие ссылки в демо отключены,
+              чтобы пример оставался доступен всем.
+            </div>
+          )}
+
+          {!readOnlyPreview && !demoLink && onRequest3d && (
             <div className="rounded-2xl border border-border bg-panel p-4">
               <div className="text-sm font-semibold text-white">Нужны правки на модели?</div>
               <p className="mt-1.5 text-xs text-muted leading-relaxed">
@@ -549,7 +558,7 @@ export default function StrictPublicView({
 
           {shareActions && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-panel p-3">
-              {onFinish && (
+              {onFinish && !demoLink && (
                 <button
                   type="button"
                   onClick={() => setConfirmFinishOpen(true)}

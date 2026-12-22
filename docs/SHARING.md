@@ -7,6 +7,9 @@
 - **Дизайнер:** https://jewelcast.by
 - **Клиент (модель):** https://jewelcast.by/v/demo-link (сервер отдаёт Open Graph и
   переадресует в `/#/v/demo-link`; старые hash-ссылки тоже работают)
+- **Строгий 2D-просмотр (3 проекции, анти-ИИ кадры):**
+  https://jewelcast.by/v/demo-strict (пример защищённой ссылки: «Оборот», «Наклон»,
+  «Поворот», без 3D-геометрии и STL; запрос 3D-правок в демо отключён)
 - **Портфолио дизайнера:** https://jewelcast.by/p/demo-designer
 - **Демо-доступ:** `demo@jewelcast.local` / `jewelcast`
 

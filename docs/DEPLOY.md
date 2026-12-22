@@ -23,7 +23,9 @@
 1. Локально: `npm ci`, `npm test`, `npm run lint`, `npm run build`.
 2. Выложить на хостинг изменённые `server/*.mjs` (и короткую точку входа
    `server/index.js`; старые `server/*.js`, кроме `index.js`, удалить — nginx на HB.BY
-   отдаёт существующие `.js` из docroot напрямую), новые/изменённые `scripts/*.mjs` и
+   отдаёт существующие `.js` из docroot напрямую), `server/demo-strict-frames/*.bin`
+   (48 предрендеренных кадров постоянной демо-ссылки `/v/demo-strict`), новые/изменённые
+   `scripts/*.mjs` и
    **весь** `dist/`: `dist/index.html`, `dist/assets/*` (ленивые чанки Vite), `manifest.webmanifest`,
    `sw.js`, иконки, `og-cover.png`, `logo-mark.*`, шрифты, `robots.txt`. Нельзя оставлять
    старый `index.html` без новых файлов в `dist/assets/` — приложение не найдёт чанки.
@@ -39,7 +41,8 @@
 3. Перезапустить Node-процесс приложения. При перезаписи файлов на работающем сервере
    загружать их в отдельный каталог и переименовывать (FTP `rename`), затем перезапускать
    процесс; cron-задачу ежедневного бэкапа (`backup-daily`) не трогать.
-4. Проверить: `GET /api/health` (`200 ok`), `/v/demo-link` (OG + редирект + 3D), `/p/demo-designer`
+4. Проверить: `GET /api/health` (`200 ok`), `/v/demo-link` (OG + редирект + 3D), `/v/demo-strict`
+   (строгие 3 проекции), `/p/demo-designer`
    (OG + редирект), `/manifest.webmanifest`, `/sw.js`, файл из `dist/assets/`, вход в кабинет,
    библиотеку, рабочее место модели и `/#/admin`.
 

@@ -456,5 +456,6 @@ export function publicUser(user) {
     isAdmin: isAdminUser(user),
     isOwner: isOwnerUser(user),
     isDemo: isDemoUser(user),
+    tourSeen: Boolean(user.tourSeenAt),
   }
 }

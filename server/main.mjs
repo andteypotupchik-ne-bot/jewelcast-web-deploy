@@ -734,6 +734,15 @@ function isLinkExpired(model) {
   return Number.isFinite(time) && time < Date.now()
 }
 
+// Публичные демо-ссылки нельзя закрывать/менять, чтобы пример всегда оставался доступен.
+function isDemoLinkModel(model) {
+  if (!model) return false
+  return model.id === 'demo-model'
+    || model.id === 'demo-strict-model'
+    || model.shareToken === 'demo-link'
+    || model.shareToken === 'demo-strict'
+}
+
 async function linkPasswordOk(req, model) {
   if (!model?.sharePasswordHash && !model?.sharePasswordSalt) return true
   if (!model?.sharePasswordHash || !model?.sharePasswordSalt) return false
@@ -3130,6 +3139,14 @@ app.post('/api/auth/verify-email', (req, res) => {
 
 app.get('/api/me', (req, res) => {
   res.json({ user: publicUser(currentUser(req)) })
+})
+
+app.post('/api/me/tour-seen', requireUser, (req, res) => {
+  if (!req.user.tourSeenAt) {
+    req.user.tourSeenAt = new Date().toISOString()
+    save()
+  }
+  res.json({ ok: true, tourSeen: true })
 })
 
 app.patch('/api/me', requireUser, (req, res) => {
@@ -5905,7 +5922,7 @@ app.get('/api/public/:token', async (req, res) => {
     return res.json({
       deleted: false,
       strictMode: true,
-      demoLink: model.shareToken === 'demo-link',
+      demoLink: isDemoLinkModel(model),
       model: strictPublicModelPayload(model),
       visitor: visitor ? { label: visitor.label } : null,
     })
@@ -5919,7 +5936,7 @@ app.get('/api/public/:token', async (req, res) => {
     deleted: false,
     viewerToken,
     stonesToken,
-    demoLink: model.shareToken === 'demo-link',
+    demoLink: isDemoLinkModel(model),
     model: {
       name: model.name,
       fileName: model.fileName,
@@ -5986,6 +6003,12 @@ app.post('/api/public/:token/request-3d', async (req, res) => {
   }
   if (!model.shareStrictMode) {
     return res.status(400).json({ error: 'not_strict', message: 'Ссылка уже открыта в 3D-режиме' })
+  }
+  if (isDemoLinkModel(model)) {
+    return res.status(403).json({
+      error: 'demo_protected',
+      message: 'Демо-ссылка: запрос 3D-правок отключён, чтобы пример оставался доступен всем.',
+    })
   }
   const visitorId = sanitizeVisitorId(req.body?.visitorId || req.headers['x-visitor-id'])
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
@@ -6156,7 +6179,7 @@ app.post('/api/public/:token/events', async (req, res) => {
   if (lastSame && Date.now() - new Date(lastSame.at).getTime() < dedupeWindowMs) {
     return res.json({ ok: true, deduped: true })
   }
-  if (type === 'no-edits' && (model.shareToken === 'demo-link' || model.id === 'demo-model')) {
+  if (type === 'no-edits' && isDemoLinkModel(model)) {
     return res.status(403).json({ error: 'demo_protected', message: 'Демо-ссылка всегда остаётся доступной для просмотра.' })
   }
   if (type === 'no-edits' && !checkRateLimit(`public-no-edits:${model.id}`, 12, 10 * 60 * 1000)) {

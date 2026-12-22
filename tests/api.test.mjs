@@ -435,6 +435,11 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(register.status, 200)
     assert.equal(register.data.user.email, 'auth.test@example.com')
     assert.equal(register.data.user.passwordHash, undefined)
+    assert.equal(register.data.user.tourSeen, false)
+    const tourSeen = await first.request('/api/me/tour-seen', { method: 'POST' })
+    assert.equal(tourSeen.status, 200)
+    assert.equal(tourSeen.data.tourSeen, true)
+    assert.equal((await first.request('/api/me')).data.user.tourSeen, true)
     const rawCookie = register.setCookie.find((item) => item.startsWith('jc_sid='))
     assert.ok(rawCookie)
     assert.match(rawCookie, /HttpOnly/)
@@ -1647,6 +1652,7 @@ test('public demo account is read-only in protected mode', async (t) => {
   const demoMeta = await fetch(`${base}/api/public/demo-link`).then((response) => response.json())
   assert.equal(demoMeta.model?.name, 'JewelCast')
   assert.equal(demoMeta.demoLink, true)
+  assert.equal(demoMeta.model?.fileUrl, '/api/public/demo-link/model')
   const demoFinish = await fetch(`${base}/api/public/demo-link/events`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-visitor-id': VISITOR_A },
@@ -1654,6 +1660,45 @@ test('public demo account is read-only in protected mode', async (t) => {
   })
   assert.equal(demoFinish.status, 403)
   assert.equal((await demoFinish.json()).error, 'demo_protected')
+
+  // Постоянная демо-ссылка строгого 2D-просмотра: 3 проекции, без геометрии.
+  const demoStrictRes = await fetch(`${base}/api/public/demo-strict`)
+  assert.equal(demoStrictRes.status, 200)
+  const demoStrictMeta = await demoStrictRes.json()
+  assert.equal(demoStrictMeta.strictMode, true)
+  assert.equal(demoStrictMeta.demoLink, true)
+  assert.equal(demoStrictMeta.viewerToken, undefined)
+  assert.equal(demoStrictMeta.model?.name, 'JewelCast · строгий 2D')
+  assert.equal(demoStrictMeta.model?.fileUrl, undefined)
+  assert.equal(demoStrictMeta.model?.viewFrames?.count, 48)
+  assert.deepEqual(demoStrictMeta.model?.viewFrames?.axes, ['y', 'x', 'z'])
+  assert.deepEqual(demoStrictMeta.model?.viewFrames?.projections, {
+    y: { offset: 0, count: 16 },
+    x: { offset: 16, count: 16 },
+    z: { offset: 32, count: 16 },
+  })
+  const demoStrictModel = await fetch(`${base}/api/public/demo-strict/model`)
+  assert.equal(demoStrictModel.status, 403)
+  assert.equal((await demoStrictModel.json()).error, 'strict_mode')
+  const demoStrictFrame = await fetch(`${base}/api/public/demo-strict/view/0`)
+  assert.equal(demoStrictFrame.status, 200)
+  assert.equal(demoStrictFrame.headers.get('content-type'), 'image/webp')
+  const demoStrictFrameBytes = Buffer.from(await demoStrictFrame.arrayBuffer())
+  assert.equal(demoStrictFrameBytes.subarray(0, 4).toString('ascii'), 'RIFF')
+  const demoStrictRequest = await fetch(`${base}/api/public/demo-strict/request-3d`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ visitorId: VISITOR_A }),
+  })
+  assert.equal(demoStrictRequest.status, 403)
+  assert.equal((await demoStrictRequest.json()).error, 'demo_protected')
+  const demoStrictFinish = await fetch(`${base}/api/public/demo-strict/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-visitor-id': VISITOR_A },
+    body: JSON.stringify({ visitorId: VISITOR_A, type: 'no-edits' }),
+  })
+  assert.equal(demoStrictFinish.status, 403)
+  assert.equal((await demoStrictFinish.json()).error, 'demo_protected')
   const logout = await client.request('/api/auth/logout', { method: 'POST' })
   assert.equal(logout.status, 200)
 })

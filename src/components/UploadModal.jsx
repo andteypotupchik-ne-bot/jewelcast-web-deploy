@@ -23,16 +23,16 @@ import { UploadIcon, PlusIcon, TrashIcon, ChevronDownIcon, ShieldIcon } from './
 
 const SECURITY_PRESETS = [
   {
-    id: 'strict',
-    label: 'Максимальная защита',
-    hint: 'Рекомендуется',
-    desc: 'Три 2D-проекции без 3D и скачивания. Одноразовый пароль, ссылка на 7 дней.',
-  },
-  {
     id: 'edits',
     label: '3D без скачивания',
     hint: 'По умолчанию',
     desc: 'Интерактивный 3D и правки точками. Скачивание STL и техкарты запрещено.',
+  },
+  {
+    id: 'strict',
+    label: 'Максимальная защита',
+    hint: 'Строгий 2D',
+    desc: 'Три 2D-проекции без 3D и скачивания. Одноразовый пароль, ссылка на 7 дней.',
   },
   {
     id: 'open',

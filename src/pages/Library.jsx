@@ -19,12 +19,17 @@ import {
   MoreIcon, CopyIcon,
 } from '../components/ui/icons'
 
-const TOUR_KEY = 'jewelcast_tour_v1'
+const TOUR_KEY_PREFIX = 'jewelcast_tour_v2:'
+const LEGACY_TOUR_KEY = 'jewelcast_tour_v1'
 const TELEGRAM_INTENT_KEY = 'jc_pending_telegram_connect'
 const DESKTOP_POINTER_QUERY = '(min-width: 1024px) and (pointer: fine)'
 const MAX_TAGS = 8
 const MAX_TAG_LENGTH = 24
 const CARD_MENU_ITEM = 'w-full min-h-12 px-3 rounded-xl text-sm text-silver hover:bg-panelLight active:bg-panelLight transition-colors flex items-center gap-3 text-left disabled:opacity-50 disabled:cursor-not-allowed'
+
+function tourStorageKey(userId) {
+  return `${TOUR_KEY_PREFIX}${userId || 'anonymous'}`
+}
 
 function useDesktopPointer() {
   const [matches, setMatches] = useState(() => (
@@ -139,6 +144,11 @@ const TOUR_STEPS = [
     text: 'Нажмите «Загрузить модель» и выберите STL. JewelCast посчитает объём, вес, габариты и сделает превью.',
   },
   {
+    target: 'upload',
+    title: 'Безопасность ссылки при загрузке',
+    text: 'После выбора STL доступны пресеты: «3D без скачивания» (по умолчанию), «Максимальная защита» (строгий 2D, одноразовый пароль, 7 дней) и «Полный доступ». Строгий защищённый режим никогда не включается автоматически — только вручную. Здесь же можно настроить пароль, одноразовый пароль, срок и запрет скачивания.',
+  },
+  {
     target: 'filters',
     title: 'Поиск и фильтры',
     text: 'Ищите модель по названию, файлу или тегу, фильтруйте по правкам и статусу ссылки.',
@@ -149,6 +159,11 @@ const TOUR_STEPS = [
     text: 'Откройте модель, чтобы смотреть 3D, правки и аналитику. Кнопка-ссылка создаёт ссылку клиенту, меню «Ещё» — переименование, теги, копия и корзина.',
   },
   {
+    target: 'models',
+    title: 'Ссылка клиенту и строгий режим',
+    text: 'В «Ссылка клиенту» — QR, пароль и одноразовый пароль, запрет скачивания и строгий режим (по умолчанию выключен). В строгом режиме клиент видит три 2D-проекции (оборот, наклон, поворот) с защитой кадров от ИИ, а по кнопке «Запросить 3D-правки» запрос придёт в Telegram с кнопкой возврата 3D по той же ссылке. Пароли видны в настройках и приходят в Telegram.',
+  },
+  {
     target: 'profile',
     title: 'Профиль',
     text: 'Нажмите на свой профиль, чтобы сменить ник и поставить аватар.',
@@ -156,7 +171,7 @@ const TOUR_STEPS = [
   {
     target: 'profile',
     title: 'Telegram-уведомления',
-    text: 'Нажмите кнопку — откроем профиль и сразу сгенерируем ссылку для привязки чата. Один аккаунт — один чат с ботом.',
+    text: 'Нажмите кнопку — откроем профиль и сразу сгенерируем ссылку для привязки чата. Один аккаунт — один чат с ботом. Сюда приходят правки, запросы 3D-правок и новые пароли; команды /mode (переключение 2D/3D) и /password работают прямо из Telegram.',
     action: { id: 'telegram', label: 'Подключить Telegram' },
   },
   {
@@ -244,6 +259,7 @@ export default function Library() {
   const loadSeqRef = useRef(0)
   const trashSeqRef = useRef(0)
   const notifOpenRef = useRef(false)
+  const tourInitRef = useRef(false)
   const notifButtonRef = useRef(null)
   const profileButtonRef = useRef(null)
   const userId = user?.id || ''
@@ -479,32 +495,77 @@ export default function Library() {
     }
   }, [load])
 
+  const markTourSeenRemote = useCallback(() => {
+    if (!user?.id || user.isDemo) return
+    void api.markTourSeen().catch(() => {})
+  }, [user?.id, user?.isDemo])
+
   useEffect(() => {
-    if (!data) return
+    if (!data || !user?.id || tourInitRef.current) return
+    tourInitRef.current = true
+    const key = tourStorageKey(user.id)
     if (readTelegramIntent(false)) {
       readTelegramIntent(true)
       try {
-        localStorage.setItem(TOUR_KEY, '1')
+        localStorage.setItem(key, '1')
+        localStorage.removeItem(LEGACY_TOUR_KEY)
       } catch {
         // ignore
       }
+      markTourSeenRemote()
       setProfileAutoConnect(true)
       setProfileOpen(true)
       return
     }
+    if (user.isDemo) return
+    let seenLocal = false
+    let legacySeen = false
+    let storageAvailable = true
     try {
-      if (!user?.isDemo && !localStorage.getItem(TOUR_KEY)) setTourOpen(true)
+      seenLocal = Boolean(localStorage.getItem(key))
+      legacySeen = Boolean(localStorage.getItem(LEGACY_TOUR_KEY))
     } catch {
-      // localStorage недоступен — просто не показываем авто-туториал
+      storageAvailable = false
     }
-  }, [data, user?.isDemo])
+    if (!storageAvailable) {
+      // localStorage недоступен — ориентируемся на серверный флаг аккаунта.
+      if (!user.tourSeen) {
+        markTourSeenRemote()
+        setTourOpen(true)
+      }
+      return
+    }
+    if (user.tourSeen || seenLocal || legacySeen) {
+      try {
+        localStorage.setItem(key, '1')
+        if (legacySeen) localStorage.removeItem(LEGACY_TOUR_KEY)
+      } catch {
+        // ignore
+      }
+      if (!user.tourSeen) markTourSeenRemote()
+      return
+    }
+    // Первый заход в аккаунт: показываем туториал один раз и сразу фиксируем
+    // факт показа (локально и на сервере), чтобы перезагрузка/другое устройство
+    // не открывали его повторно.
+    try {
+      localStorage.setItem(key, '1')
+    } catch {
+      // ignore
+    }
+    markTourSeenRemote()
+    setTourOpen(true)
+  }, [data, user?.id, user?.isDemo, user?.tourSeen, markTourSeenRemote])
 
   const closeTour = () => {
     setTourOpen(false)
-    try {
-      localStorage.setItem(TOUR_KEY, '1')
-    } catch {
-      // ignore
+    if (user?.id && !user.isDemo) {
+      try {
+        localStorage.setItem(tourStorageKey(user.id), '1')
+      } catch {
+        // ignore
+      }
+      markTourSeenRemote()
     }
   }
 

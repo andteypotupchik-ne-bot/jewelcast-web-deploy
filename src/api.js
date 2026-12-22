@@ -196,6 +196,7 @@ export const api = {
   getConfig: () => request('/api/config'),
   me: () => request('/api/me'),
   updateProfile: (payload) => request('/api/me', { method: 'PATCH', body: payload }),
+  markTourSeen: () => request('/api/me/tour-seen', { method: 'POST' }),
   changePassword: (payload) => request('/api/me/password', { method: 'POST', body: payload }),
   getSessions: () => request('/api/me/sessions'),
   revokeSession: (sessionId) => request(`/api/me/sessions/${encodePathSegment(sessionId)}`, { method: 'DELETE' }),

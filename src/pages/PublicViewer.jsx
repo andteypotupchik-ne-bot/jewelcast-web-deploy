@@ -1235,6 +1235,13 @@ export default function PublicViewer() {
       // ignore
     }
     if (seenTour) return
+    // Туториал показываем только при первом заходе: отмечаем факт показа сразу,
+    // чтобы перезагрузка страницы до закрытия подсказки не открывала его снова.
+    try {
+      localStorage.setItem(PUBLIC_TOUR_KEY, '1')
+    } catch {
+      // ignore
+    }
     if (isTouchUi) {
       if (!seenHint) setShowGestureHint(true)
       return
@@ -2281,6 +2288,7 @@ export default function PublicViewer() {
         model={model}
         ownerPreview={ownerPreview}
         adminPreview={adminPreview}
+        demoLink={demoLink}
         requested={Boolean(model.strictRequested)}
         onRequest3d={requestStrict3d}
         onFinish={async () => { await confirmFinish() }}
