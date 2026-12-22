@@ -193,7 +193,7 @@ test('link settings, model list and password list messages expose controls safel
   const card = buildLinkSettingsMessage({ model, appUrl: 'https://example.com' })
   assert.ok(card.html.includes('Серьги &lt;b&gt;'))
   assert.ok(card.html.includes('p&lt;&amp;&gt;'))
-  assert.ok(card.html.includes('строгий 2D'))
+  assert.ok(card.html.includes('защищённый 2D'))
   assert.ok(card.html.includes('одноразовый'))
   const cardFlat = JSON.stringify(card.replyMarkup)
   assert.ok(cardFlat.includes('"callback_data":"mode:off:model-9"'))

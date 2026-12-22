@@ -1669,7 +1669,7 @@ test('public demo account is read-only in protected mode', async (t) => {
   assert.equal(demoStrictMeta.strictMode, true)
   assert.equal(demoStrictMeta.demoLink, true)
   assert.equal(demoStrictMeta.viewerToken, undefined)
-  assert.equal(demoStrictMeta.model?.name, 'JewelCast · строгий 2D')
+  assert.equal(demoStrictMeta.model?.name, 'JewelCast · защищённый 2D')
   assert.equal(demoStrictMeta.model?.fileUrl, undefined)
   assert.equal(demoStrictMeta.model?.viewFrames?.count, 108)
   assert.deepEqual(demoStrictMeta.model?.viewFrames?.axes, ['y', 'x', 'z'])
@@ -1686,15 +1686,28 @@ test('public demo account is read-only in protected mode', async (t) => {
   })
   assert.equal(demoStrictMeta.model?.viewFrames?.width, 800)
   assert.equal(demoStrictMeta.model?.viewFrames?.height, 600)
+  assert.equal(demoStrictMeta.model?.stats, undefined)
+  assert.equal(demoStrictMeta.model?.meshCheck, undefined)
+  assert.ok(demoStrictMeta.model?.dimensions?.x > 0)
+  assert.ok(demoStrictMeta.model?.dimensions?.y > 0)
+  assert.ok(demoStrictMeta.model?.dimensions?.z > 0)
+  assert.ok(demoStrictMeta.framesToken, 'strict meta issues a short-lived frames token')
   const demoStrictModel = await fetch(`${base}/api/public/demo-strict/model`)
   assert.equal(demoStrictModel.status, 403)
   assert.equal((await demoStrictModel.json()).error, 'strict_mode')
-  const demoStrictFrame = await fetch(`${base}/api/public/demo-strict/view/0`)
+  const demoStrictFrameNoToken = await fetch(`${base}/api/public/demo-strict/view/0`)
+  assert.equal(demoStrictFrameNoToken.status, 403)
+  assert.equal((await demoStrictFrameNoToken.json()).error, 'frames_token_required')
+  const demoStrictFrame = await fetch(`${base}/api/public/demo-strict/view/0`, {
+    headers: { 'x-jc-frames-token': demoStrictMeta.framesToken },
+  })
   assert.equal(demoStrictFrame.status, 200)
   assert.equal(demoStrictFrame.headers.get('content-type'), 'image/webp')
   const demoStrictFrameBytes = Buffer.from(await demoStrictFrame.arrayBuffer())
   assert.equal(demoStrictFrameBytes.subarray(0, 4).toString('ascii'), 'RIFF')
-  const demoStrictOrbitFrame = await fetch(`${base}/api/public/demo-strict/view/107`)
+  const demoStrictOrbitFrame = await fetch(`${base}/api/public/demo-strict/view/107`, {
+    headers: { 'x-jc-frames-token': demoStrictMeta.framesToken },
+  })
   assert.equal(demoStrictOrbitFrame.status, 200)
   await demoStrictOrbitFrame.arrayBuffer()
   const demoStrictRequest = await fetch(`${base}/api/public/demo-strict/request-3d`, {
@@ -2597,6 +2610,9 @@ test('strict mode: 2D turntable, no geometry, request 3D edits and switch back',
   assert.equal(strictMeta.model.strictMode, true)
   assert.equal(strictMeta.model.viewFrames.count, 8)
   assert.equal(strictMeta.model.strictRequested, false)
+  assert.equal(strictMeta.model.stats, undefined)
+  assert.equal(strictMeta.model.meshCheck, undefined)
+  assert.ok(strictMeta.framesToken)
   assert.equal(publicMeta.headers.getSetCookie().some((raw) => raw.startsWith('jcv_')), false)
 
   const geometry = await fetch(`${base}/api/public/${token}/model`, { headers: pheaders })
@@ -2612,6 +2628,28 @@ test('strict mode: 2D turntable, no geometry, request 3D edits and switch back',
   })
   assert.equal(comment.status, 403)
   assert.equal((await comment.json()).error, 'strict_mode')
+  // В защищённом просмотре можно оставить текстовую правку (без точки и рисунка).
+  const textEdit = await fetch(`${base}/api/public/${token}/comments`, {
+    method: 'POST',
+    headers: { ...pheaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ visitorId: visitor, text: 'Уменьшите толщину шинки на 0,4 мм' }),
+  })
+  assert.equal(textEdit.status, 200)
+  const textEditBody = await textEdit.json()
+  assert.equal(textEditBody.comment.text, 'Уменьшите толщину шинки на 0,4 мм')
+  assert.equal(textEditBody.comment.point, null)
+  assert.equal(textEditBody.comment.sketch, null)
+  const strictMetaWithText = await fetch(`${base}/api/public/${token}`, { headers: pheaders }).then((r) => r.json())
+  assert.equal(strictMetaWithText.model.comments.length, 1)
+  assert.equal(strictMetaWithText.model.comments[0].text, 'Уменьшите толщину шинки на 0,4 мм')
+  assert.equal(strictMetaWithText.model.comments[0].point, undefined)
+  assert.equal(strictMetaWithText.model.comments[0].sketch, undefined)
+  const textEditDelete = await fetch(`${base}/api/public/${token}/comments/${textEditBody.comment.id}`, {
+    method: 'DELETE',
+    headers: { ...pheaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ visitorId: visitor }),
+  })
+  assert.equal(textEditDelete.status, 200)
   const measure = await fetch(`${base}/api/public/${token}/events`, {
     method: 'POST',
     headers: { ...pheaders, 'Content-Type': 'application/json' },
@@ -2620,13 +2658,17 @@ test('strict mode: 2D turntable, no geometry, request 3D edits and switch back',
   assert.equal(measure.status, 403)
   assert.equal((await measure.json()).error, 'strict_mode')
 
-  const frame0 = await fetch(`${base}/api/public/${token}/view/0`, { headers: pheaders })
+  const frameNoToken = await fetch(`${base}/api/public/${token}/view/0`, { headers: pheaders })
+  assert.equal(frameNoToken.status, 403)
+  assert.equal((await frameNoToken.json()).error, 'frames_token_required')
+  const frameHeaders = { ...pheaders, 'x-jc-frames-token': strictMeta.framesToken }
+  const frame0 = await fetch(`${base}/api/public/${token}/view/0`, { headers: frameHeaders })
   assert.equal(frame0.status, 200)
   assert.equal(frame0.headers.get('content-type'), 'image/png')
   assert.equal(frame0.headers.get('cache-control'), 'no-store')
   const frameBytes = Buffer.from(await frame0.arrayBuffer())
   assert.equal(frameBytes[0], 0x89)
-  const frameBad = await fetch(`${base}/api/public/${token}/view/99`, { headers: pheaders })
+  const frameBad = await fetch(`${base}/api/public/${token}/view/99`, { headers: frameHeaders })
   assert.equal(frameBad.status, 404)
 
   const request3d = await fetch(`${base}/api/public/${token}/request-3d`, {
@@ -2724,7 +2766,9 @@ test('strict mode: 2D turntable, no geometry, request 3D edits and switch back',
   const ownerWithThree = await owner.request(`/api/models/${modelId}`)
   assert.equal(ownerWithThree.data.model.viewFrames.count, 24)
   assert.deepEqual(ownerWithThree.data.model.viewFrames.projections.z, { offset: 16, count: 8 })
-  const zFrame = await fetch(`${base}/api/public/${token}/view/23`, { headers: pheaders })
+  const zFrame = await fetch(`${base}/api/public/${token}/view/23`, {
+    headers: { ...pheaders, 'x-jc-frames-token': strictMeta.framesToken },
+  })
   assert.equal(zFrame.status, 200)
   assert.equal(zFrame.headers.get('content-type'), 'image/png')
   await zFrame.arrayBuffer()
@@ -2841,7 +2885,7 @@ test('telegram control, request-3d notification and one-time link password rotat
       body: JSON.stringify(update),
     })
     assert.equal(response.status, 200)
-    await response.arrayBuffer()
+    return response.json().catch(() => null)
   }
   await sendTelegramUpdate({
     update_id: 1,
@@ -2934,6 +2978,11 @@ test('telegram control, request-3d notification and one-time link password rotat
   assert.ok(rotatedPassword)
   assert.notEqual(rotatedPassword, 'One-Time-Pass-9')
   assert.equal(afterRotate.data.model.sharePasswordOneTime, true)
+  // Пароль ссылки хранится на диске зашифрованным, а ключ лежит отдельным файлом.
+  const dbOnDisk = fs.readFileSync(path.join(server.dataDir, 'db.json'), 'utf8')
+  assert.equal(dbOnDisk.includes(rotatedPassword), false)
+  assert.equal(dbOnDisk.includes('enc:v1:'), true)
+  assert.equal(fs.existsSync(path.join(server.dataDir, '.jc-secret.key')), true)
   const rotatedNotice = await telegram.waitFor(
     (request) => request.method === 'sendMessage'
       && String(request.body?.text || '').includes('Одноразовый пароль использован')
@@ -3071,6 +3120,21 @@ test('telegram control, request-3d notification and one-time link password rotat
   assert.ok(thirdPassword)
   assert.notEqual(thirdPassword, rotatedPassword2)
   assert.ok(String(newPassNotice.body.text).includes(thirdPassword))
+  // Повторная доставка того же Telegram-обновления не генерирует пароль заново.
+  const duplicateUpdate = await sendTelegramUpdate({
+    update_id: 5,
+    callback_query: {
+      id: 'cb-new-password',
+      from: { id: chatId, is_bot: false },
+      message: { message_id: 14, chat: { id: chatId, type: 'private' } },
+      data: `pw:new:${modelId}`,
+    },
+  })
+  assert.equal(duplicateUpdate?.duplicate, true)
+  const afterDuplicate = await owner.request(`/api/models/${modelId}`)
+  assert.equal(afterDuplicate.data.model.sharePassword, thirdPassword)
+  const securityLogAfterTelegram = (await owner.request('/api/me/security')).data.entries || []
+  assert.equal(securityLogAfterTelegram.some((entry) => entry.type === 'telegram-strict-off'), true)
 
   await sendTelegramUpdate({
     update_id: 6,
@@ -3120,4 +3184,86 @@ test('telegram control, request-3d notification and one-time link password rotat
     json: { password: 'Another-Pass-8', generatePassword: true },
   })
   assert.equal(conflict.status, 400)
+})
+
+test('portfolio batch: per-model works limit, source model ownership and sourceModelId privacy', async (t) => {
+  const server = await startServer({ MAX_PORTFOLIO_WORKS: '3', MAX_PORTFOLIO_WORKS_PER_MODEL: '2' })
+  t.after(() => server.stop())
+  const { base } = server
+  const owner = createClient(base)
+  const foreign = createClient(base)
+  const email = 'batch-owner@example.test'
+  const reg = await owner.request('/api/auth/register', {
+    method: 'POST',
+    json: { email, name: 'Batch Owner', password: 'batch-pass-123' },
+  })
+  assert.equal(reg.status, 200)
+  const ownerId = reg.data.user.id
+  await foreign.request('/api/auth/register', {
+    method: 'POST',
+    json: { email: 'batch-foreign@example.test', name: 'Foreign', password: 'foreign-pass-123' },
+  })
+  const uploadModel = async (client, name) => {
+    const res = await client.request('/api/models', {
+      method: 'POST',
+      json: { name, fileName: `${name}.stl`, dataBase64: tinyBinaryStl().toString('base64') },
+    })
+    assert.equal(res.status, 200)
+    return res.data.model.id
+  }
+  const modelA = await uploadModel(owner, 'model-a')
+  const modelB = await uploadModel(owner, 'model-b')
+  const foreignModel = await uploadModel(foreign, 'model-foreign')
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZBQAAAABJRU5ErkJggg=='
+
+  const badSource = await owner.request('/api/me/portfolio/works/batch', {
+    method: 'POST',
+    json: { works: [{ imageDataUrl: png, title: 'Чужая модель', sourceModelId: foreignModel }] },
+  })
+  assert.equal(badSource.status, 400)
+  assert.equal(badSource.data.error, 'bad_model')
+
+  const batchA = await owner.request('/api/me/portfolio/works/batch', {
+    method: 'POST',
+    json: {
+      works: [
+        { imageDataUrl: png, title: 'A1', sourceModelId: modelA, width: 800, height: 600 },
+        { imageDataUrl: png, title: 'A2', sourceModelId: modelA, width: 800, height: 600 },
+      ],
+    },
+  })
+  assert.equal(batchA.status, 200)
+  assert.equal(batchA.data.works.length, 2)
+  assert.equal(batchA.data.works[0].sourceModelId, modelA)
+  assert.equal(batchA.data.user.portfolioWorks.every((work) => work.sourceModelId === modelA), true)
+
+  const overModel = await owner.request('/api/me/portfolio/works/batch', {
+    method: 'POST',
+    json: { works: [{ imageDataUrl: png, title: 'A3', sourceModelId: modelA }] },
+  })
+  assert.equal(overModel.status, 409)
+  assert.equal(overModel.data.error, 'too_many_model_works')
+
+  const batchB = await owner.request('/api/me/portfolio/works/batch', {
+    method: 'POST',
+    json: { works: [{ imageDataUrl: png, title: 'B1', sourceModelId: modelB }] },
+  })
+  assert.equal(batchB.status, 200)
+  assert.equal(batchB.data.works[0].sourceModelId, modelB)
+
+  const overTotal = await owner.request('/api/me/portfolio/works/batch', {
+    method: 'POST',
+    json: { works: [{ imageDataUrl: png, title: 'B2', sourceModelId: modelB }] },
+  })
+  assert.equal(overTotal.status, 409)
+  assert.equal(overTotal.data.error, 'too_many_works')
+
+  const publicPortfolio = await fetch(`${base}/api/portfolio/${ownerId}`).then((r) => r.json())
+  assert.equal(publicPortfolio.designer.maxWorks, 3)
+  assert.equal(publicPortfolio.designer.maxWorksPerModel, 2)
+  assert.equal(publicPortfolio.works.length, 3)
+  assert.equal(publicPortfolio.works.every((work) => !('sourceModelId' in work)), true)
+  const ownerPortfolio = await owner.request(`/api/portfolio/${ownerId}`)
+  assert.equal(ownerPortfolio.status, 200)
+  assert.equal(ownerPortfolio.data.works.every((work) => typeof work.sourceModelId === 'string'), true)
 })

@@ -148,7 +148,7 @@ function demoStrictModelFields(user, buffer, frames, now) {
   return {
     ownerId: DEMO_STRICT_OWNER_ID,
     ownerName: user.name,
-    name: 'JewelCast · строгий 2D',
+    name: 'JewelCast · защищённый 2D',
     fileName: 'test-model.stl',
     storedName: DEMO_STRICT_STORED_NAME,
     size: buffer.length,

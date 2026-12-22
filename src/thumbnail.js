@@ -35,6 +35,11 @@ function hashSeed(...parts) {
 // водяные знаки по всей площади, диагональную сетку и высокочастотный шум.
 // Это не математически стойкая adversarial-атака, а многослойный барьер:
 // кадры остаются читаемыми для человека, но хуже для скрейпинга и обучения ИИ.
+function drawCleanFrame(ctx, sourceCanvas, width, height) {
+  ctx.clearRect(0, 0, width, height)
+  ctx.drawImage(sourceCanvas, 0, 0, width, height)
+}
+
 function drawProtectedFrame(ctx, sourceCanvas, width, height, seed, index) {
   const jitterRandom = seededRandom(seed)
   ctx.clearRect(0, 0, width, height)
@@ -103,6 +108,9 @@ function renderTurntableSets(geometry, color, options, axes) {
   const count = Math.max(8, Math.min(24, Math.floor(Number(options.count) || TURNTABLE_FRAMES)))
   const width = Math.max(160, Math.min(1024, Math.floor(Number(options.width) || TURNTABLE_WIDTH)))
   const height = Math.max(120, Math.min(1024, Math.floor(Number(options.height) || TURNTABLE_HEIGHT)))
+  const protectedFrames = options.protected !== false
+  const imageFormat = protectedFrames ? 'image/webp' : 'image/webp'
+  const imageQuality = protectedFrames ? 0.72 : 0.86
   const baseSeed = Number.isFinite(Number(options.seed))
     ? Number(options.seed) >>> 0
     : Math.floor(Math.random() * 0xffffffff)
@@ -193,8 +201,9 @@ function renderTurntableSets(geometry, color, options, axes) {
             mesh.quaternion.copy(pitchQuat).multiply(yawQuat)
             renderer.render(scene, camera)
             const seed = hashSeed(baseSeed, 'orbit', pitchIndex, yawIndex)
-            drawProtectedFrame(ctx, renderer.domElement, width, height, seed, frames.length)
-            frames.push(outCanvas.toDataURL('image/webp', 0.72))
+            if (protectedFrames) drawProtectedFrame(ctx, renderer.domElement, width, height, seed, frames.length)
+            else drawCleanFrame(ctx, renderer.domElement, width, height)
+            frames.push(outCanvas.toDataURL(imageFormat, imageQuality))
           }
         }
         result.orbit = frames
@@ -207,8 +216,9 @@ function renderTurntableSets(geometry, color, options, axes) {
         mesh.quaternion.setFromAxisAngle(axisVector, (Math.PI * 2 * index) / count)
         renderer.render(scene, camera)
         const seed = hashSeed(baseSeed, axis, index, count)
-        drawProtectedFrame(ctx, renderer.domElement, width, height, seed, index)
-        frames.push(outCanvas.toDataURL('image/webp', 0.72))
+        if (protectedFrames) drawProtectedFrame(ctx, renderer.domElement, width, height, seed, index)
+        else drawCleanFrame(ctx, renderer.domElement, width, height)
+        frames.push(outCanvas.toDataURL(imageFormat, imageQuality))
       }
       result[axis] = frames
     }

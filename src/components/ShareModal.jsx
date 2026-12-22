@@ -369,7 +369,7 @@ export default function ShareModal({
     ]
     const expiryLabel = formatExpiryForText(expiresAt)
     if (expiryLabel) parts.push(`Ссылка действует до ${expiryLabel}.`)
-    if (strictMode) parts.push('Модель открывается в строгом 2D-режиме: проекции и свободный обзор, без 3D-геометрии.')
+    if (strictMode) parts.push('Модель открывается в защищённом 2D-режиме: проекции и свободный обзор, без 3D-геометрии.')
     if (hasPassword || password.trim() || passwordOneTime) {
       parts.push(effectiveOneTime
         ? 'Для входа понадобится одноразовый пароль — пришлю его отдельным сообщением; после входа он сменится.'
@@ -392,7 +392,7 @@ export default function ShareModal({
     ]
     const expiryLabel = formatExpiryForText(expiresAt)
     if (expiryLabel) parts.push(`Ссылка действует до ${expiryLabel}.`)
-    if (strictMode) parts.push('Модель открывается в строгом 2D-режиме: проекции и свободный обзор, без 3D-геометрии.')
+    if (strictMode) parts.push('Модель открывается в защищённом 2D-режиме: проекции и свободный обзор, без 3D-геометрии.')
     if (hasPassword || password.trim() || passwordOneTime) {
       parts.push(effectiveOneTime
         ? 'Для входа понадобится одноразовый пароль — пришлю его отдельным сообщением; после входа он сменится.'
@@ -920,7 +920,7 @@ export default function ShareModal({
             >
               <span className="text-xs font-medium text-silver">
                 Настройки ссылки
-                <span className="font-normal text-muted"> · срок, пароль, скачивание и строгий режим</span>
+                <span className="font-normal text-muted"> · срок, пароль, скачивание и защищённый режим</span>
               </span>
               <ChevronDownIcon className={`h-4 w-4 shrink-0 text-muted transition-transform ${settingsOpen ? 'rotate-180' : ''}`} />
             </button>
@@ -1092,10 +1092,15 @@ export default function ShareModal({
                 <span className="block text-xs font-medium text-silver">Запретить скачивание по ссылке</span>
                 <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
                   В обычном 3D-режиме клиент сможет смотреть модель и оставлять правки, но кнопки скачивания STL и техкарты будут скрыты.
-                  В строгом режиме 3D-геометрия не передаётся вовсе. Новая ссылка по умолчанию создаётся с запретом скачивания.
+                  В защищённом режиме 3D-геометрия не передаётся вовсе. Новая ссылка по умолчанию разрешает скачивание — запретите его здесь, если не хотите передавать исходную геометрию.
                 </span>
               </span>
             </label>
+            {!downloadsDisabled && !strictMode && (
+              <div role="note" className="rounded-xl border border-amber-400/35 bg-amber-400/10 px-3 py-2.5 text-[11px] leading-relaxed text-amber-100">
+                <b>Внимание:</b> скачивание разрешено — клиент сможет скачать исходный STL и техкарту. Исходная 3D-геометрия станет доступна для копирования.
+              </div>
+            )}
             <label className="flex items-start gap-3 rounded-xl border border-amber-400/30 bg-amber-400/5 px-3 py-2.5 min-h-11 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -1109,7 +1114,7 @@ export default function ShareModal({
                 className="w-6 h-6 mt-0.5 accent-silver shrink-0"
               />
               <span className="min-w-0">
-                <span className="block text-xs font-medium text-silver">Строгий режим — 2D-проекции и свободный обзор, без 3D-геометрии</span>
+                <span className="block text-xs font-medium text-silver">Защищённый режим — 2D-проекции и свободный обзор, без 3D-геометрии</span>
                 <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
                   Клиент увидит три проекции по {TURNTABLE_FRAMES} кадров: «Оборот» (вокруг вертикали), «Наклон» (вверх-вниз)
                   и «Поворот» (в плоскости экрана), а также режим «Свободный» — поворот и наклон одновременно одним движением.
@@ -1138,12 +1143,12 @@ export default function ShareModal({
               <div className="text-[10px] text-muted leading-relaxed">
                 Кадры трёх проекций рендерятся из модели в вашем браузере и хранятся как защищённые 2D-изображения
                 (водяные знаки, сетка, шум). Для существующих моделей без проекций нажмите «Сгенерировать 2D-проекции»
-                перед сохранением строгого режима.
+                перед сохранением защищённого режима.
               </div>
               {strictModeRequestedAt && strictMode && (
                 <div role="status" className="rounded-lg border border-amber-400/35 bg-amber-400/10 px-3 py-2 text-[11px] text-amber-100 leading-relaxed">
                   Клиент запросил 3D-правки{formatDate(strictModeRequestedAt) ? ` · ${formatDate(strictModeRequestedAt)}` : ''}.
-                  Снимите галочку «Строгий режим» и сохраните настройки — ссылка вернётся в интерактивный 3D-режим с правками.
+                  Снимите галочку «Защищённый режим» и сохраните настройки — ссылка вернётся в интерактивный 3D-режим с правками.
                 </div>
               )}
               {framesError && <div role="alert" className="text-[11px] text-danger leading-relaxed">{framesError}</div>}
@@ -1200,6 +1205,11 @@ export default function ShareModal({
             {downloadsDisabled && !settingsOpen && (
               <div className="text-[11px] text-amber-200/80 leading-relaxed">
                 Скачивание по ссылке запрещено — клиент увидит модель только для просмотра и правок.
+              </div>
+            )}
+            {!downloadsDisabled && !strictMode && !settingsOpen && (
+              <div className="text-[11px] text-amber-200/80 leading-relaxed">
+                Внимание: скачивание разрешено — клиент сможет скачать исходный STL и техкарту.
               </div>
             )}
           </div>

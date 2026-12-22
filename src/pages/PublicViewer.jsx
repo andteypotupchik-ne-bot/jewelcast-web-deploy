@@ -2285,6 +2285,7 @@ export default function PublicViewer() {
     return (
       <StrictPublicView
         token={token}
+        framesToken={meta?.framesToken || ''}
         model={model}
         ownerPreview={ownerPreview}
         adminPreview={adminPreview}

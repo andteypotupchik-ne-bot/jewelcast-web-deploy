@@ -171,41 +171,7 @@ function renderWork(canvas, image, width, height) {
   drawCornerBadge(ctx, width, height)
 }
 
-/**
- * Готовит изображение для портфолио: проверяет формат/размер, уменьшает до 1600 px
- * по большей стороне, впечатывает водяные знаки JewelCast и экспортирует в JPEG.
- * @param {File} file
- * @returns {Promise<{ dataUrl: string, width: number, height: number }>}
- */
-export async function preparePortfolioImage(file) {
-  if (!file) throw new Error('Выберите изображение')
-  const type = String(file.type || '').toLowerCase().split(';')[0].trim()
-  if (!ALLOWED_TYPES.has(type)) {
-    throw new Error('Поддерживаются только изображения JPEG, PNG и WebP')
-  }
-  if (Number(file.size) > PORTFOLIO_IMAGE_MAX_BYTES) {
-    throw new Error('Файл больше 12 МБ. Выберите изображение поменьше.')
-  }
-  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
-    throw new Error('Обработка изображений недоступна в этом браузере')
-  }
-
-  let objectUrl = ''
-  try {
-    objectUrl = URL.createObjectURL(file)
-  } catch {
-    throw new Error('Не удалось прочитать файл изображения')
-  }
-
-  let image
-  try {
-    image = await loadImage(objectUrl, LOAD_TIMEOUT_MS)
-  } finally {
-    URL.revokeObjectURL(objectUrl)
-  }
-
-  const naturalWidth = Math.round(Number(image.naturalWidth || image.width) || 0)
-  const naturalHeight = Math.round(Number(image.naturalHeight || image.height) || 0)
+async function encodeWatermarkedImage(image, naturalWidth, naturalHeight) {
   if (naturalWidth < 1 || naturalHeight < 1) {
     throw new Error('Не удалось определить размер изображения')
   }
@@ -268,6 +234,67 @@ export async function preparePortfolioImage(file) {
   }
 
   return lastResult
+}
+
+function imageDimensions(image) {
+  return {
+    naturalWidth: Math.round(Number(image?.naturalWidth || image?.width) || 0),
+    naturalHeight: Math.round(Number(image?.naturalHeight || image?.height) || 0),
+  }
+}
+
+/**
+ * Готовит изображение для портфолио: проверяет формат/размер, уменьшает до 1600 px
+ * по большей стороне, впечатывает водяные знаки JewelCast и экспортирует в JPEG.
+ * @param {File} file
+ * @returns {Promise<{ dataUrl: string, width: number, height: number }>}
+ */
+export async function preparePortfolioImage(file) {
+  if (!file) throw new Error('Выберите изображение')
+  const type = String(file.type || '').toLowerCase().split(';')[0].trim()
+  if (!ALLOWED_TYPES.has(type)) {
+    throw new Error('Поддерживаются только изображения JPEG, PNG и WebP')
+  }
+  if (Number(file.size) > PORTFOLIO_IMAGE_MAX_BYTES) {
+    throw new Error('Файл больше 12 МБ. Выберите изображение поменьше.')
+  }
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    throw new Error('Обработка изображений недоступна в этом браузере')
+  }
+
+  let objectUrl = ''
+  try {
+    objectUrl = URL.createObjectURL(file)
+  } catch {
+    throw new Error('Не удалось прочитать файл изображения')
+  }
+
+  let image
+  try {
+    image = await loadImage(objectUrl, LOAD_TIMEOUT_MS)
+  } finally {
+    URL.revokeObjectURL(objectUrl)
+  }
+  const { naturalWidth, naturalHeight } = imageDimensions(image)
+  return encodeWatermarkedImage(image, naturalWidth, naturalHeight)
+}
+
+/**
+ * Готовит чистый 2D-кадр модели для портфолио: впечатывает водяной знак JewelCast
+ * и сохраняет в JPEG (в выборе кадры показываются без шума и водяных знаков).
+ * @param {string} dataUrl
+ * @returns {Promise<{ dataUrl: string, width: number, height: number }>}
+ */
+export async function preparePortfolioFrame(dataUrl) {
+  if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+    throw new Error('Некорректный кадр модели')
+  }
+  if (typeof document === 'undefined') {
+    throw new Error('Обработка изображений недоступна в этом браузере')
+  }
+  const image = await loadImage(dataUrl, LOAD_TIMEOUT_MS)
+  const { naturalWidth, naturalHeight } = imageDimensions(image)
+  return encodeWatermarkedImage(image, naturalWidth, naturalHeight)
 }
 
 /**

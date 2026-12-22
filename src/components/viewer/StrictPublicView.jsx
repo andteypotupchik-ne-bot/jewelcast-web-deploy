@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { api, formatDate, getVisitorHeaders, getVisitorId } from '../../api'
 import Logo from '../ui/Logo'
 import Modal from '../ui/Modal'
 import { Spinner } from '../ui/Bits'
@@ -45,8 +46,16 @@ function ChevronIcon({ direction = 'left', className = 'w-5 h-5' }) {
   )
 }
 
+function formatDimension(value) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return '—'
+  const rounded = Math.round(number * 10) / 10
+  return rounded.toLocaleString('ru-RU', { maximumFractionDigits: 1 })
+}
+
 export default function StrictPublicView({
   token,
+  framesToken = '',
   model,
   ownerPreview = false,
   adminPreview = false,
@@ -62,6 +71,15 @@ export default function StrictPublicView({
 }) {
   const width = Number(model?.viewFrames?.width) || 480
   const height = Number(model?.viewFrames?.height) || 360
+  const dimensions = useMemo(() => {
+    const raw = model?.dimensions
+    if (!raw || typeof raw !== 'object') return null
+    const x = Number(raw.x)
+    const y = Number(raw.y)
+    const z = Number(raw.z)
+    if (![x, y, z].every((value) => Number.isFinite(value) && value >= 0)) return null
+    return { x, y, z }
+  }, [model])
   const updatedAt = model?.viewFrames?.updatedAt || ''
   const projections = useMemo(() => {
     const raw = model?.viewFrames?.projections
@@ -133,6 +151,11 @@ export default function StrictPublicView({
   const [requestedLocal, setRequestedLocal] = useState(Boolean(requested))
   const [requestError, setRequestError] = useState('')
   const [demoRequestNotice, setDemoRequestNotice] = useState(false)
+  const [comments, setComments] = useState(() => (Array.isArray(model?.comments) ? model.comments : []))
+  const [commentText, setCommentText] = useState('')
+  const [commentBusy, setCommentBusy] = useState(false)
+  const [commentError, setCommentError] = useState('')
+  const [commentNotice, setCommentNotice] = useState('')
   const [confirmFinishOpen, setConfirmFinishOpen] = useState(false)
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false)
   const dragRef = useRef(null)
@@ -150,6 +173,40 @@ export default function StrictPublicView({
   useEffect(() => {
     setRequestedLocal(Boolean(requested))
   }, [requested])
+
+  useEffect(() => {
+    setComments(Array.isArray(model?.comments) ? model.comments : [])
+  }, [model?.comments])
+
+  const submitTextEdit = async (event) => {
+    event.preventDefault()
+    const text = commentText.trim()
+    if (!text || commentBusy || ownerPreview || adminPreview || demoLink) return
+    setCommentBusy(true)
+    setCommentError('')
+    setCommentNotice('')
+    try {
+      const result = await api.request(`/api/public/${encodeURIComponent(token)}/comments`, {
+        method: 'POST',
+        headers: getVisitorHeaders(),
+        body: { text, visitorId: getVisitorId() },
+      })
+      const created = result?.comment
+      if (created) {
+        setComments((current) => (
+          current.some((comment) => comment.id === created.id)
+            ? current.map((comment) => (comment.id === created.id ? created : comment))
+            : [...current, created]
+        ))
+      }
+      setCommentText('')
+      setCommentNotice('Текстовая правка отправлена дизайнеру')
+    } catch (err) {
+      setCommentError(err?.data?.message || err?.message || 'Не удалось отправить правку')
+    } finally {
+      setCommentBusy(false)
+    }
+  }
 
   useEffect(() => {
     setFrameIndex(0)
@@ -183,6 +240,42 @@ export default function StrictPublicView({
       done += 1
       if (!cancelled && done >= total) setPreloadedKey(preloadKey)
     }
+    const headers = { ...getVisitorHeaders() }
+    if (framesToken) headers['x-jc-frames-token'] = framesToken
+    const loadFrame = async (flatIndex, image) => {
+      try {
+        const response = await fetch(frameUrl(flatIndex), { credentials: 'include', headers })
+        if (!response.ok) {
+          if (response.status === 403) {
+            throw new Error('Обновите страницу, чтобы загрузить 2D-кадры')
+          }
+          throw new Error('Не удалось загрузить кадры 2D-проекций')
+        }
+        const blob = await response.blob()
+        if (cancelled) return
+        const objectUrl = URL.createObjectURL(blob)
+        await new Promise((resolve, reject) => {
+          image.onload = () => {
+            image.onload = null
+            image.onerror = null
+            URL.revokeObjectURL(objectUrl)
+            resolve()
+          }
+          image.onerror = () => {
+            image.onload = null
+            image.onerror = null
+            URL.revokeObjectURL(objectUrl)
+            reject(new Error('Не удалось загрузить кадры 2D-проекций'))
+          }
+          image.src = objectUrl
+        })
+        if (!cancelled) markDone()
+      } catch (err) {
+        cache.delete(flatIndex)
+        if (!cancelled) setFrameError(err?.message || 'Не удалось загрузить кадры 2D-проекций')
+        if (!cancelled) markDone()
+      }
+    }
     for (let index = 0; index < total; index += 1) {
       const flatIndex = offset + index
       const existing = cache.get(flatIndex)
@@ -194,23 +287,12 @@ export default function StrictPublicView({
       const image = new Image()
       image.decoding = 'async'
       cache.set(flatIndex, image)
-      image.onload = () => {
-        image.onload = null
-        image.onerror = null
-        markDone()
-      }
-      image.onerror = () => {
-        image.onload = null
-        image.onerror = null
-        if (!cancelled) setFrameError('Не удалось загрузить кадры 2D-проекций')
-        markDone()
-      }
-      image.src = frameUrl(flatIndex)
+      void loadFrame(flatIndex, image)
     }
     return () => {
       cancelled = true
     }
-  }, [count, offset, effectiveMode, frameUrl, preloadKey])
+  }, [count, offset, effectiveMode, frameUrl, preloadKey, framesToken])
 
   const getNoiseCanvas = useCallback(() => {
     if (noiseCanvasRef.current) return noiseCanvasRef.current
@@ -410,13 +492,13 @@ export default function StrictPublicView({
           <div className="min-w-0 flex-1">
             <div className="text-sm font-semibold text-white truncate leading-tight">{model?.name || 'Модель'}</div>
             <div className="text-[11px] text-muted truncate leading-tight mt-0.5">
-              {model?.ownerName ? `Дизайнер: ${model.ownerName}` : 'Строгий просмотр'}
+              {model?.ownerName ? `Дизайнер: ${model.ownerName}` : 'Защищённый просмотр'}
             </div>
           </div>
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-400/10 px-2.5 py-1 text-[10px] font-medium text-amber-100">
-            Строгий режим · {orbit ? '2D · свободный обзор' : axes.length > 1 ? '2D · 3 проекции' : '2D-оборот'}
+            Защищённый режим · {orbit ? '2D · свободный обзор' : axes.length > 1 ? '2D · 3 проекции' : '2D-оборот'}
           </span>
           <Logo compact />
         </div>
@@ -436,14 +518,15 @@ export default function StrictPublicView({
       <div className="flex-1 min-h-0 overflow-y-auto">
         <div className="mx-auto w-full max-w-5xl px-3 sm:px-5 py-4 space-y-4">
           <div className="rounded-2xl border border-amber-400/25 bg-amber-400/5 px-3.5 py-3 text-[11px] leading-relaxed text-amber-100/90">
-            <b className="text-amber-100">Строгий просмотр.</b> Клиенту передаются только 2D-кадры ({totalCount || count || 16} шт.)
+            <b className="text-amber-100">Защищённый просмотр.</b> Клиенту передаются только 2D-кадры ({totalCount || count || 16} шт.)
             с водяными знаками, шумом и защитой от ИИ-распознавания — без STL, камней и 3D-геометрии.
+            Защита затрудняет массовое ИИ-распознавание и копирование, но не гарантирует защиту от скриншотов.
             {orbit
               ? ' В режиме «Свободный» крутите модель по двум осям одновременно: тяните в сторону и вверх/вниз. Также доступны отдельные проекции «Оборот», «Наклон» и «Поворот».'
               : axes.length > 1
                 ? ' Доступны три проекции: «Оборот», «Наклон» и «Поворот» — переключайте вкладки и вращайте кадры мышью или пальцем.'
                 : ' Кадры можно листать мышью или пальцем.'}
-            {' '}Линейка, сечение и правки точками в этом режиме недоступны.
+            {' '}Линейка, сечение и правки точками в этом режиме недоступны — но можно оставить правку текстом ниже.
           </div>
 
           {error && (
@@ -456,7 +539,7 @@ export default function StrictPublicView({
             <div className="rounded-2xl border border-border bg-panel p-6 text-center">
               <div className="text-sm font-semibold text-white">2D-оборот ещё не готов</div>
               <p className="mt-2 text-xs text-muted leading-relaxed">
-                Дизайнер ещё не сгенерировал кадры строгого просмотра. Попросите его обновить ссылку.
+                Дизайнер ещё не сгенерировал кадры защищённого просмотра. Попросите его обновить ссылку.
               </p>
               {onRetry && (
                 <button
@@ -621,6 +704,41 @@ export default function StrictPublicView({
             </div>
           )}
 
+          {dimensions ? (
+            <div className="rounded-2xl border border-border bg-panel p-4 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-white">Размеры модели</div>
+                  <div className="mt-0.5 text-[11px] text-muted leading-relaxed">
+                    Габариты по осям исходной модели. Точные замеры на 3D-геометрии и линейка в защищённом режиме недоступны.
+                  </div>
+                </div>
+                <div className="shrink-0 rounded-full border border-border bg-bg/40 px-2.5 py-1 text-[11px] font-semibold tabular-nums text-silver">
+                  {formatDimension(dimensions.x)} × {formatDimension(dimensions.y)} × {formatDimension(dimensions.z)} мм
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  { axis: 'x', label: 'X' },
+                  { axis: 'y', label: 'Y' },
+                  { axis: 'z', label: 'Z' },
+                ].map(({ axis, label }) => (
+                  <div key={axis} className="rounded-xl border border-border bg-bg/40 px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wider text-muted">{label}</div>
+                    <div className="mt-0.5 text-sm font-semibold tabular-nums text-silver">
+                      {formatDimension(dimensions[axis])} мм
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {model?.stonesTable?.length > 0 && (
+                <div className="text-[11px] leading-relaxed text-muted">
+                  Размеры и количество камней — в таблице камней ниже.
+                </div>
+              )}
+            </div>
+          ) : null}
+
           {model?.stonesTable?.length > 0 && (
             <div className="rounded-xl border border-border bg-panel/70 p-3">
               <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Камни (таблица размеров)</div>
@@ -639,7 +757,7 @@ export default function StrictPublicView({
             <div className="rounded-2xl border border-border bg-panel p-4">
               <div className="text-sm font-semibold text-white">Нужны правки на модели?</div>
               <p className="mt-1.5 text-xs text-muted leading-relaxed">
-                В строгом режиме 3D-геометрия не передаётся, поэтому оставить правку точкой нельзя.
+                В защищённом режиме 3D-геометрия не передаётся, поэтому оставить правку точкой нельзя.
                 Нажмите кнопку — дизайнер получит запрос в кабинете и в Telegram (с кнопкой «Включить 3D-правки») и включит
                 интерактивный 3D-режим с правками по этой же ссылке.
               </p>
@@ -647,7 +765,7 @@ export default function StrictPublicView({
                 demoRequestNotice ? (
                   <div role="status" className="mt-3 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-2.5 text-xs text-amber-100 leading-relaxed">
                     Это демо-ссылка: запрос 3D-правок в ней отключён, чтобы пример оставался доступен всем.
-                    На рабочей строгой ссылке эта кнопка отправляет запрос дизайнеру — он приходит в кабинет и Telegram
+                    На рабочей защищённой ссылке эта кнопка отправляет запрос дизайнеру — он приходит в кабинет и Telegram
                     с кнопкой возврата 3D по той же ссылке.
                   </div>
                 ) : (
@@ -679,6 +797,106 @@ export default function StrictPublicView({
               )}
             </div>
           )}
+
+          <div className="rounded-2xl border border-border bg-panel p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-white">Правки текстом</div>
+                <p className="mt-1 text-xs text-muted leading-relaxed">
+                  Опишите правку словами — дизайнер получит её в кабинете и в Telegram и сможет ответить здесь.
+                  В защищённом режиме 3D-точки на модели и рисунки недоступны.
+                </p>
+              </div>
+              {comments.length > 0 && (
+                <span className="shrink-0 rounded-full border border-border bg-bg/40 px-2.5 py-1 text-[10px] text-silver">
+                  {comments.length}
+                </span>
+              )}
+            </div>
+            {comments.length > 0 && (
+              <div className="space-y-2">
+                {comments.map((comment) => {
+                  const author = comment.authorType === 'designer'
+                    ? 'Дизайнер'
+                    : (comment.authorName || 'Клиент')
+                  return (
+                    <div key={comment.id} className="rounded-xl border border-border bg-bg/40 px-3 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-muted">
+                        <span className="font-semibold text-silver">{author}</span>
+                        <span>
+                          {comment.createdAt ? formatDate(comment.createdAt) : ''}
+                          {comment.resolved ? ' · решено' : ''}
+                        </span>
+                      </div>
+                      {comment.text && (
+                        <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-relaxed text-silver/90">
+                          {comment.text}
+                        </p>
+                      )}
+                      {comment.reply && (
+                        <div className="mt-2 rounded-lg border border-silver/20 bg-silver/5 px-2.5 py-2">
+                          <div className="text-[10px] uppercase tracking-wider text-muted">Ответ дизайнера</div>
+                          <p className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-silver">
+                            {comment.reply}
+                          </p>
+                          {comment.repliedAt ? (
+                            <div className="mt-1 text-[10px] text-muted">{formatDate(comment.repliedAt)}</div>
+                          ) : null}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+            {readOnlyPreview ? (
+              <div className="rounded-xl border border-border bg-bg/40 px-3.5 py-2.5 text-[11px] leading-relaxed text-muted">
+                В предпросмотре отправка правок отключена — так ссылку видит клиент.
+              </div>
+            ) : demoLink ? (
+              <div className="rounded-xl border border-amber-400/30 bg-amber-400/10 px-3.5 py-2.5 text-[11px] leading-relaxed text-amber-100">
+                Это демо-ссылка: отправка правок в ней отключена. На рабочей защищённой ссылке текстовая правка уйдёт дизайнеру.
+              </div>
+            ) : (
+              <form onSubmit={submitTextEdit} className="space-y-2">
+                <label className="block">
+                  <span className="mb-1.5 block text-[11px] uppercase tracking-wider text-muted">Текст правки</span>
+                  <textarea
+                    value={commentText}
+                    onChange={(event) => {
+                      setCommentText(event.target.value)
+                      if (commentError) setCommentError('')
+                      if (commentNotice) setCommentNotice('')
+                    }}
+                    rows={3}
+                    maxLength={4000}
+                    disabled={commentBusy}
+                    placeholder="Например: уменьшите толщину шинки на 0,4 мм и добавьте каст под камень…"
+                    className="w-full resize-y rounded-xl border border-border bg-bg px-3 py-2.5 text-base text-text placeholder:text-muted/60 outline-none transition focus:border-silver/60 focus:ring-1 focus:ring-silver/20 disabled:opacity-50 desktop:text-sm"
+                  />
+                </label>
+                {commentError && (
+                  <div role="alert" className="break-words text-[11px] leading-relaxed text-danger">{commentError}</div>
+                )}
+                {commentNotice && (
+                  <div role="status" className="text-[11px] leading-relaxed text-emerald-300">{commentNotice}</div>
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[10px] leading-relaxed text-muted">
+                    {commentText.length}/4000 · правка появится у дизайнера в кабинете и Telegram
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={commentBusy || !commentText.trim()}
+                    className="min-h-11 h-11 px-4 rounded-xl bg-silver text-bg text-xs font-semibold transition hover:opacity-90 disabled:opacity-45 inline-flex items-center justify-center gap-2"
+                  >
+                    {commentBusy ? <Spinner className="h-4 w-4" label="" /> : <MessageIcon className="h-4 w-4" />}
+                    {commentBusy ? 'Отправляем…' : 'Отправить правку'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
 
           {shareActions && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-panel p-3">

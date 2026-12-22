@@ -39,7 +39,7 @@ const SECURITY_PRESETS = [
   {
     id: 'strict',
     label: 'Максимальная защита',
-    hint: 'Строгий 2D',
+    hint: 'Защищённый 2D',
     desc: 'Три 2D-проекции и свободный обзор без 3D и скачивания. Одноразовый пароль, 7 дней.',
   },
 ]
@@ -285,10 +285,12 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
   const finalizeSecuritySetup = async (model, signal, stillCurrent) => {
     const modelId = model?.id
     if (!modelId) throw new Error('Модель не создана')
-    if (stillCurrent()) setPhase('Создаём ссылку для клиента…')
-    await api.request(`/api/models/${encodeURIComponent(modelId)}/share`, { method: 'POST', signal })
+    // Сначала готовим и сохраняем 2D-кадры (если включён защищённый режим), и только
+    // затем одной операцией создаём ссылку сразу с нужными настройками защиты.
+    // Если генерация/сохранение кадров или проверка настроек не удались, активная
+    // ссылка с небезопасными настройками по умолчанию не появится.
     if (strictMode) {
-      if (stillCurrent()) setPhase('Готовим 2D-проекции и свободный обзор для строгого режима…')
+      if (stillCurrent()) setPhase('Готовим 2D-проекции и свободный обзор для защищённого режима…')
       const file = prepared?.file
       if (!file) throw new Error('Файл модели недоступен для 2D-проекций')
       let buffer
@@ -354,9 +356,11 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
       if (custom) payload.password = custom
       else payload.generatePassword = true
     }
-    if (stillCurrent()) setPhase('Сохраняем настройки безопасности ссылки…')
+    if (stillCurrent()) setPhase('Создаём ссылку и применяем защиту…')
+    // POST /api/models/:id/share атомарно создаёт ссылку и применяет переданные
+    // настройки (скачивание, защищённый режим, срок, пароль).
     return api.request(`/api/models/${encodeURIComponent(modelId)}/share`, {
-      method: 'PATCH',
+      method: 'POST',
       body: payload,
       signal,
     })
@@ -377,12 +381,12 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     } catch (err) {
       if (!aliveRef.current || !stillCurrent()) return { ok: false, stale: true }
       if (isAbortError(err) || signal?.aborted) {
-        setNotice('Модель загружена, но настройка защиты ссылки отменена. Нажмите «Повторить настройку» или настройте ссылку вручную.')
+        setNotice('Модель загружена, но публичная ссылка не создана — настройка защиты отменена. Нажмите «Повторить настройку» или настройте ссылку вручную.')
         setPostUpload({ id: model.id, name: model.name })
         return { ok: false, aborted: true }
       }
       setNotice('')
-      setError(`Модель загружена, но не удалось применить защиту ссылки: ${describeRequestError(err, 'ошибка настройки')}. Нажмите «Повторить настройку» или закройте окно и настройте ссылку вручную.`)
+      setError(`Модель загружена, но ссылка не создана: ${describeRequestError(err, 'ошибка настройки')}. Нажмите «Повторить настройку» или закройте окно и настройте ссылку вручную — до этого публичной ссылки нет.`)
       setPostUpload({ id: model.id, name: model.name })
       return { ok: false, error: err }
     }
@@ -1165,7 +1169,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
                   className="w-6 h-6 mt-0.5 accent-silver shrink-0"
                 />
                 <span className="min-w-0">
-                  <span className="block text-xs font-medium text-silver">Строгий 2D-режим (3 проекции + свободный обзор)</span>
+                  <span className="block text-xs font-medium text-silver">Защищённый 2D-режим (3 проекции + свободный обзор)</span>
                   <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
                     Три набора по {TURNTABLE_FRAMES} кадров и свободный обзор по двум осям. 3D-геометрия и STL не передаются, кадры защищены водяными знаками и шумом от ИИ-распознавания.
                   </span>
@@ -1322,6 +1326,11 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
                 ? `Ссылка будет действовать ${expiryDays === 1 ? '1 день' : `${expiryDays} дн.`}`
                 : 'Ссылка бессрочная.'}
             </div>
+            {allowDownloads && !strictMode && (
+              <div role="note" className="rounded-lg border border-amber-400/35 bg-amber-400/10 px-3 py-2.5 text-[11px] leading-relaxed text-amber-100">
+                <b>Внимание:</b> скачивание разрешено — клиент сможет скачать исходный STL и техкарту. Исходная 3D-геометрия станет доступна для копирования. Если это не нужно, выберите «3D без скачивания» или запретите скачивание.
+              </div>
+            )}
           </div>
         )}
 

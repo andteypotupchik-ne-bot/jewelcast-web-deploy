@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import { api } from '../api'
 import { resizeAvatar } from '../avatar'
@@ -28,7 +28,8 @@ import {
   UserIcon,
 } from '../components/ui/icons'
 
-const MAX_PORTFOLIO_WORKS = 12
+const MAX_PORTFOLIO_WORKS = 100
+const MAX_PORTFOLIO_WORKS_PER_MODEL = 10
 const PORTFOLIO_LINK_PRESETS = ['Instagram', 'Telegram', 'WhatsApp', 'VK', 'Behance', 'Dribbble', 'Kwork', 'FL.ru', 'Freelancehunt', 'Etsy', 'Личный сайт']
 
 const localIconProps = {
@@ -224,6 +225,8 @@ function normalizePortfolioData(data) {
 
 export default function Portfolio() {
   const { userId } = useParams()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const addModelParam = searchParams.get('addModel') || ''
   const { user, updateProfile } = useAuth()
   const isOwnProfile = Boolean(user && user.id === userId)
   const isDemoOwner = Boolean(isOwnProfile && user?.isDemo)
@@ -238,6 +241,7 @@ export default function Portfolio() {
   const [profileBusy, setProfileBusy] = useState(false)
   const [profileError, setProfileError] = useState('')
   const [uploadOpen, setUploadOpen] = useState(false)
+  const [addModelId, setAddModelId] = useState('')
   const [editTarget, setEditTarget] = useState(null)
   const [removeTarget, setRemoveTarget] = useState(null)
   const [deleteBusy, setDeleteBusy] = useState(false)
@@ -279,9 +283,19 @@ export default function Portfolio() {
   }, [userId])
 
   useEffect(() => {
+    if (!addModelParam || !isOwner || guestPreview || state.loading) return
+    setAddModelId(addModelParam)
+    setUploadOpen(true)
+    const next = new URLSearchParams(searchParams)
+    next.delete('addModel')
+    setSearchParams(next, { replace: true })
+  }, [addModelParam, isOwner, guestPreview, state.loading, searchParams, setSearchParams])
+
+  useEffect(() => {
     setEditingProfile(false)
     setProfileError('')
     setUploadOpen(false)
+    setAddModelId('')
     setEditTarget(null)
     setRemoveTarget(null)
     setDeleteBusy(false)
@@ -543,6 +557,35 @@ export default function Portfolio() {
     setNotice(`Работа «${created?.title || payload.title}» добавлена в портфолио`)
   }
 
+  const uploadWorks = async (items) => {
+    setNotice('')
+    setWorksError('')
+    if (typeof api.uploadPortfolioWorks !== 'function') {
+      throw new Error('Пакетное добавление работ пока недоступно. Попробуйте позже.')
+    }
+    let data
+    try {
+      data = await api.uploadPortfolioWorks({ works: items })
+    } catch (err) {
+      throw new Error(describeActionError(err, 'Не удалось добавить работы'))
+    }
+    const createdList = Array.isArray(data?.works) ? data.works : []
+    const freshWorks = worksFromUser(data?.user)
+    setState((prev) => {
+      if (!prev.data) return prev
+      const createdIds = new Set(createdList.map((work) => work.id))
+      const nextWorks = freshWorks || (createdList.length
+        ? [...createdList, ...prev.data.works.filter((work) => !createdIds.has(work.id))]
+        : prev.data.works)
+      return { ...prev, data: { ...prev.data, works: nextWorks } }
+    })
+    if (createdList.length === 1) {
+      setNotice(`Работа «${createdList[0].title || items[0]?.title || 'Без названия'}» добавлена в портфолио`)
+    } else {
+      setNotice(`Добавлено работ в портфолио: ${createdList.length || items.length}`)
+    }
+  }
+
   const openEditWork = (work) => {
     setNotice('')
     setWorksError('')
@@ -720,6 +763,7 @@ export default function Portfolio() {
   const designer = state.data?.designer || null
   const works = state.data?.works || []
   const maxWorks = Math.max(1, Math.floor(Number(designer?.maxWorks) || MAX_PORTFOLIO_WORKS))
+  const maxWorksPerModel = Math.max(1, Math.floor(Number(designer?.maxWorksPerModel) || MAX_PORTFOLIO_WORKS_PER_MODEL))
   const coverId = designer?.coverWorkId || null
   const coverWork = coverId ? works.find((work) => work.id === coverId) || null : null
   const regularWorks = coverWork ? works.filter((work) => work.id !== coverWork.id) : works
@@ -1524,10 +1568,17 @@ export default function Portfolio() {
         <>
           <PortfolioAddWorkModal
             open={uploadOpen}
-            onClose={() => setUploadOpen(false)}
+            onClose={() => {
+              setUploadOpen(false)
+              setAddModelId('')
+            }}
             onUpload={uploadWork}
+            onUploadMany={uploadWorks}
+            initialModelId={addModelId}
             count={works.length}
             limit={maxWorks}
+            works={works}
+            maxPerModel={maxWorksPerModel}
           />
           <PortfolioWorkEditModal
             open={Boolean(editTarget)}

@@ -146,7 +146,7 @@ const TOUR_STEPS = [
   {
     target: 'upload',
     title: 'Безопасность ссылки при загрузке',
-    text: 'После выбора STL доступны пресеты: «3D без скачивания» (по умолчанию), «Максимальная защита» (строгий 2D, одноразовый пароль, 7 дней) и «Полный доступ». Строгий защищённый режим никогда не включается автоматически — только вручную. Здесь же можно настроить пароль, одноразовый пароль, срок и запрет скачивания.',
+    text: 'После выбора STL доступны пресеты: «3D + скачивание» (по умолчанию, с предупреждением о передаче исходной геометрии), «3D без скачивания» и «Максимальная защита» (защищённый 2D, одноразовый пароль, 7 дней). Строгий защищённый режим никогда не включается автоматически — только вручную. Здесь же можно настроить пароль, одноразовый пароль, срок и запрет скачивания.',
   },
   {
     target: 'filters',
@@ -160,8 +160,8 @@ const TOUR_STEPS = [
   },
   {
     target: 'models',
-    title: 'Ссылка клиенту и строгий режим',
-    text: 'В «Ссылка клиенту» — QR, пароль и одноразовый пароль, запрет скачивания и строгий режим (по умолчанию выключен). В строгом режиме клиент видит три 2D-проекции (оборот, наклон, поворот) с защитой кадров от ИИ, а по кнопке «Запросить 3D-правки» запрос придёт в Telegram с кнопкой возврата 3D по той же ссылке. Пароли видны в настройках и приходят в Telegram.',
+    title: 'Ссылка клиенту и защищённый режим',
+    text: 'В «Ссылка клиенту» — QR, пароль и одноразовый пароль, запрет скачивания и защищённый режим (по умолчанию выключен). В защищённом режиме клиент видит три 2D-проекции (оборот, наклон, поворот) и режим «Свободный» с одновременным поворотом и наклоном; кадры 800×600 защищены от ИИ. По кнопке «Запросить 3D-правки» запрос придёт в Telegram с кнопкой возврата 3D по той же ссылке. Пароли видны в настройках и приходят в Telegram.',
   },
   {
     target: 'profile',
@@ -255,11 +255,15 @@ export default function Library() {
   const [liveToast, setLiveToast] = useState('')
   const [tgLinked, setTgLinked] = useState(false)
   const [profileMenuOpen, setProfileMenuOpen] = useState(false)
+  const [portfolioOffer, setPortfolioOffer] = useState(null)
+  const [portfolioOfferConfirm, setPortfolioOfferConfirm] = useState(false)
   const isDesktopPointer = useDesktopPointer()
   const loadSeqRef = useRef(0)
   const trashSeqRef = useRef(0)
   const notifOpenRef = useRef(false)
   const tourInitRef = useRef(false)
+  const dismissedOffersRef = useRef(new Set())
+  const lastOfferCheckRef = useRef(0)
   const notifButtonRef = useRef(null)
   const profileButtonRef = useRef(null)
   const userId = user?.id || ''
@@ -269,6 +273,55 @@ export default function Library() {
   useEffect(() => {
     notifOpenRef.current = notifOpen
   }, [notifOpen])
+
+  useEffect(() => {
+    dismissedOffersRef.current = new Set()
+    lastOfferCheckRef.current = 0
+    setPortfolioOffer(null)
+    setPortfolioOfferConfirm(false)
+  }, [userId])
+
+  // Клиент нажал «Всё готово» — окно «Работа принята» показываем при заходе
+  // и при любом обновлении данных/действии, пока предложение не закрыто.
+  useEffect(() => {
+    if (!userId || user?.isDemo || tourOpen || !data?.models) return
+    if (portfolioOffer || portfolioOfferConfirm) return
+    const pending = data.models.find((model) => (
+      model
+      && model.shareFinishedAt
+      && !model.portfolioOfferSeenAt
+      && !model.deletedAt
+      && !dismissedOffersRef.current.has(model.id)
+    ))
+    if (pending) setPortfolioOffer(pending)
+  }, [data, userId, user?.isDemo, tourOpen, portfolioOffer, portfolioOfferConfirm])
+
+  const markPortfolioOfferSeen = useCallback((modelId) => {
+    if (!modelId) return
+    dismissedOffersRef.current.add(modelId)
+    const seenAt = new Date().toISOString()
+    setData((prev) => prev && {
+      ...prev,
+      models: prev.models.map((model) => (model.id === modelId ? { ...model, portfolioOfferSeenAt: seenAt } : model)),
+    })
+    api.request(`/api/models/${encodeURIComponent(modelId)}/portfolio-offer-seen`, { method: 'POST' }).catch(() => {})
+  }, [])
+
+  const closePortfolioOffer = () => {
+    const target = portfolioOffer
+    setPortfolioOfferConfirm(false)
+    setPortfolioOffer(null)
+    if (target?.id) markPortfolioOfferSeen(target.id)
+  }
+
+  const confirmPortfolioOffer = () => {
+    const target = portfolioOffer
+    if (!target?.id || !userId) return
+    markPortfolioOfferSeen(target.id)
+    setPortfolioOfferConfirm(false)
+    setPortfolioOffer(null)
+    navigate(`/p/${encodeURIComponent(userId)}?addModel=${encodeURIComponent(target.id)}`)
+  }
 
   // Поиск/фильтры/сортировка/тег хранятся прямо в URL (replace): при возврате
   // «Назад» из модели библиотека восстанавливает состояние из query-параметров.
@@ -345,10 +398,12 @@ export default function Library() {
     }
   }, [refreshTelegramStatus])
 
-  const load = useCallback(async () => {
+  const load = useCallback(async ({ quiet = false } = {}) => {
     const seq = ++loadSeqRef.current
-    setLoading(true)
-    setLoadError('')
+    if (!quiet) {
+      setLoading(true)
+      setLoadError('')
+    }
     try {
       const result = await api.listModels()
       if (seq !== loadSeqRef.current) return
@@ -358,7 +413,7 @@ export default function Library() {
       if (seq !== loadSeqRef.current) return
       setLoadError(describeRequestError(err, 'Не удалось загрузить библиотеку'))
     } finally {
-      if (seq === loadSeqRef.current) setLoading(false)
+      if (seq === loadSeqRef.current && !quiet) setLoading(false)
     }
   }, [])
 
@@ -369,6 +424,32 @@ export default function Library() {
       trashSeqRef.current += 1
     }
   }, [load])
+
+  // Любое действие/возврат фокуса/переключение вкладки обновляет список и
+  // проверяет, не нажал ли клиент «Всё готово» (окно предложения портфолио).
+  useEffect(() => {
+    if (!userId || user?.isDemo) return undefined
+    const refreshOnActivity = () => {
+      if (document.visibilityState === 'hidden' || portfolioOffer || portfolioOfferConfirm) return
+      const now = Date.now()
+      if (now - lastOfferCheckRef.current < 20_000) return
+      lastOfferCheckRef.current = now
+      void load({ quiet: true })
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refreshOnActivity()
+    }
+    window.addEventListener('focus', refreshOnActivity)
+    window.addEventListener('pointerdown', refreshOnActivity, { passive: true })
+    window.addEventListener('keydown', refreshOnActivity)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('focus', refreshOnActivity)
+      window.removeEventListener('pointerdown', refreshOnActivity)
+      window.removeEventListener('keydown', refreshOnActivity)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [userId, user?.isDemo, load, portfolioOffer, portfolioOfferConfirm])
 
   useEffect(() => {
     if (!liveToast) return
@@ -1985,6 +2066,84 @@ export default function Library() {
             {deleteError}
           </div>
         )}
+      </Modal>
+
+      <Modal
+        open={Boolean(portfolioOffer) && !portfolioOfferConfirm}
+        onClose={closePortfolioOffer}
+        title="Работа принята"
+        subtitle={portfolioOffer ? `Модель «${portfolioOffer.name || 'Без названия'}»` : undefined}
+        footer={
+          <div className="flex flex-col-reverse gap-2 xs:flex-row">
+            <button
+              type="button"
+              onClick={closePortfolioOffer}
+              className="h-11 w-full shrink-0 rounded-lg border border-border px-4 text-sm text-silver transition hover:border-silver/50 xs:w-auto"
+            >
+              Позже
+            </button>
+            <button
+              type="button"
+              onClick={() => setPortfolioOfferConfirm(true)}
+              className="inline-flex h-11 w-full shrink-0 items-center justify-center gap-2 rounded-lg bg-silver text-sm font-semibold text-bg transition hover:opacity-90 xs:flex-1"
+            >
+              <PortfolioIcon className="h-4 w-4" />
+              Добавить в портфолио
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-3 text-sm leading-relaxed text-muted">
+          <div className="flex items-start gap-3">
+            <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-border bg-bg">
+              {portfolioOffer?.thumbnail
+                ? <img src={portfolioOffer.thumbnail} alt="" className="h-full w-full object-contain" />
+                : <PortfolioIcon className="h-6 w-6 text-silver" />}
+            </div>
+            <p>
+              Клиент нажал <b className="text-silver">«Всё готово»</b> — работа принята, правки больше не требуются.
+              Кадры этой модели можно добавить в портфолио: выберите до 10 фото из чистых 2D-кадров модели.
+            </p>
+          </div>
+          <p className="text-xs">
+            На каждое фото автоматически добавится водяной знак JewelCast. Название и описание работ потом можно изменить.
+          </p>
+        </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(portfolioOffer) && portfolioOfferConfirm}
+        onClose={() => setPortfolioOfferConfirm(false)}
+        title="Точно добавить в портфолио?"
+        subtitle={portfolioOffer ? `Работа «${portfolioOffer.name || 'Без названия'}» появится в публичном портфолио` : undefined}
+        footer={
+          <div className="flex flex-col-reverse gap-2 xs:flex-row">
+            <button
+              type="button"
+              onClick={() => setPortfolioOfferConfirm(false)}
+              className="h-11 w-full shrink-0 rounded-lg border border-border px-4 text-sm text-silver transition hover:border-silver/50 xs:w-auto"
+            >
+              Нет, вернуться
+            </button>
+            <button
+              type="button"
+              onClick={confirmPortfolioOffer}
+              className="inline-flex h-11 w-full shrink-0 items-center justify-center gap-2 rounded-lg bg-silver text-sm font-semibold text-bg transition hover:opacity-90 xs:flex-1"
+            >
+              Да, выбрать фото
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-3 text-xs leading-relaxed text-muted">
+          <div className="rounded-xl border border-amber-400/35 bg-amber-400/10 px-3.5 py-3 text-amber-100">
+            <b>Внимание:</b> это публичное портфолио — фотографии будут видны всем посетителям вашей страницы.
+            Убедитесь, что работа согласована с заказчиком и её можно показывать публично.
+          </div>
+          <p className="text-sm">
+            Откроется выбор до 10 кадров этой модели (с учётом уже добавленных из неё). Модель и ссылка для клиента при этом не изменятся.
+          </p>
+        </div>
       </Modal>
     </div>
   )

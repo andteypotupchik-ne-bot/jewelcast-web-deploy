@@ -69,6 +69,7 @@ import {
 } from './telegram.mjs'
 import { seedDemo, migrateSecurityState } from './seed.mjs'
 import { canDeliverEmail, sendEmail } from './email.mjs'
+import { getSharePasswordValue, setSharePasswordValue, migrateSharePasswords } from './secrets.mjs'
 import {
   createTwoFactorSecret,
   buildOtpAuthUrl,
@@ -103,8 +104,10 @@ function envNumber(name, fallback) {
 
 const MAX_COMMENTS_PER_MODEL = Math.floor(envNumber('MAX_COMMENTS_PER_MODEL', 2000))
 const MAX_MODELS_PER_USER = Math.floor(envNumber('MAX_MODELS_PER_USER', 100))
-const MAX_PORTFOLIO_WORKS = Math.max(1, Math.floor(envNumber('MAX_PORTFOLIO_WORKS', 12)))
+const MAX_PORTFOLIO_WORKS = Math.max(1, Math.floor(envNumber('MAX_PORTFOLIO_WORKS', 100)))
+const MAX_PORTFOLIO_WORKS_PER_MODEL = Math.max(1, Math.floor(envNumber('MAX_PORTFOLIO_WORKS_PER_MODEL', 10)))
 const MAX_USER_STORAGE_BYTES = Math.floor(envNumber('MAX_USER_STORAGE_MB', 500) * 1024 * 1024)
+const REQUEST_3D_DAILY_CAP = Math.max(1, Math.floor(envNumber('REQUEST_3D_DAILY_CAP', 40)))
 const DELETED_MODEL_RETENTION_DAYS = Math.max(1, Math.floor(envNumber('DELETED_MODEL_RETENTION_DAYS', 30)))
 const LINK_EXPIRY_REMINDER_HOURS = Math.max(1, envNumber('LINK_EXPIRY_REMINDER_HOURS', 24))
 const LINK_EXPIRY_CHECK_MIN = Math.max(1, envNumber('LINK_EXPIRY_CHECK_MIN', 15))
@@ -331,14 +334,17 @@ const jsonSmall = express.json({ limit: '4mb' })
 // В production с S3/R2 браузер грузит STL напрямую; большой base64-JSON оставляем только для локального фолбэка
 const jsonUpload = express.json({ limit: isS3Configured() ? '12mb' : '280mb' })
 const jsonStones = express.json({ limit: isS3Configured() ? '12mb' : '180mb' })
-// Три проекции 2D-кадров (до 72 data URL) — отдельный лимит, парсится только после requireUser.
+// Три проекции 2D-кадров + свободный обзор — отдельный лимит, парсится только после requireUser.
 const jsonFrames = express.json({ limit: '32mb' })
+// Пачка работ портфолио (до 10 кадров-изображений) — парсится только после requireUser и лимита частоты.
+const jsonPortfolioBatch = express.json({ limit: '16mb' })
 app.use((req, res, next) => {
   // Большой JSON принимаем только у авторизованных загрузок модели и STL камней (после requireUser)
   const normalized = req.path.replace(/\/+$/, '').toLowerCase()
   if (req.method === 'POST' && normalized === '/api/models') return next()
   if (req.method === 'POST' && /^\/api\/models\/[^/]+\/stones$/.test(normalized)) return next()
   if (req.method === 'POST' && /^\/api\/models\/[^/]+\/view-frames$/.test(normalized)) return next()
+  if (req.method === 'POST' && normalized === '/api/me/portfolio/works/batch') return next()
   // Дешёвый pre-body лимит для анонимных auth/public JSON, чтобы парсер не молотил тело впустую
   if (req.method === 'POST' && normalized.startsWith('/api/auth/')
     && !checkRateLimit(`prebody-auth:${req.ip}`, 300, 10 * 60 * 1000)) {
@@ -364,6 +370,9 @@ const activeLargeUploads = new Set()
 const portfolioUploadLocks = new Set()
 const viewFramesLocks = new Set()
 const linkPasswordLocks = new Map()
+const telegramSeenUpdates = new Map()
+const FRAMES_TOKEN_SECRET = crypto.randomBytes(32)
+const FRAMES_TOKEN_TTL_MS = 2 * 60 * 60 * 1000
 const LINK_PASSWORD_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
 const twoFactorChallenges = new Map()
 const pendingRegistrations = new Map()
@@ -456,6 +465,16 @@ function sessionExpiresAt(session, user = undefined) {
   const created = session?.createdAt ? new Date(session.createdAt).getTime() : NaN
   if (!Number.isFinite(created)) return 0
   return created + sessionTtlMs(session, user)
+}
+
+function viewFramesGate(req, res, next) {
+  if (!checkRateLimit(`view-frames:${req.user.id}`, 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
+  }
+  if (viewFramesLocks.has(req.params.id)) {
+    return res.status(409).json({ error: 'frames_in_progress', message: 'Дождитесь завершения сохранения 2D-проекций' })
+  }
+  next()
 }
 
 function modelUploadGate(req, res, next) {
@@ -796,7 +815,7 @@ async function applyModelLinkPassword(model, password, { oneTime = null } = {}) 
   const { salt, hash } = await hashPassword(clean)
   model.sharePasswordSalt = salt
   model.sharePasswordHash = hash
-  model.sharePasswordValue = clean
+  setSharePasswordValue(model, clean)
   model.sharePasswordOneTime = oneTime === null ? Boolean(model.sharePasswordOneTime) : Boolean(oneTime)
   model.sharePasswordRotatedAt = new Date().toISOString()
   model.updatedAt = model.sharePasswordRotatedAt
@@ -1340,15 +1359,17 @@ async function handleTelegramCallbackAction({ user, chatId, data, answer }) {
         model.shareStrictMode = true
         model.strictModeRequestedAt = null
         model.updatedAt = new Date().toISOString()
+        if (action === 'on') recordSecurityEvent(user, 'telegram-strict-on', model.name)
         save()
         broadcastModel(model, { kind: 'model-updated' })
       }
-      await answer('Строгий 2D-режим включён')
+      await answer('Защищённый 2D-режим включён')
     } else {
       if (model.shareStrictMode || model.strictModeRequestedAt) {
         model.shareStrictMode = false
         model.strictModeRequestedAt = null
         model.updatedAt = new Date().toISOString()
+        recordSecurityEvent(user, 'telegram-strict-off', model.name)
         save()
         broadcastModel(model, { kind: 'model-updated' })
       }
@@ -1373,6 +1394,7 @@ async function handleTelegramCallbackAction({ user, chatId, data, answer }) {
     }
     const password = generateLinkPassword()
     await applyModelLinkPassword(model, password, { oneTime: Boolean(model.sharePasswordOneTime) })
+    recordSecurityEvent(user, 'telegram-password-new', model.name)
     save()
     broadcastModel(model, { kind: 'model-updated' })
     closeModelStreams(model.id)
@@ -1407,13 +1429,14 @@ async function handleTelegramCallbackAction({ user, chatId, data, answer }) {
       model.sharePasswordOneTime = false
       model.updatedAt = new Date().toISOString()
     }
+    recordSecurityEvent(user, wantOneTime ? 'telegram-one-time-on' : 'telegram-one-time-off', model.name)
     save()
     broadcastModel(model, { kind: 'model-updated' })
     if (passwordChanged) closeModelStreams(model.id)
     await answer(wantOneTime ? 'Одноразовый пароль включён' : 'Одноразовый пароль выключен')
     const built = buildPasswordNotification({
       model,
-      password: generatedPassword || model.sharePasswordValue || '',
+      password: generatedPassword || getSharePasswordValue(model) || '',
       reason: wantOneTime ? 'one-time-on' : 'one-time-off',
     })
     await sendTelegramMessage(chatId, built.html, { replyMarkup: built.replyMarkup })
@@ -1507,6 +1530,7 @@ async function handleTelegramUpdate(update) {
     user.telegramChatId = chatId
     user.telegramLinkCode = null
     user.telegramLinkCodeExpiresAt = null
+    recordSecurityEvent(user, 'telegram-linked', 'Telegram подключён')
     save()
     await sendTelegramMessage(
       chatId,
@@ -1524,6 +1548,7 @@ async function handleTelegramUpdate(update) {
       user.telegramChatId = null
       user.telegramLinkCode = null
       user.telegramLinkCodeExpiresAt = null
+      recordSecurityEvent(user, 'telegram-unlinked', 'Telegram отключён')
       save()
       await sendTelegramMessage(chatId, 'Telegram отключён от JewelCast. Уведомления больше не будут приходить.')
     } else {
@@ -1751,9 +1776,10 @@ function publicModel(model, user) {
     shareToken: model.shareToken || null,
     shareRevokedAt: model.shareRevokedAt || null,
     shareFinishedAt: model.shareFinishedAt || null,
+    portfolioOfferSeenAt: model.portfolioOfferSeenAt || null,
     shareExpiresAt: model.shareExpiresAt || null,
     shareHasPassword: Boolean(model.sharePasswordHash),
-    sharePassword: user && user.id === model.ownerId ? (model.sharePasswordValue || null) : undefined,
+    sharePassword: user && user.id === model.ownerId ? (getSharePasswordValue(model) || null) : undefined,
     sharePasswordOneTime: user && user.id === model.ownerId ? Boolean(model.sharePasswordOneTime) : undefined,
     sharePasswordRotatedAt: user && user.id === model.ownerId ? (model.sharePasswordRotatedAt || null) : undefined,
     shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
@@ -2306,7 +2332,7 @@ function portfolioCoverWorkIdFor(user) {
   return (Array.isArray(user.portfolioWorks) ? user.portfolioWorks : []).some((work) => work?.id === id) ? id : null
 }
 
-function portfolioWorksFor(user) {
+function portfolioWorksFor(user, { includeSourceModelId = false } = {}) {
   if (!user || !Array.isArray(user.portfolioWorks)) return []
   return sortedPortfolioWorks(user).map((work) => ({
     id: work.id,
@@ -2321,6 +2347,7 @@ function portfolioWorksFor(user) {
     order: typeof work.order === 'number' && Number.isFinite(work.order) ? work.order : null,
     createdAt: work.createdAt || null,
     updatedAt: work.updatedAt || work.createdAt || null,
+    ...(includeSourceModelId ? { sourceModelId: work.sourceModelId || null } : {}),
   }))
 }
 
@@ -2409,6 +2436,28 @@ function publicComment(comment) {
     reply: comment.reply || null,
     repliedAt: comment.repliedAt || null,
   }
+}
+
+// В защищённом 2D-режиме клиенту можно показывать только текст правок и ответы
+// дизайнера — без координат точек, деталей и рисунков (3D-геометрия не передаётся).
+function strictPublicComment(comment) {
+  return {
+    id: comment.id,
+    authorType: comment.authorType,
+    authorName: comment.authorName,
+    partId: 'assembly',
+    text: String(comment.text || '').slice(0, 4000),
+    createdAt: comment.createdAt,
+    resolved: Boolean(comment.resolved),
+    reply: comment.reply || null,
+    repliedAt: comment.repliedAt || null,
+  }
+}
+
+function strictPublicComments(model) {
+  return (model.comments || [])
+    .filter((comment) => comment && !comment.hidden)
+    .map(strictPublicComment)
 }
 
 function sanitizePoint(point) {
@@ -4088,6 +4137,28 @@ app.post('/api/telegram/webhook', async (req, res) => {
     return res.status(403).json({ error: 'forbidden' })
   }
   try {
+    const updateKey = req.body?.update_id != null
+      ? `u:${req.body.update_id}`
+      : (req.body?.callback_query?.id ? `c:${req.body.callback_query.id}` : '')
+    if (updateKey) {
+      const now = Date.now()
+      if (telegramSeenUpdates.size > 2000) {
+        for (const [key, at] of telegramSeenUpdates) {
+          if (now - at > 10 * 60 * 1000) telegramSeenUpdates.delete(key)
+        }
+        while (telegramSeenUpdates.size > 5000) {
+          const oldest = telegramSeenUpdates.keys().next().value
+          if (oldest === undefined) break
+          telegramSeenUpdates.delete(oldest)
+        }
+      }
+      if (telegramSeenUpdates.has(updateKey)) {
+        return res.json({ ok: true, duplicate: true })
+      }
+      await handleTelegramUpdate(req.body)
+      telegramSeenUpdates.set(updateKey, now)
+      return res.json({ ok: true })
+    }
     await handleTelegramUpdate(req.body)
     res.json({ ok: true })
   } catch (error) {
@@ -4411,6 +4482,7 @@ async function createModel(req, res) {
       shareDownloadsDisabled: false,
       shareStrictMode: false,
       strictModeRequestedAt: null,
+      portfolioOfferSeenAt: null,
       viewFrames: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -4693,6 +4765,7 @@ app.post('/api/models/:id/duplicate', requireUser, async (req, res) => {
       shareDownloadsDisabled: false,
       shareStrictMode: false,
       strictModeRequestedAt: null,
+      portfolioOfferSeenAt: null,
       viewFrames: null,
       createdAt: now,
       updatedAt: now,
@@ -4735,12 +4808,9 @@ app.get('/api/models/:id/model', requireUser, async (req, res) => {
   res.sendFile(localFile)
 })
 
-app.post('/api/models/:id/view-frames', requireUser, jsonFrames, async (req, res) => {
+app.post('/api/models/:id/view-frames', requireUser, viewFramesGate, jsonFrames, async (req, res) => {
   if (DEMO_READONLY && isDemoUser(req.user)) {
     return res.status(403).json({ error: 'demo_readonly', message: 'В демо-режиме нельзя изменять модель.' })
-  }
-  if (!checkRateLimit(`view-frames:${req.user.id}`, 20, 10 * 60 * 1000)) {
-    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
   }
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
@@ -5242,7 +5312,7 @@ function shareSettingsResponse(model) {
     token: model.shareToken || null,
     shareExpiresAt: model.shareExpiresAt || null,
     shareHasPassword: Boolean(model.sharePasswordHash),
-    sharePassword: model.sharePasswordValue || null,
+    sharePassword: getSharePasswordValue(model) || null,
     sharePasswordOneTime: Boolean(model.sharePasswordOneTime),
     sharePasswordRotatedAt: model.sharePasswordRotatedAt || null,
     shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
@@ -5252,28 +5322,8 @@ function shareSettingsResponse(model) {
   }
 }
 
-app.post('/api/models/:id/share', requireUser, (req, res) => {
-  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
-  if (!model) return res.status(404).json({ error: 'not_found' })
-  if (!model.shareToken || model.shareRevokedAt || isLinkExpired(model)) {
-    model.shareToken = crypto.randomBytes(20).toString('hex')
-    model.shareRevokedAt = null
-    model.shareFinishedAt = null
-    if (isLinkExpired(model)) model.shareExpiresAt = null
-    // Новая ссылка по умолчанию разрешает скачивание STL и техкарты
-    model.shareDownloadsDisabled = false
-  }
-  model.updatedAt = new Date().toISOString()
-  save()
-  broadcastModel(model, { kind: 'model-updated' })
-  res.json(shareSettingsResponse(model))
-})
-
-app.patch('/api/models/:id/share', requireUser, async (req, res) => {
-  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
-  if (!model) return res.status(404).json({ error: 'not_found' })
-  if (!model.shareToken) return res.status(400).json({ error: 'no_link', message: 'Сначала создайте ссылку' })
-  const body = req.body || {}
+async function prepareShareUpdate(model, rawBody, user, { newLink = false } = {}) {
+  const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? rawBody : {}
   const hasOwn = (key) => Object.prototype.hasOwnProperty.call(body, key)
   const hasExpires = hasOwn('expiresAt')
   const hasPassword = hasOwn('password')
@@ -5281,6 +5331,7 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
   const hasPasswordOneTime = hasOwn('passwordOneTime')
   const hasDownloadsDisabled = hasOwn('downloadsDisabled')
   const hasStrictMode = hasOwn('strictMode')
+
   let nextExpiresAt = model.shareExpiresAt || null
   if (hasExpires) {
     const raw = body.expiresAt
@@ -5288,43 +5339,50 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
       nextExpiresAt = null
     } else {
       const time = new Date(raw).getTime()
-      if (!Number.isFinite(time)) return res.status(400).json({ error: 'bad_expires', message: 'Некорректная дата окончания' })
+      if (!Number.isFinite(time)) return { ok: false, status: 400, error: 'bad_expires', message: 'Некорректная дата окончания' }
       nextExpiresAt = new Date(time).toISOString()
     }
+  } else if (newLink && isLinkExpired(model)) {
+    nextExpiresAt = null
   }
-  let nextDownloadsDisabled = Boolean(model.shareDownloadsDisabled)
+
+  let nextDownloadsDisabled = newLink ? false : Boolean(model.shareDownloadsDisabled)
   if (hasDownloadsDisabled) {
     if (typeof body.downloadsDisabled !== 'boolean') {
-      return res.status(400).json({ error: 'bad_request', message: 'Параметр downloadsDisabled должен быть true или false' })
+      return { ok: false, status: 400, error: 'bad_request', message: 'Параметр downloadsDisabled должен быть true или false' }
     }
     nextDownloadsDisabled = body.downloadsDisabled
   }
+
   let nextStrictMode = Boolean(model.shareStrictMode)
   if (hasStrictMode) {
     if (typeof body.strictMode !== 'boolean') {
-      return res.status(400).json({ error: 'bad_request', message: 'Параметр strictMode должен быть true или false' })
+      return { ok: false, status: 400, error: 'bad_request', message: 'Параметр strictMode должен быть true или false' }
     }
     nextStrictMode = body.strictMode
     if (nextStrictMode && !modelViewFramesSummary(model)) {
-      return res.status(409).json({
+      return {
+        ok: false,
+        status: 409,
         error: 'frames_required',
-        message: 'Сначала сгенерируйте 2D-оборот модели для строгого режима',
-      })
+        message: 'Сначала сгенерируйте 2D-оборот модели для защищённого режима',
+      }
     }
   }
   if (hasGeneratePassword && typeof body.generatePassword !== 'boolean') {
-    return res.status(400).json({ error: 'bad_request', message: 'Параметр generatePassword должен быть true или false' })
+    return { ok: false, status: 400, error: 'bad_request', message: 'Параметр generatePassword должен быть true или false' }
   }
   if (hasPasswordOneTime && typeof body.passwordOneTime !== 'boolean') {
-    return res.status(400).json({ error: 'bad_request', message: 'Параметр passwordOneTime должен быть true или false' })
+    return { ok: false, status: 400, error: 'bad_request', message: 'Параметр passwordOneTime должен быть true или false' }
   }
   if (hasGeneratePassword && body.generatePassword === true && hasPassword) {
-    return res.status(400).json({ error: 'bad_request', message: 'Нельзя одновременно передать пароль и generatePassword' })
+    return { ok: false, status: 400, error: 'bad_request', message: 'Нельзя одновременно передать пароль и generatePassword' }
   }
+
   const prevPasswordOneTime = Boolean(model.sharePasswordOneTime)
   let nextPasswordSalt = model.sharePasswordSalt || null
   let nextPasswordHash = model.sharePasswordHash || null
-  let nextPasswordValue = model.sharePasswordValue || null
+  let nextPasswordValue = getSharePasswordValue(model)
   let nextPasswordRotatedAt = model.sharePasswordRotatedAt || null
   let nextPasswordOneTime = prevPasswordOneTime
   let passwordTouched = false
@@ -5332,7 +5390,7 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
   let passwordRemoved = false
 
   const generateAndHashPassword = async () => {
-    if (!checkRateLimit(`share-password:${req.user.id}`, 30, 10 * 60 * 1000)) {
+    if (!checkRateLimit(`share-password:${user.id}`, 30, 10 * 60 * 1000)) {
       return { error: 'rate_limited' }
     }
     const password = generateLinkPassword()
@@ -5353,9 +5411,11 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
     } else {
       const password = String(raw ?? '').trim()
       const validation = validateLinkPassword(password)
-      if (validation.error) return res.status(400).json({ error: validation.error, message: validation.message })
-      if (!checkRateLimit(`share-password:${req.user.id}`, 30, 10 * 60 * 1000)) {
-        return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто меняете пароль ссылки. Попробуйте позже.' })
+      if (validation.error) {
+        return { ok: false, status: 400, error: validation.error, message: validation.message }
+      }
+      if (!checkRateLimit(`share-password:${user.id}`, 30, 10 * 60 * 1000)) {
+        return { ok: false, status: 429, error: 'rate_limited', message: 'Слишком часто меняете пароль ссылки. Попробуйте позже.' }
       }
       const { salt, hash } = await hashPassword(password)
       nextPasswordSalt = salt
@@ -5367,7 +5427,7 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
   } else if (hasGeneratePassword && body.generatePassword === true) {
     const generated = await generateAndHashPassword()
     if (generated.error) {
-      return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто меняете пароль ссылки. Попробуйте позже.' })
+      return { ok: false, status: 429, error: 'rate_limited', message: 'Слишком часто меняете пароль ссылки. Попробуйте позже.' }
     }
     nextPasswordSalt = generated.salt
     nextPasswordHash = generated.hash
@@ -5380,12 +5440,12 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
   if (hasPasswordOneTime) {
     if (body.passwordOneTime) {
       if (passwordRemoved) {
-        return res.status(400).json({ error: 'password_required', message: 'Одноразовый режим требует пароль' })
+        return { ok: false, status: 400, error: 'password_required', message: 'Одноразовый режим требует пароль' }
       }
       if (!nextPasswordHash) {
         const generated = await generateAndHashPassword()
         if (generated.error) {
-          return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто меняете пароль ссылки. Попробуйте позже.' })
+          return { ok: false, status: 429, error: 'rate_limited', message: 'Слишком часто меняете пароль ссылки. Попробуйте позже.' }
         }
         nextPasswordSalt = generated.salt
         nextPasswordHash = generated.hash
@@ -5402,45 +5462,109 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
   if (!nextPasswordHash) nextPasswordOneTime = false
   const oneTimeChanged = nextPasswordOneTime !== prevPasswordOneTime
 
-  // Применяем изменения только после успешной валидации всех полей
-  if (hasExpires) model.shareExpiresAt = nextExpiresAt
-  if (passwordTouched || hasPasswordOneTime) {
-    model.sharePasswordSalt = nextPasswordSalt
-    model.sharePasswordHash = nextPasswordHash
-    model.sharePasswordValue = nextPasswordValue
-    model.sharePasswordRotatedAt = nextPasswordRotatedAt
-    model.sharePasswordOneTime = nextPasswordOneTime
+  return {
+    ok: true,
+    values: {
+      expiresAt: nextExpiresAt,
+      downloadsDisabled: nextDownloadsDisabled,
+      strictMode: nextStrictMode,
+      passwordSalt: nextPasswordSalt,
+      passwordHash: nextPasswordHash,
+      passwordValue: nextPasswordValue,
+      passwordRotatedAt: nextPasswordRotatedAt,
+      passwordOneTime: nextPasswordOneTime,
+    },
+    hasExpires,
+    hasDownloadsDisabled,
+    hasStrictMode,
+    hasPasswordOneTime,
+    passwordTouched,
+    passwordGenerated,
+    passwordRemoved,
+    oneTimeChanged,
   }
-  if (hasDownloadsDisabled) model.shareDownloadsDisabled = nextDownloadsDisabled
-  if (hasStrictMode) {
-    model.shareStrictMode = nextStrictMode
+}
+
+function commitShareUpdate(model, prepared) {
+  const values = prepared.values
+  if (prepared.hasExpires) model.shareExpiresAt = values.expiresAt
+  if (prepared.passwordTouched) {
+    model.sharePasswordSalt = values.passwordSalt
+    model.sharePasswordHash = values.passwordHash
+    setSharePasswordValue(model, values.passwordHash ? values.passwordValue : null)
+    model.sharePasswordRotatedAt = values.passwordRotatedAt
+    model.sharePasswordOneTime = values.passwordOneTime
+  } else if (prepared.hasPasswordOneTime) {
+    model.sharePasswordOneTime = values.passwordOneTime
+  }
+  if (prepared.hasDownloadsDisabled) model.shareDownloadsDisabled = values.downloadsDisabled
+  if (prepared.hasStrictMode) {
+    model.shareStrictMode = values.strictMode
     model.strictModeRequestedAt = null
   }
   model.updatedAt = new Date().toISOString()
-  save()
-  // Сообщаем открытым вкладкам новые условия (в т.ч. запрет скачивания), затем при смене
-  // пароля/срока закрываем публичные SSE — клиенты переподключатся и проверят доступ заново
+}
+
+function broadcastShareUpdate(model, prepared, { createdLink = false } = {}) {
   broadcastModel(model, { kind: 'model-updated' })
-  if (passwordTouched || hasExpires) {
+  // При смене пароля/срока закрываем публичные SSE — клиенты переподключатся
+  // и проверят доступ заново. Новый токен тоже закрывает старые подключения.
+  if (prepared.passwordTouched || prepared.hasExpires || createdLink) {
     closeModelStreams(model.id)
   }
   const owner = db.users.find((item) => item.id === model.ownerId)
   if (owner && !owner.blocked) {
     let reason = ''
-    if (passwordRemoved) reason = 'removed'
-    else if (passwordTouched) reason = passwordGenerated ? 'generated' : 'changed'
-    else if (oneTimeChanged) reason = nextPasswordOneTime ? 'one-time-on' : 'one-time-off'
+    if (prepared.passwordRemoved) reason = 'removed'
+    else if (prepared.passwordTouched) reason = prepared.passwordGenerated ? 'generated' : 'changed'
+    else if (prepared.oneTimeChanged) reason = prepared.values.passwordOneTime ? 'one-time-on' : 'one-time-off'
     if (reason) {
       void notifyLinkPasswordUpdated({
         model,
         owner,
-        password: model.sharePasswordValue || '',
+        password: getSharePasswordValue(model) || '',
         reason,
       }).catch((error) => {
         console.error('Telegram password notification failed:', error.message)
       })
     }
   }
+}
+
+app.post('/api/models/:id/share', requireUser, async (req, res) => {
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found' })
+  const newLink = !model.shareToken || Boolean(model.shareRevokedAt) || isLinkExpired(model)
+  const prepared = await prepareShareUpdate(model, req.body || {}, req.user, { newLink })
+  if (!prepared.ok) {
+    return res.status(prepared.status || 400).json({ error: prepared.error, message: prepared.message })
+  }
+  if (newLink) {
+    model.shareToken = crypto.randomBytes(20).toString('hex')
+    model.shareRevokedAt = null
+    model.shareFinishedAt = null
+    model.portfolioOfferSeenAt = null
+    // Новая ссылка по умолчанию разрешает скачивание STL и техкарты (если в запросе не указано иное).
+    model.shareExpiresAt = prepared.values.expiresAt
+    model.shareDownloadsDisabled = prepared.values.downloadsDisabled
+  }
+  commitShareUpdate(model, prepared)
+  save()
+  broadcastShareUpdate(model, prepared, { createdLink: newLink })
+  res.json(shareSettingsResponse(model))
+})
+
+app.patch('/api/models/:id/share', requireUser, async (req, res) => {
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found' })
+  if (!model.shareToken) return res.status(400).json({ error: 'no_link', message: 'Сначала создайте ссылку' })
+  const prepared = await prepareShareUpdate(model, req.body || {}, req.user)
+  if (!prepared.ok) {
+    return res.status(prepared.status || 400).json({ error: prepared.error, message: prepared.message })
+  }
+  commitShareUpdate(model, prepared)
+  save()
+  broadcastShareUpdate(model, prepared)
   res.json(shareSettingsResponse(model))
 })
 
@@ -5453,6 +5577,21 @@ app.post('/api/models/:id/share/revoke', requireUser, (req, res) => {
   broadcastModel(model, { kind: 'model-updated' })
   closeModelStreams(model.id)
   res.json({ ok: true })
+})
+
+// Владелец закрывает окно «Работа принята — добавить в портфолио?», чтобы
+// предложение не повторялось при каждом заходе (в т.ч. с других устройств).
+app.post('/api/models/:id/portfolio-offer-seen', requireUser, (req, res) => {
+  if (DEMO_READONLY && isDemoUser(req.user)) {
+    return res.status(403).json({ error: 'demo_readonly', message: 'Демо-аккаунт доступен только для просмотра.' })
+  }
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+  if (!model.portfolioOfferSeenAt) {
+    model.portfolioOfferSeenAt = new Date().toISOString()
+    save()
+  }
+  res.json({ ok: true, portfolioOfferSeenAt: model.portfolioOfferSeenAt, model: publicModel(model, req.user) })
 })
 
 app.post('/api/models/:id/comments', requireUser, (req, res) => {
@@ -5859,20 +5998,62 @@ function requireViewerSession(req, res, model, visitorId, kind = 'model') {
   return viewerToken
 }
 
-function strictPublicModelPayload(model) {
+function createFramesToken(model, visitorId) {
+  const payload = Buffer.from(JSON.stringify({
+    m: String(model?.id || ''),
+    v: String(visitorId || ''),
+    e: Date.now() + FRAMES_TOKEN_TTL_MS,
+  })).toString('base64url')
+  const sig = crypto.createHmac('sha256', FRAMES_TOKEN_SECRET).update(payload).digest('base64url')
+  return `${payload}.${sig}`
+}
+
+function verifyFramesToken(token, model, visitorId) {
+  if (typeof token !== 'string' || !token || token.length > 1024) return false
+  const dot = token.lastIndexOf('.')
+  if (dot <= 0 || dot === token.length - 1) return false
+  const payload = token.slice(0, dot)
+  const sig = token.slice(dot + 1)
+  const expected = crypto.createHmac('sha256', FRAMES_TOKEN_SECRET).update(payload).digest('base64url')
+  const left = Buffer.from(sig)
+  const right = Buffer.from(expected)
+  if (left.length !== right.length || !crypto.timingSafeEqual(left, right)) return false
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
+    if (!data || data.m !== model?.id || String(data.v || '') !== String(visitorId || '')) return false
+    return Number.isFinite(Number(data.e)) && Number(data.e) >= Date.now()
+  } catch {
+    return false
+  }
+}
+
+// В защищённом 2D-режиме показываем только габариты по осям (для справки о размерах),
+// без объёма, полигонов, сетки и координат точек.
+function strictModelDimensions(model) {
+  const bbox = model?.stats?.bbox
+  if (!bbox || typeof bbox !== 'object') return null
+  const axes = ['x', 'y', 'z'].map((axis) => Number(bbox[axis]))
+  if (!axes.every((value) => Number.isFinite(value) && value >= 0)) return null
+  const [x, y, z] = axes.map((value) => Math.round(value * 100) / 100)
+  return { x, y, z }
+}
+
+function strictPublicModelPayload(model, { includeComments = true } = {}) {
+  // Производные габариты/объём/проверка сетки в защищённом 2D-режиме не нужны
+  // просмотрщику и не должны раскрывать размеры изделия.
   return {
     name: model.name,
-    stats: model.stats,
-    meshCheck: model.meshCheck,
     createdAt: model.createdAt,
     ownerName: model.ownerName,
     smoothing: model.smoothing !== false,
     downloadsDisabled: true,
     strictMode: true,
+    dimensions: strictModelDimensions(model),
     hasStones: Boolean(model.stones),
     stonesTable: sanitizeStonesTable(model.stonesTable),
     viewFrames: modelViewFramesSummary(model),
     strictRequested: Boolean(model.strictModeRequestedAt),
+    ...(includeComments ? { comments: strictPublicComments(model) } : {}),
   }
 }
 
@@ -5902,7 +6083,8 @@ app.get('/api/public/:token', async (req, res) => {
         adminPreview: preview || undefined,
         portfolioView: portfolioView || undefined,
         ownerPreview: ownerPreview || undefined,
-        model: strictPublicModelPayload(model),
+        framesToken: createFramesToken(model, visitorId),
+        model: strictPublicModelPayload(model, { includeComments: !portfolioView }),
         visitor: null,
       })
     }
@@ -5966,6 +6148,7 @@ app.get('/api/public/:token', async (req, res) => {
       deleted: false,
       strictMode: true,
       demoLink: isDemoLinkModel(model),
+      framesToken: createFramesToken(model, visitorId),
       model: strictPublicModelPayload(model),
       visitor: visitor ? { label: visitor.label } : null,
     })
@@ -6019,8 +6202,16 @@ app.get('/api/public/:token/view/:index', async (req, res) => {
   const ownerViewer = currentUser(req)
   const ownerBypass = Boolean(ownerViewer && model && !model.deletedAt && ownerViewer.id === model.ownerId)
   if (!ownerBypass && !(await checkPublicAccess(req, res, model))) return
-  if (!checkRateLimit(`public-view:${req.ip}`, 1200, 10 * 60 * 1000)
-    || !checkRateLimit(`public-view-model:${model.id}`, 6000, 10 * 60 * 1000)) {
+  const visitorId = sanitizeVisitorId(req.headers['x-visitor-id'] || req.query.vid || '')
+  if (!ownerBypass) {
+    const frameToken = String(req.headers['x-jc-frames-token'] || '')
+    if (!verifyFramesToken(frameToken, model, visitorId)) {
+      return res.status(403).json({ error: 'frames_token_required', message: 'Обновите страницу, чтобы загрузить 2D-кадры' })
+    }
+  }
+  if (!checkRateLimit(`public-view:${req.ip}`, 600, 10 * 60 * 1000)
+    || !checkRateLimit(`public-view-model:${model.id}`, 3000, 10 * 60 * 1000)
+    || (visitorId && !checkRateLimit(`public-view-visitor:${model.id}:${visitorId}`, 360, 10 * 60 * 1000))) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
   const frames = Array.isArray(model.viewFrames?.files) ? model.viewFrames.files : []
@@ -6033,6 +6224,7 @@ app.get('/api/public/:token/view/:index', async (req, res) => {
   if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл кадра не найден' })
   res.setHeader('Content-Type', frame.mime || 'image/webp')
   res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
   res.setHeader('Content-Disposition', `inline; filename="view-${index}.webp"`)
   res.sendFile(localFile)
 })
@@ -6074,6 +6266,17 @@ app.post('/api/public/:token/request-3d', async (req, res) => {
   if (Number.isFinite(previousMs) && Date.now() - previousMs < notifyCooldownMs) {
     return res.json({ ok: true, requestedAt: previousRequestedAt, alreadyRequested: true })
   }
+  // Суточный потолок уведомлений на модель: сохраняется в событиях и переживает рестарт.
+  const requestDayAgo = Date.now() - 24 * 60 * 60 * 1000
+  const requestDailyCount = (model.events || []).filter((event) => (
+    event?.type === 'request-3d' && (new Date(event.at || 0).getTime() || 0) >= requestDayAgo
+  )).length
+  if (requestDailyCount >= REQUEST_3D_DAILY_CAP) {
+    return res.status(429).json({
+      error: 'daily_limit',
+      message: 'На эту модель уже отправлено максимум запросов 3D-правок за сутки. Попробуйте позже.',
+    })
+  }
   const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
   const requestedAt = new Date().toISOString()
   model.strictModeRequestedAt = requestedAt
@@ -6093,7 +6296,7 @@ app.get('/api/public/:token/model', async (req, res) => {
   const model = findModelForPublicRequest(req, req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (model.shareStrictMode) {
-    return res.status(403).json({ error: 'strict_mode', message: 'Модель открыта в строгом режиме — 3D-геометрия не передаётся' })
+    return res.status(403).json({ error: 'strict_mode', message: 'Модель открыта в защищённом режиме — 3D-геометрия не передаётся' })
   }
   if (!checkRateLimit(`public-file:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много скачиваний. Попробуйте позже.' })
@@ -6159,7 +6362,7 @@ app.get('/api/public/:token/stones', async (req, res) => {
   const model = findModelForPublicRequest(req, req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (model.shareStrictMode) {
-    return res.status(403).json({ error: 'strict_mode', message: 'Модель открыта в строгом режиме — 3D-геометрия не передаётся' })
+    return res.status(403).json({ error: 'strict_mode', message: 'Модель открыта в защищённом режиме — 3D-геометрия не передаётся' })
   }
   if (!checkRateLimit(`public-stones:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
@@ -6210,7 +6413,7 @@ app.post('/api/public/:token/events', async (req, res) => {
     return res.status(400).json({ error: 'bad_type' })
   }
   if (model.shareStrictMode && ['download-model', 'download-card', 'measure'].includes(type)) {
-    return res.status(403).json({ error: 'strict_mode', message: 'В строгом режиме доступны только просмотр и закрытие ссылки' })
+    return res.status(403).json({ error: 'strict_mode', message: 'В защищённом режиме доступны только просмотр и закрытие ссылки' })
   }
   if (model.shareDownloadsDisabled && (type === 'download-model' || type === 'download-card')) {
     return res.status(403).json({ error: 'downloads_disabled', message: 'Скачивание по этой ссылке отключено дизайнером' })
@@ -6238,6 +6441,7 @@ app.post('/api/public/:token/events', async (req, res) => {
     const finishedAt = new Date().toISOString()
     model.shareRevokedAt = finishedAt
     model.shareFinishedAt = finishedAt
+    model.portfolioOfferSeenAt = null
     model.updatedAt = finishedAt
     closeModelStreams(model.id)
     const owner = db.users.find((item) => item.id === model.ownerId)
@@ -6265,11 +6469,9 @@ app.post('/api/public/:token/comments', async (req, res) => {
   if (req.publicAccess === 'ownerPreview') return res.status(403).json({ error: 'owner_preview_readonly', message: 'В предпросмотре изменения не сохраняются' })
   if (req.publicAccess === 'preview') return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя оставлять правки' })
   if (req.publicAccess === 'portfolio') return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя оставлять правки' })
-  if (model.shareStrictMode) {
-    return res.status(403).json({
-      error: 'strict_mode',
-      message: 'В строгом режиме правки на модели недоступны — попросите дизайнера включить 3D-правки',
-    })
+  const strictMode = Boolean(model.shareStrictMode)
+  if (strictMode && isDemoLinkModel(model)) {
+    return res.status(403).json({ error: 'demo_protected', message: 'Демо-ссылка всегда остаётся доступной для просмотра.' })
   }
   if (!checkRateLimit(`public-comment:${req.ip}:${model.id}`, 60, 10 * 60 * 1000)
     || !checkRateLimit(`public-comment-model:${model.id}`, 120, 10 * 60 * 1000)) {
@@ -6284,17 +6486,23 @@ app.post('/api/public/:token/comments', async (req, res) => {
   if ((model.comments || []).length >= MAX_COMMENTS_PER_MODEL) {
     return res.status(409).json({ error: 'too_many_comments', message: 'У модели слишком много правок — дизайнер должен разобрать старые' })
   }
-  const point = sanitizePoint(req.body?.point)
+  if (strictMode && (req.body?.point != null || req.body?.sketch != null)) {
+    return res.status(403).json({
+      error: 'strict_mode',
+      message: 'В защищённом режиме точки на модели и рисунки недоступны — оставьте правку текстом',
+    })
+  }
+  const point = strictMode ? null : sanitizePoint(req.body?.point)
   const text = String(req.body?.text || '').trim().slice(0, 4000)
-  const rawSketch = req.body?.sketch
+  const rawSketch = strictMode ? null : req.body?.sketch
   const parsedSketch = parseCommentSketch(rawSketch)
   if (parsedSketch.error) return res.status(400).json({ error: parsedSketch.error, message: parsedSketch.message })
   const sketch = parsedSketch.sketch
-  const partId = resolvePartId(model, req.body?.partId)
-  if (!point) return res.status(400).json({ error: 'bad_point', message: 'Нет точки на модели' })
-  if (!partId) return res.status(400).json({ error: 'bad_part', message: 'Деталь не найдена' })
+  const partId = strictMode ? 'assembly' : resolvePartId(model, req.body?.partId)
+  if (!strictMode && !point) return res.status(400).json({ error: 'bad_point', message: 'Нет точки на модели' })
+  if (!strictMode && !partId) return res.status(400).json({ error: 'bad_part', message: 'Деталь не найдена' })
   if (!text && !sketch) return res.status(400).json({ error: 'empty', message: 'Добавьте текст или рисунок' })
-  if (!ensureSketchQuota(model, sketch)) {
+  if (sketch && !ensureSketchQuota(model, sketch)) {
     return res.status(413).json({ error: 'sketch_quota', message: 'Слишком много рисунков в правках. Попробуйте позже.' })
   }
   const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
@@ -6307,6 +6515,7 @@ app.post('/api/public/:token/comments', async (req, res) => {
     text,
     point,
     sketch,
+    ...(strictMode ? { strictText: true } : {}),
     createdAt: new Date().toISOString(),
     resolved: false,
     reply: null,
@@ -6337,9 +6546,6 @@ app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
   if (req.publicAccess === 'ownerPreview') return res.status(403).json({ error: 'owner_preview_readonly', message: 'В предпросмотре изменения не сохраняются' })
   if (req.publicAccess === 'preview') return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя изменять правки' })
   if (req.publicAccess === 'portfolio') return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя изменять правки' })
-  if (model.shareStrictMode) {
-    return res.status(403).json({ error: 'strict_mode', message: 'В строгом режиме правки на модели недоступны' })
-  }
   if (!checkRateLimit(`public-comment-delete:${req.ip}`, 120, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
@@ -6348,6 +6554,9 @@ app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
   if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) return res.status(410).json({ error: 'deleted_for_visitor' })
   const index = (model.comments || []).findIndex((c) => c.id === req.params.commentId)
   if (index < 0) return res.status(404).json({ error: 'not_found' })
+  if (model.shareStrictMode && (model.comments[index].point || model.comments[index].sketch)) {
+    return res.status(403).json({ error: 'strict_mode', message: 'В защищённом режиме можно удалить только текстовые правки' })
+  }
   if (model.comments[index].visitorId !== visitorId) {
     return res.status(403).json({ error: 'forbidden', message: 'Можно удалить только свою правку' })
   }
@@ -6406,7 +6615,9 @@ app.get('/api/portfolio/:userId', (req, res) => {
   const user = db.users.find((item) => item.id === req.params.userId)
   if (!user || user.blocked) return res.status(404).json({ error: 'not_found', message: 'Дизайнер не найден' })
   const pub = publicUser(user)
-  const works = portfolioWorksFor(user)
+  const viewer = currentUser(req)
+  const isOwnerViewer = Boolean(viewer && viewer.id === user.id)
+  const works = portfolioWorksFor(user, { includeSourceModelId: isOwnerViewer })
   res.json({
     designer: {
       id: pub.id,
@@ -6417,6 +6628,7 @@ app.get('/api/portfolio/:userId', (req, res) => {
       portfolioLinks: pub.portfolioLinks,
       coverWorkId: portfolioCoverWorkIdFor(user),
       maxWorks: MAX_PORTFOLIO_WORKS,
+      maxWorksPerModel: MAX_PORTFOLIO_WORKS_PER_MODEL,
       createdAt: pub.createdAt,
     },
     works,
@@ -6430,6 +6642,9 @@ app.post('/api/me/portfolio/works', requireUser, async (req, res) => {
   const parsed = parsePortfolioImage(req.body?.imageDataUrl)
   if (!parsed) {
     return res.status(400).json({ error: 'bad_image', message: 'Загрузите изображение JPEG, PNG или WebP до 2 МБ' })
+  }
+  if (userStorageUsage(req.user.id).usedBytes + parsed.buffer.length > MAX_USER_STORAGE_BYTES) {
+    return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище для новой работы портфолио.' })
   }
   if (portfolioUploadLocks.has(req.user.id)) {
     return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения другой загрузки' })
@@ -6479,7 +6694,7 @@ app.post('/api/me/portfolio/works', requireUser, async (req, res) => {
     save()
     res.json({
       ok: true,
-      work: portfolioWorksFor(req.user).find((item) => item.id === id),
+      work: portfolioWorksFor(req.user, { includeSourceModelId: true }).find((item) => item.id === id),
       user: publicUser(req.user),
     })
   } catch (error) {
@@ -6489,6 +6704,144 @@ app.post('/api/me/portfolio/works', requireUser, async (req, res) => {
     console.error('Не удалось сохранить работу портфолио:', error.message)
     if (!res.headersSent) {
       res.status(502).json({ error: 'storage_unavailable', message: 'Не удалось сохранить изображение. Попробуйте позже.' })
+    }
+  } finally {
+    portfolioUploadLocks.delete(req.user.id)
+  }
+})
+
+function portfolioBatchGate(req, res, next) {
+  if (!checkRateLimit(`portfolio-batch:${req.user.id}`, 6, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много добавлений работ. Попробуйте позже.' })
+  }
+  if (portfolioUploadLocks.has(req.user.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения другой загрузки' })
+  }
+  next()
+}
+
+app.post('/api/me/portfolio/works/batch', requireUser, portfolioBatchGate, jsonPortfolioBatch, async (req, res) => {
+  const rawWorks = req.body?.works
+  if (!Array.isArray(rawWorks) || rawWorks.length < 1 || rawWorks.length > MAX_PORTFOLIO_WORKS) {
+    return res.status(400).json({ error: 'bad_works', message: `Передайте от 1 до ${MAX_PORTFOLIO_WORKS} работ` })
+  }
+  const works = ensurePortfolioWorks(req.user)
+  if (works.length + rawWorks.length > MAX_PORTFOLIO_WORKS) {
+    const free = Math.max(0, MAX_PORTFOLIO_WORKS - works.length)
+    return res.status(409).json({
+      error: 'too_many_works',
+      message: free > 0
+        ? `В портфолио можно добавить не больше ${MAX_PORTFOLIO_WORKS} работ. Свободно ещё ${free}.`
+        : `Достигнут лимит: в портфолио уже ${MAX_PORTFOLIO_WORKS} работ. Удалите одну, чтобы добавить новую.`,
+    })
+  }
+  const items = []
+  for (let index = 0; index < rawWorks.length; index += 1) {
+    const raw = rawWorks[index]
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return res.status(400).json({ error: 'bad_works', message: `Работа ${index + 1}: некорректные данные` })
+    }
+    const parsed = parsePortfolioImage(raw.imageDataUrl)
+    if (!parsed) {
+      return res.status(400).json({ error: 'bad_image', message: `Работа ${index + 1}: загрузите изображение JPEG, PNG или WebP до 2 МБ` })
+    }
+    let sourceModelId = null
+    if (raw.sourceModelId !== undefined && raw.sourceModelId !== null && raw.sourceModelId !== '') {
+      const candidate = typeof raw.sourceModelId === 'string' ? raw.sourceModelId : ''
+      const ownedModel = candidate
+        ? db.models.find((model) => model.id === candidate && model.ownerId === req.user.id && !model.deletedAt)
+        : null
+      if (!ownedModel) {
+        return res.status(400).json({ error: 'bad_model', message: `Работа ${index + 1}: модель-источник не найдена` })
+      }
+      sourceModelId = candidate
+    }
+    items.push({
+      parsed,
+      title: String(raw.title || '').trim().slice(0, 80) || 'Работа',
+      description: String(raw.description || '').trim().slice(0, 400),
+      width: portfolioDimension(raw.width),
+      height: portfolioDimension(raw.height),
+      sourceModelId,
+    })
+  }
+  const incomingPerModel = new Map()
+  for (const item of items) {
+    if (!item.sourceModelId) continue
+    incomingPerModel.set(item.sourceModelId, (incomingPerModel.get(item.sourceModelId) || 0) + 1)
+  }
+  for (const [sourceModelId, incomingCount] of incomingPerModel) {
+    const existingCount = works.filter((work) => work?.sourceModelId === sourceModelId).length
+    if (existingCount + incomingCount > MAX_PORTFOLIO_WORKS_PER_MODEL) {
+      return res.status(409).json({
+        error: 'too_many_model_works',
+        message: `Из одной модели можно добавить в портфолио не больше ${MAX_PORTFOLIO_WORKS_PER_MODEL} фото (сейчас ${existingCount}, выбрано ${incomingCount}).`,
+      })
+    }
+  }
+  const incomingBytes = items.reduce((sum, item) => sum + item.parsed.buffer.length, 0)
+  const usage = userStorageUsage(req.user.id)
+  if (usage.usedBytes + incomingBytes > MAX_USER_STORAGE_BYTES) {
+    return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище для новых работ портфолио.' })
+  }
+  portfolioUploadLocks.add(req.user.id)
+  const savedNames = []
+  const pushed = []
+  try {
+    if (!db.users.includes(req.user)) {
+      return res.status(404).json({ error: 'not_found', message: 'Аккаунт уже удалён' })
+    }
+    const maxExistingOrder = works.reduce((max, item) => {
+      const value = Number(item?.order)
+      return Number.isFinite(value) && value > max ? value : max
+    }, 0)
+    const baseOrder = Math.max(Date.now(), maxExistingOrder + 1)
+    const now = new Date().toISOString()
+    const createdIds = []
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index]
+      const id = crypto.randomUUID()
+      const storedName = `portfolio-${req.user.id}-${id}.bin`
+      await saveUploadFile(storedName, item.parsed.buffer)
+      savedNames.push(storedName)
+      if (!db.users.includes(req.user)) {
+        return res.status(404).json({ error: 'not_found', message: 'Аккаунт уже удалён' })
+      }
+      const work = {
+        id,
+        title: item.title,
+        description: item.description,
+        storedName,
+        mime: item.parsed.mime,
+        ext: item.parsed.ext,
+        size: item.parsed.buffer.length,
+        width: item.width,
+        height: item.height,
+        order: baseOrder + (items.length - 1 - index),
+        createdAt: now,
+        updatedAt: now,
+        ...(item.sourceModelId ? { sourceModelId: item.sourceModelId } : {}),
+      }
+      works.push(work)
+      pushed.push(work)
+      createdIds.push(id)
+    }
+    save()
+    const ids = new Set(createdIds)
+    res.json({
+      ok: true,
+      works: portfolioWorksFor(req.user, { includeSourceModelId: true }).filter((work) => ids.has(work.id)),
+      user: publicUser(req.user),
+    })
+  } catch (error) {
+    for (const work of pushed) {
+      const index = works.indexOf(work)
+      if (index >= 0) works.splice(index, 1)
+    }
+    await Promise.allSettled(savedNames.map((name) => deleteUploadFile(name)))
+    console.error('Не удалось сохранить работы портфолио:', error.message)
+    if (!res.headersSent) {
+      res.status(502).json({ error: 'storage_unavailable', message: 'Не удалось сохранить изображения. Попробуйте позже.' })
     }
   } finally {
     portfolioUploadLocks.delete(req.user.id)
@@ -6513,7 +6866,7 @@ app.patch('/api/me/portfolio/works/reorder', requireUser, (req, res) => {
     byId.get(id).order = (ids.length - index) * 1000
   })
   save()
-  res.json({ ok: true, works: portfolioWorksFor(req.user) })
+  res.json({ ok: true, works: portfolioWorksFor(req.user, { includeSourceModelId: true }) })
 })
 
 app.patch('/api/me/portfolio/works/:workId', requireUser, async (req, res) => {
@@ -6528,7 +6881,7 @@ app.patch('/api/me/portfolio/works/:workId', requireUser, async (req, res) => {
     save()
     return res.json({
       ok: true,
-      work: portfolioWorksFor(req.user).find((item) => item.id === work.id),
+      work: portfolioWorksFor(req.user, { includeSourceModelId: true }).find((item) => item.id === work.id),
       user: publicUser(req.user),
     })
   }
@@ -6569,7 +6922,7 @@ app.patch('/api/me/portfolio/works/:workId', requireUser, async (req, res) => {
     }
     res.json({
       ok: true,
-      work: portfolioWorksFor(req.user).find((item) => item.id === work.id),
+      work: portfolioWorksFor(req.user, { includeSourceModelId: true }).find((item) => item.id === work.id),
       user: publicUser(req.user),
     })
   } catch (error) {
@@ -7006,6 +7359,7 @@ if (pruneSessions()) save()
 migrateSecurityState()
 await seedDemo()
 removeLegacyModelPortfolio()
+if (migrateSharePasswords(db.models)) save()
 await purgeExpiredDeletedModels()
 await hydratePendingUploads()
 await flushRemoteSave()

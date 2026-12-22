@@ -290,6 +290,7 @@ export const api = {
 
   getPortfolio: (userId) => request(`/api/portfolio/${encodePathSegment(userId)}`),
   uploadPortfolioWork: (payload) => request('/api/me/portfolio/works', { method: 'POST', body: payload }),
+  uploadPortfolioWorks: (payload) => request('/api/me/portfolio/works/batch', { method: 'POST', body: payload }),
   updatePortfolioWork: (workId, payload) =>
     request(`/api/me/portfolio/works/${encodePathSegment(workId)}`, { method: 'PATCH', body: payload }),
   deletePortfolioWork: (workId) =>

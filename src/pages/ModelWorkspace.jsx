@@ -1353,7 +1353,7 @@ export default function ModelWorkspace() {
 
       {model?.shareStrictMode && model?.strictModeRequestedAt && !demoReadOnly && (
         <div role="status" className="shrink-0 border-b border-amber-400/30 bg-amber-400/10 px-3 py-2 flex flex-wrap items-center justify-center gap-2 text-center text-[11px] leading-snug text-amber-100">
-          <span>Клиент запросил 3D-правки — снимите строгий режим, чтобы вернуть интерактивный 3D и правки по ссылке.</span>
+          <span>Клиент запросил 3D-правки — снимите защищённый режим, чтобы вернуть интерактивный 3D и правки по ссылке.</span>
           <button
             type="button"
             onClick={openShare}

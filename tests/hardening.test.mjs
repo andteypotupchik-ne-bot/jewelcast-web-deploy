@@ -421,6 +421,79 @@ test('hardening: portfolio gallery, email validation, blocked reset, TOTP, STL, 
       json: { imageDataUrl: pngDataUrl, title: 'Новая работа', description: 'После удаления' },
     })
     assert.equal(replacement.status, 200)
+
+    // Пакетное добавление кадров модели: проверка лимита, валидации и атомарности
+    const overBatch = await designer.request('/api/me/portfolio/works/batch', {
+      method: 'POST',
+      json: { works: [{ imageDataUrl: pngDataUrl, title: 'Лишняя работа' }] },
+    })
+    assert.equal(overBatch.status, 409)
+    assert.equal(overBatch.data.error, 'too_many_works')
+    const removeReplacement = await designer.request(`/api/me/portfolio/works/${replacement.data.work.id}`, { method: 'DELETE' })
+    assert.equal(removeReplacement.status, 200)
+    const badBatch = await designer.request('/api/me/portfolio/works/batch', {
+      method: 'POST',
+      json: { works: [{ imageDataUrl: 'data:image/svg+xml;base64,PHN2Zz4=', title: 'SVG' }] },
+    })
+    assert.equal(badBatch.status, 400)
+    assert.equal(badBatch.data.error, 'bad_image')
+    const batch = await designer.request('/api/me/portfolio/works/batch', {
+      method: 'POST',
+      json: {
+        works: [{
+          imageDataUrl: pngDataUrl,
+          title: 'Кадр из модели',
+          description: 'Описание кадра',
+          width: 800,
+          height: 600,
+        }],
+      },
+    })
+    assert.equal(batch.status, 200)
+    assert.equal(batch.data.works.length, 1)
+    assert.equal(batch.data.works[0].title, 'Кадр из модели')
+    assert.equal(batch.data.user.portfolioWorks.length, 2)
+    const overBatch2 = await designer.request('/api/me/portfolio/works/batch', {
+      method: 'POST',
+      json: { works: [{ imageDataUrl: pngDataUrl, title: 'Ещё лишняя' }] },
+    })
+    assert.equal(overBatch2.status, 409)
+    assert.equal(overBatch2.data.error, 'too_many_works')
+
+    // «Всё готово» → флаг предложения портфолио и его подтверждение владельцем
+    const offerUpload = await designer.request('/api/models', {
+      method: 'POST',
+      json: {
+        name: 'Принятая модель',
+        fileName: 'accepted.stl',
+        dataBase64: tinyBinaryStl().toString('base64'),
+      },
+    })
+    assert.equal(offerUpload.status, 200)
+    const offerModelId = offerUpload.data.model.id
+    const finishedShare = await designer.request(`/api/models/${offerModelId}/share`, { method: 'POST' })
+    assert.equal(finishedShare.status, 200)
+    const finishedVisitor = 'finish-visitor-0001'
+    const finishEvent = await fetch(`${base}/api/public/${finishedShare.data.token}/events`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'sec-fetch-site': 'same-origin',
+        'x-visitor-id': finishedVisitor,
+      },
+      body: JSON.stringify({ visitorId: finishedVisitor, type: 'no-edits' }),
+    })
+    assert.equal(finishEvent.status, 200)
+    assert.equal((await finishEvent.json()).linkClosed, true)
+    const afterFinish = await designer.request('/api/models')
+    const finishedModel = afterFinish.data.models.find((model) => model.id === offerModelId)
+    assert.ok(finishedModel.shareFinishedAt)
+    assert.equal(finishedModel.portfolioOfferSeenAt, null)
+    const offerSeen = await designer.request(`/api/models/${offerModelId}/portfolio-offer-seen`, { method: 'POST' })
+    assert.equal(offerSeen.status, 200)
+    assert.match(offerSeen.data.portfolioOfferSeenAt, /^\d{4}-\d{2}-\d{2}T/)
+    const afterOfferSeen = await designer.request('/api/models')
+    assert.ok(afterOfferSeen.data.models.find((model) => model.id === offerModelId).portfolioOfferSeenAt)
   })
 
   await t.test('email validation rejects malformed addresses', async () => {

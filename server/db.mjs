@@ -445,6 +445,7 @@ export function publicUser(user) {
       width: Number.isFinite(Number(work.width)) ? Number(work.width) : null,
       height: Number.isFinite(Number(work.height)) ? Number(work.height) : null,
       order: typeof work.order === 'number' && Number.isFinite(work.order) ? work.order : null,
+      ...(work.sourceModelId ? { sourceModelId: work.sourceModelId } : {}),
       createdAt: work.createdAt || null,
     })),
     portfolioCoverWorkId: coverWorkId,

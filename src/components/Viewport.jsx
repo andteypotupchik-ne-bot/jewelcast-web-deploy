@@ -1054,7 +1054,10 @@ function ModelViewer({
         </mesh>
       )}
 
-      {annotations.map((annotation, index) => {
+      {annotations.filter((annotation) => {
+        const point = annotation?.point || annotation
+        return Boolean(point) && ['x', 'y', 'z'].every((axis) => Number.isFinite(Number(point[axis])))
+      }).map((annotation, index) => {
         const resolved = Boolean(annotation.resolved)
         const hidden = Boolean(annotation.hidden)
         const selected = Boolean(selectedAnnotationId && annotation.id === selectedAnnotationId)

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { logNotify, normalizeNotifyPrefs } from './db.mjs'
+import { getSharePasswordValue } from './secrets.mjs'
 
 const DEV_APP_URL = `http://localhost:${Number(process.env.PORT) || 3001}`
 
@@ -231,7 +232,7 @@ export function buildOwnerControlRows(model, { includeMode = true } = {}) {
   if (active && includeMode) {
     const strict = Boolean(model.shareStrictMode)
     rows.push([{
-      text: strict ? '⚙️ Включить 3D-правки' : '🔒 Включить строгий 2D-режим',
+      text: strict ? '⚙️ Включить 3D-правки' : '🔒 Включить защищённый 2D-режим',
       callback_data: `${strict ? 'mode:off' : 'mode:on'}:${id}`,
     }])
   }
@@ -434,8 +435,8 @@ export function buildRequest3dNotification({ model, visitorLabel, appUrl = getAp
     `<b>Модель:</b> «${clipEscaped(modelName, 160)}»`,
     `<b>Клиент:</b> ${clipEscaped(who, 120)}`,
     '',
-    'Ссылка открыта в строгом режиме: клиент видит только 2D-оборот и не может оставлять правки точками.',
-    'Включите 3D-правки кнопкой ниже или снимите строгий режим в настройках ссылки — интерактивный 3D и правки вернутся по этой же ссылке.',
+    'Ссылка открыта в защищённом режиме: клиент видит только 2D-оборот и не может оставлять правки точками.',
+    'Включите 3D-правки кнопкой ниже или снимите защищённый режим в настройках ссылки — интерактивный 3D и правки вернутся по этой же ссылке.',
   ].join('\n')
   const buttons = []
   const id = safeCallbackModelId(model)
@@ -497,7 +498,7 @@ export function buildPasswordNotification({ model, password = '', reason = 'chan
     if (linkActiveForButtons(model)) {
       const strict = Boolean(model.shareStrictMode)
       buttons.push([{
-        text: strict ? '⚙️ Включить 3D-правки' : '🔒 Включить строгий 2D-режим',
+        text: strict ? '⚙️ Включить 3D-правки' : '🔒 Включить защищённый 2D-режим',
         callback_data: `${strict ? 'mode:off' : 'mode:on'}:${id}`,
       }])
     }
@@ -531,7 +532,7 @@ export function buildLinkSettingsMessage({ model, appUrl = getAppUrl() }) {
   const publicUrl = modelPublicUrl(model, base)
   const strict = Boolean(model?.shareStrictMode)
   const hasPassword = Boolean(model?.sharePasswordHash)
-  const passwordValue = String(model?.sharePasswordValue || '').trim()
+  const passwordValue = String(getSharePasswordValue(model)).trim()
   const oneTime = Boolean(model?.sharePasswordOneTime)
   const expires = model?.shareExpiresAt ? new Date(model.shareExpiresAt) : null
   const expiresLabel = expires && Number.isFinite(expires.getTime())
@@ -551,7 +552,7 @@ export function buildLinkSettingsMessage({ model, appUrl = getAppUrl() }) {
   const lines = [
     '⚙️ <b>Настройки ссылки JewelCast</b>',
     `<b>Модель:</b> «${escapeHtml(modelName)}»`,
-    `<b>Режим:</b> ${strict ? '🔒 строгий 2D-оборот (без 3D-геометрии)' : '🧊 интерактивный 3D и правки точками'}`,
+    `<b>Режим:</b> ${strict ? '🔒 защищённый 2D-оборот (без 3D-геометрии)' : '🧊 интерактивный 3D и правки точками'}`,
     `<b>Пароль:</b> ${passwordLine}`,
     `<b>Скачивание:</b> ${model?.shareDownloadsDisabled ? 'запрещено' : 'разрешено'}`,
     `<b>Срок:</b> ${expiresLabel}`,
@@ -563,7 +564,7 @@ export function buildLinkSettingsMessage({ model, appUrl = getAppUrl() }) {
   const id = safeCallbackModelId(model)
   if (id && linkActiveForButtons(model)) {
     rows.push([{
-      text: strict ? '⚙️ Включить 3D-правки' : '🔒 Включить строгий 2D-режим',
+      text: strict ? '⚙️ Включить 3D-правки' : '🔒 Включить защищённый 2D-режим',
       callback_data: `${strict ? 'mode:off' : 'mode:on'}:${id}`,
     }])
     rows.push([
@@ -609,7 +610,7 @@ export function buildPasswordListMessage({ models = [] } = {}) {
   for (const model of list) {
     const id = safeCallbackModelId(model)
     const name = String(model?.name || 'Модель').slice(0, 60)
-    const value = String(model?.sharePasswordValue || '').trim()
+    const value = String(getSharePasswordValue(model)).trim()
     let status = 'без пароля'
     if (model?.sharePasswordHash) {
       status = value
