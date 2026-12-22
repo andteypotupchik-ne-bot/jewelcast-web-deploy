@@ -6,6 +6,15 @@ const modalStack = []
 let scrollLocks = 0
 let savedScrollState = null
 
+// Открыта ли сейчас хотя бы одна модалка (используется глобальными горячими клавишами).
+export function isAnyModalOpen() {
+  return modalStack.length > 0
+}
+
+export function getModalStackSize() {
+  return modalStack.length
+}
+
 const focusableSelector = [
   'a[href]',
   'button:not([disabled])',

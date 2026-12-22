@@ -221,9 +221,18 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
 
   const deleted = await client.request(`/api/models/${modelId}`, { method: 'DELETE' })
   assert.equal(deleted.status, 200)
-  assert.equal(fake.objects.has(s3Key), false)
-  assert.equal(fs.existsSync(localFile), false)
-  assert.equal(fake.requests.some((request) => request.method === 'DELETE' && request.key === s3Key), true)
+  assert.match(deleted.data.restoreUntil || '', /^\d{4}-\d{2}-\d{2}T/)
+  // Корзина: файлы сохраняются до истечения срока хранения, чтобы работало восстановление.
+  assert.equal(fake.objects.has(s3Key), true)
+  assert.equal(fs.existsSync(localFile), true)
+  const restored = await client.request(`/api/models/${modelId}/restore`, { method: 'POST' })
+  assert.equal(restored.status, 200)
+  assert.equal(restored.data.model.id, modelId)
+  const restoredFile = await fetch(`${base}/api/models/${modelId}/model`, {
+    headers: { Cookie: client.cookie },
+  })
+  assert.equal(restoredFile.status, 200)
+  assert.deepEqual(Buffer.from(await restoredFile.arrayBuffer()), stl)
 
   // Прямая загрузка по presigned URL (модель + деталь)
   assert.equal((await client.request('/api/uploads/presign', {
@@ -358,9 +367,10 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
 
   const deleteDirect = await client.request(`/api/models/${directModel.id}`, { method: 'DELETE' })
   assert.equal(deleteDirect.status, 200)
-  assert.equal(fake.objects.has(`uploads/${presigned.key}`), false)
-  assert.equal(fake.objects.has(`uploads/${partPresign.data.key}`), false)
-  assert.equal(fake.objects.has(`uploads/${stonesPresign2.data.key}`), false)
+  // Удалённая модель остаётся в корзине вместе с файлами до истечения срока хранения.
+  assert.equal(fake.objects.has(`uploads/${presigned.key}`), true)
+  assert.equal(fake.objects.has(`uploads/${partPresign.data.key}`), true)
+  assert.equal(fake.objects.has(`uploads/${stonesPresign2.data.key}`), true)
 
   // Бэкап локального режима в S3 через scripts/backup-db.mjs --s3
   const backupOut = path.join(dataDir, 'backup-run')

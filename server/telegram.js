@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { logNotify, normalizeNotifyPrefs } from './db.js'
 
 const DEV_APP_URL = `http://localhost:${Number(process.env.PORT) || 3001}`
 
@@ -205,7 +206,7 @@ export function buildCommentNotification({ model, comment, visitorLabel, appUrl 
   const textPreview = (rawText || 'Без текста — оставлена метка или рисунок на модели').slice(0, 600)
   const modelUrl = base ? `${base}/#/model/${encodeURIComponent(model.id)}` : ''
   const publicUrl = base && model.shareToken && !model.shareRevokedAt
-    ? `${base}/#/v/${encodeURIComponent(model.shareToken)}`
+    ? `${base}/v/${encodeURIComponent(model.shareToken)}`
     : null
 
   let html = [
@@ -253,7 +254,7 @@ export function buildNoEditsNotification({ model, visitorLabel, appUrl = getAppU
   const who = String(visitorLabel || 'Клиент').slice(0, 120)
   const modelUrl = base ? `${base}/#/model/${encodeURIComponent(model.id)}` : ''
   const publicUrl = base && model.shareToken && !model.shareRevokedAt
-    ? `${base}/#/v/${encodeURIComponent(model.shareToken)}`
+    ? `${base}/v/${encodeURIComponent(model.shareToken)}`
     : null
   const html = [
     '✅ <b>Клиент нажал «Всё готово»</b>',
@@ -268,6 +269,99 @@ export function buildNoEditsNotification({ model, visitorLabel, appUrl = getAppU
   return { html, modelUrl, publicUrl, replyMarkup: { inline_keyboard: buttons } }
 }
 
+export function buildLinkExpiryNotification({ model, kind = 'expiring', hoursLeft = 0, hoursAgo = 0, appUrl = getAppUrl() }) {
+  const base = String(appUrl || getAppUrl() || '').replace(/\/+$/, '')
+  const modelName = String(model?.name || 'Модель').slice(0, 160)
+  const modelUrl = base ? `${base}/#/model/${encodeURIComponent(model.id)}` : ''
+  const expired = kind === 'expired'
+  const safeName = escapeHtml(modelName)
+  let html
+  if (expired) {
+    const when = Number(hoursAgo) >= 24
+      ? `${Math.max(1, Math.round(Number(hoursAgo) / 24))} дн. назад`
+      : `${Math.max(1, Math.round(Number(hoursAgo) || 1))} ч. назад`
+    html = [
+      '⏳ <b>Срок ссылки истёк</b>',
+      `<b>Модель:</b> «${safeName}»`,
+      '',
+      `Ссылка для клиента перестала работать (${when}).`,
+      'Если клиенту ещё нужны правки или просмотр, создайте новую ссылку в кабинете.',
+    ].join('\n')
+  } else {
+    const hours = Math.max(1, Math.ceil(Number(hoursLeft) || 1))
+    html = [
+      '⏳ <b>Ссылка скоро истекает</b>',
+      `<b>Модель:</b> «${safeName}»`,
+      '',
+      `Ссылка для клиента действует ещё примерно ${hours} ч.`,
+      'После окончания срока клиент не сможет открыть модель по этой ссылке — при необходимости создайте новую в кабинете.',
+    ].join('\n')
+  }
+  const buttons = modelUrl ? [[{ text: 'Открыть модель', url: modelUrl }]] : []
+  return {
+    html,
+    text: `${html.replace(/<[^>]+>/g, '')}${modelUrl ? `\n\n${modelUrl}` : ''}`,
+    modelUrl,
+    replyMarkup: { inline_keyboard: buttons },
+  }
+}
+
+export async function notifyLinkExpiry({ model, owner, kind = 'expiring', hoursLeft = 0, hoursAgo = 0, appUrl }) {
+  const delivered = []
+  const prefs = normalizeNotifyPrefs(owner?.notifyPrefs)
+  const built = buildLinkExpiryNotification({ model, kind, hoursLeft, hoursAgo, appUrl })
+  const event = kind === 'expired' ? 'link.expired' : 'link.expiring'
+  const log = (channel, status, detail = '') => logNotify({
+    userId: owner?.id || null,
+    modelId: model?.id || null,
+    channel,
+    event,
+    status,
+    detail,
+  })
+  if (isTelegramConfigured() && owner?.telegramChatId && prefs.telegram.linkExpiry !== false) {
+    try {
+      await sendTelegramMessage(owner.telegramChatId, built.html, { replyMarkup: built.replyMarkup })
+      delivered.push('telegram')
+      log('telegram', 'sent')
+    } catch (error) {
+      console.error('Telegram link expiry notification failed:', error.message)
+      log('telegram', 'failed', error.message)
+    }
+  }
+  const webhookUrl = process.env.NOTIFY_WEBHOOK_URL
+  if (webhookUrl && prefs.webhook.linkExpiry !== false) {
+    try {
+      const headers = { 'Content-Type': 'application/json' }
+      if (process.env.NOTIFY_WEBHOOK_SECRET) {
+        headers['x-jewelcast-secret'] = process.env.NOTIFY_WEBHOOK_SECRET
+      }
+      const response = await fetch(webhookUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          event,
+          createdAt: new Date().toISOString(),
+          model: { id: model.id, name: model.name },
+          kind,
+          expiresAt: model.shareExpiresAt || null,
+          hoursLeft: kind === 'expiring' ? Math.max(1, Math.ceil(Number(hoursLeft) || 1)) : 0,
+          hoursAgo: kind === 'expired' ? Math.max(0, Math.floor(Number(hoursAgo) || 0)) : 0,
+          url: built.modelUrl,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (!response.ok) throw new Error(`webhook_http_${response.status}`)
+      delivered.push('webhook')
+      log('webhook', 'sent')
+    } catch (error) {
+      console.error('Link expiry webhook failed:', error.message)
+      log('webhook', 'failed', error.message)
+    }
+  }
+  return delivered
+}
+
 export async function sendTestTelegram(user) {
   if (!user?.telegramChatId) throw new Error('telegram_not_linked')
   await sendTelegramMessage(
@@ -278,36 +372,50 @@ export async function sendTestTelegram(user) {
 
 export async function notifyNewComment({ model, comment, owner, visitorLabel, appUrl }) {
   const delivered = []
+  const prefs = normalizeNotifyPrefs(owner?.notifyPrefs)
   const built = buildCommentNotification({ model, comment, visitorLabel, appUrl })
+  const log = (channel, status, detail = '') => logNotify({
+    userId: owner?.id || null,
+    modelId: model?.id || null,
+    channel,
+    event: 'comment.created',
+    status,
+    detail,
+  })
 
   const photo = decodeSketchImage(comment?.sketch)
 
-  if (isTelegramConfigured() && owner?.telegramChatId) {
+  if (isTelegramConfigured() && owner?.telegramChatId && prefs.telegram.comments !== false) {
     if (photo) {
       try {
         await sendTelegramPhoto(owner.telegramChatId, built.photoCaption, photo, { replyMarkup: built.replyMarkup })
         delivered.push('telegram')
+        log('telegram', 'sent', 'photo')
       } catch (error) {
         console.error('Telegram photo notification failed:', error.message)
         try {
           await sendTelegramMessage(owner.telegramChatId, built.html, { replyMarkup: built.replyMarkup })
           delivered.push('telegram')
+          log('telegram', 'sent', 'text')
         } catch (fallbackError) {
           console.error('Telegram notification failed:', fallbackError.message)
+          log('telegram', 'failed', fallbackError.message)
         }
       }
     } else {
       try {
         await sendTelegramMessage(owner.telegramChatId, built.html, { replyMarkup: built.replyMarkup })
         delivered.push('telegram')
+        log('telegram', 'sent')
       } catch (error) {
         console.error('Telegram notification failed:', error.message)
+        log('telegram', 'failed', error.message)
       }
     }
   }
 
   const webhookUrl = process.env.NOTIFY_WEBHOOK_URL
-  if (webhookUrl) {
+  if (webhookUrl && prefs.webhook.comments !== false) {
     try {
       const headers = { 'Content-Type': 'application/json' }
       if (process.env.NOTIFY_WEBHOOK_SECRET) {
@@ -334,8 +442,10 @@ export async function notifyNewComment({ model, comment, owner, visitorLabel, ap
       })
       if (!response.ok) throw new Error(`webhook_http_${response.status}`)
       delivered.push('webhook')
+      log('webhook', 'sent')
     } catch (error) {
       console.error('Notification webhook failed:', error.message)
+      log('webhook', 'failed', error.message)
     }
   }
 
@@ -344,13 +454,53 @@ export async function notifyNewComment({ model, comment, owner, visitorLabel, ap
 
 export async function notifyNoEdits({ model, owner, visitorLabel, appUrl }) {
   const delivered = []
-  if (!isTelegramConfigured() || !owner?.telegramChatId) return delivered
+  const prefs = normalizeNotifyPrefs(owner?.notifyPrefs)
   const built = buildNoEditsNotification({ model, visitorLabel, appUrl })
-  try {
-    await sendTelegramMessage(owner.telegramChatId, built.html, { replyMarkup: built.replyMarkup })
-    delivered.push('telegram')
-  } catch (error) {
-    console.error('Telegram no-edits notification failed:', error.message)
+  const log = (channel, status, detail = '') => logNotify({
+    userId: owner?.id || null,
+    modelId: model?.id || null,
+    channel,
+    event: 'no-edits',
+    status,
+    detail,
+  })
+  if (isTelegramConfigured() && owner?.telegramChatId && prefs.telegram.noEdits !== false) {
+    try {
+      await sendTelegramMessage(owner.telegramChatId, built.html, { replyMarkup: built.replyMarkup })
+      delivered.push('telegram')
+      log('telegram', 'sent')
+    } catch (error) {
+      console.error('Telegram no-edits notification failed:', error.message)
+      log('telegram', 'failed', error.message)
+    }
+  }
+  const webhookUrl = process.env.NOTIFY_WEBHOOK_URL
+  if (webhookUrl && prefs.webhook.noEdits !== false) {
+    try {
+      const headers = { 'Content-Type': 'application/json' }
+      if (process.env.NOTIFY_WEBHOOK_SECRET) {
+        headers['x-jewelcast-secret'] = process.env.NOTIFY_WEBHOOK_SECRET
+      }
+      const response = await fetch(webhookUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          event: 'no-edits',
+          createdAt: new Date().toISOString(),
+          model: { id: model.id, name: model.name },
+          visitorLabel: String(visitorLabel || 'Клиент').slice(0, 120),
+          url: built.modelUrl,
+          publicUrl: built.publicUrl,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (!response.ok) throw new Error(`webhook_http_${response.status}`)
+      delivered.push('webhook')
+      log('webhook', 'sent')
+    } catch (error) {
+      console.error('No-edits webhook failed:', error.message)
+      log('webhook', 'failed', error.message)
+    }
   }
   return delivered
 }

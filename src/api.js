@@ -183,18 +183,60 @@ function visitorHeaders() {
   return getVisitorHeaders()
 }
 
+function buildQueryString(params = {}) {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(params || {})) {
+    if (value !== '' && value !== undefined && value !== null && value !== false) query.set(key, String(value))
+  }
+  return query.toString()
+}
+
 export const api = {
+  request: (path, options = {}) => request(path, options),
   getConfig: () => request('/api/config'),
   me: () => request('/api/me'),
   updateProfile: (payload) => request('/api/me', { method: 'PATCH', body: payload }),
   changePassword: (payload) => request('/api/me/password', { method: 'POST', body: payload }),
+  getSessions: () => request('/api/me/sessions'),
+  revokeSession: (sessionId) => request(`/api/me/sessions/${encodePathSegment(sessionId)}`, { method: 'DELETE' }),
+  revokeOtherSessions: () => request('/api/me/sessions/revoke-others', { method: 'POST' }),
+  getSecurity: (params = {}) => {
+    const query = buildQueryString(params)
+    return request(`/api/me/security${query ? `?${query}` : ''}`)
+  },
   getTelegram: () => request('/api/me/telegram'),
   linkTelegram: () => request('/api/me/telegram/link', { method: 'POST' }),
   unlinkTelegram: () => request('/api/me/telegram/unlink', { method: 'POST' }),
   testTelegram: () => request('/api/me/telegram/test', { method: 'POST' }),
+  getNotifyLog: (params = {}) => {
+    const query = buildQueryString(typeof params === 'number' ? { limit: params } : params)
+    return request(`/api/me/notify-log${query ? `?${query}` : ''}`)
+  },
+  testNotifications: () => request('/api/me/notifications/test', { method: 'POST' }),
+  emailChangeSetup: (payload) => request('/api/me/email/change/setup', { method: 'POST', body: payload }),
+  emailChangeConfirm: (payload) =>
+    request('/api/me/email/change/confirm', {
+      method: 'POST',
+      body: typeof payload === 'string' ? { code: payload } : payload,
+    }),
   register: (payload) => request('/api/auth/register', { method: 'POST', body: payload }),
+  resendRegistration: (payload) =>
+    request('/api/auth/register/resend', {
+      method: 'POST',
+      body: typeof payload === 'string' ? { pendingToken: payload } : payload,
+    }),
   verifyRegistration: (payload) => request('/api/auth/register/verify', { method: 'POST', body: payload }),
   login: (payload) => request('/api/auth/login', { method: 'POST', body: payload }),
+  resendTwoFactor: (payload) =>
+    request('/api/auth/2fa/resend', {
+      method: 'POST',
+      body: typeof payload === 'string' ? { challengeToken: payload } : payload,
+    }),
+  resend2fa: (payload) =>
+    request('/api/auth/2fa/resend', {
+      method: 'POST',
+      body: typeof payload === 'string' ? { challengeToken: payload } : payload,
+    }),
   verifyTwoFactor: (payload) => request('/api/auth/2fa', { method: 'POST', body: payload }),
   logout: () => request('/api/auth/logout', { method: 'POST' }),
   getTwoFactorStatus: () => request('/api/me/2fa'),
@@ -205,6 +247,10 @@ export const api = {
   setupEmailTwoFactorDisable: (password) =>
     request('/api/me/2fa/email/disable/setup', { method: 'POST', body: { password } }),
   disableTwoFactor: (payload) => request('/api/me/2fa/disable', { method: 'POST', body: payload }),
+  regenerateTwoFactorCodes: (payload) =>
+    request('/api/me/2fa/recovery-codes/regenerate', { method: 'POST', body: payload }),
+  regenerate2faCodes: (payload) =>
+    request('/api/me/2fa/recovery-codes/regenerate', { method: 'POST', body: payload }),
   forgotPassword: (email) => request('/api/auth/forgot-password', { method: 'POST', body: { email } }),
   resetPassword: (payload) => request('/api/auth/reset-password', { method: 'POST', body: payload }),
   verifyEmail: (token) => request('/api/auth/verify-email', { method: 'POST', body: { token } }),
@@ -214,6 +260,14 @@ export const api = {
 
   listModels: () => request('/api/models'),
   getModel: (id) => request(`/api/models/${encodePathSegment(id)}`),
+  modelAnalytics: (id, params = {}) => {
+    const query = buildQueryString(params)
+    return request(`/api/models/${encodePathSegment(id)}/analytics${query ? `?${query}` : ''}`)
+  },
+  myAnalytics: (params = {}) => {
+    const query = buildQueryString(params)
+    return request(`/api/me/analytics${query ? `?${query}` : ''}`)
+  },
   uploadModel: (payload) => request('/api/models', { method: 'POST', body: payload }),
   presignUpload: (payload) => request('/api/uploads/presign', { method: 'POST', body: payload }),
   presignStones: (id, payload) => request(`/api/models/${encodePathSegment(id)}/stones/presign`, { method: 'POST', body: payload }),
@@ -242,26 +296,25 @@ export const api = {
 
   adminOverview: () => request('/api/admin/overview'),
   adminAnalytics: (days) => request(`/api/admin/analytics?days=${encodeURIComponent(days)}`),
+  adminDiagnostics: () => request('/api/admin/diagnostics'),
+  adminTestEmail: () => request('/api/admin/diagnostics/test-email', { method: 'POST' }),
+  adminMaintenancePurge: () => request('/api/admin/maintenance/purge', { method: 'POST' }),
   adminUsers: (params = {}) => {
-    const query = new URLSearchParams()
-    for (const [key, value] of Object.entries(params)) {
-      if (value !== '' && value !== undefined && value !== null) query.set(key, String(value))
-    }
-    return request(`/api/admin/users?${query.toString()}`)
+    const query = buildQueryString(params)
+    return request(`/api/admin/users${query ? `?${query}` : ''}`)
   },
+  adminBulkUsers: (payload) => request('/api/admin/users/bulk', { method: 'POST', body: payload }),
   adminModels: (params = {}) => {
-    const query = new URLSearchParams()
-    for (const [key, value] of Object.entries(params)) {
-      if (value !== '' && value !== undefined && value !== null && value !== false) query.set(key, String(value))
-    }
-    return request(`/api/admin/models?${query.toString()}`)
+    const query = buildQueryString(params)
+    return request(`/api/admin/models${query ? `?${query}` : ''}`)
   },
   adminAudit: (params = {}) => {
-    const query = new URLSearchParams()
-    for (const [key, value] of Object.entries(params)) {
-      if (value !== '' && value !== undefined && value !== null) query.set(key, String(value))
-    }
-    return request(`/api/admin/audit?${query.toString()}`)
+    const query = buildQueryString(params)
+    return request(`/api/admin/audit${query ? `?${query}` : ''}`)
+  },
+  adminAuditExport: (params = {}) => {
+    const query = buildQueryString(params)
+    return request(`/api/admin/audit/export${query ? `?${query}` : ''}`, { raw: true })
   },
   adminBlockUser: (userId, payload) => request(`/api/admin/users/${encodePathSegment(userId)}/block`, { method: 'POST', body: payload }),
   adminRevokeSessions: (userId) => request(`/api/admin/users/${encodePathSegment(userId)}/revoke-sessions`, { method: 'POST' }),

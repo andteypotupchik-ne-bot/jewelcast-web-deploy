@@ -1,0 +1,35 @@
+{
+  "id": "/",
+  "name": "JewelCast — украшение по одной ссылке",
+  "short_name": "JewelCast",
+  "description": "3D-модель украшения в металле по ссылке: просмотр, правки, STL и техкарта с учётом усадки.",
+  "lang": "ru",
+  "dir": "ltr",
+  "start_url": "/#/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0E0E11",
+  "theme_color": "#0E0E11",
+  "categories": ["graphics", "productivity", "business"],
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { db, save, isDemoUser, envAdminEmails, DEMO_USER_ID, DEMO_USER_EMAIL } from './db.js'
+import { db, save, isDemoUser, envAdminEmails, DEMO_USER_ID, DEMO_USER_EMAIL, migrateDbDefaults, defaultNotifyPrefs, emptyModelMetrics } from './db.js'
 import { saveUploadFile } from './files.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -41,6 +41,9 @@ function ensureDemoUser() {
       portfolioLink: '',
       portfolioLinks: [],
       portfolioWorks: [],
+      portfolioCoverWorkId: null,
+      notifyPrefs: { ...defaultNotifyPrefs(), email: { ...defaultNotifyPrefs().email, comments: false } },
+      securityLog: [],
       ...access,
       emailVerified: true,
       notifyEmail: false,
@@ -56,6 +59,9 @@ function ensureDemoUser() {
     user.portfolioLink = ''
     user.portfolioLinks = []
     user.portfolioWorks = []
+    user.portfolioCoverWorkId = null
+    user.notifyPrefs = { ...defaultNotifyPrefs(), email: { ...defaultNotifyPrefs().email, comments: false } }
+    user.securityLog = []
     user.notifyEmail = false
     user.emailVerified = true
     user.salt = access.salt
@@ -106,6 +112,9 @@ function newDemoModel(user, buffer) {
     stones: null,
     stonesTable: [],
     thumbnail: '/demo-thumb.png',
+    tags: [],
+    metrics: emptyModelMetrics(),
+    metricsVersion: 1,
     shareToken: DEMO_SHARE_TOKEN,
     shareRevokedAt: null,
     shareExpiresAt: null,
@@ -126,7 +135,8 @@ function newDemoModel(user, buffer) {
 // требования подтверждённого email, сохраняют доступ. Новые аккаунты с email из
 // ADMIN_EMAILS получают права только после подтверждения почты.
 export function migrateSecurityState() {
-  if (db.securityMigration?.ownerVerificationDone) return false
+  const defaultsChanged = migrateDbDefaults()
+  if (db.securityMigration?.ownerVerificationDone) return defaultsChanged
   const ownerEmails = new Set(envAdminEmails())
   for (const user of db.users) {
     if (!ownerEmails.has(String(user.email || '').trim().toLowerCase())) continue
@@ -173,6 +183,11 @@ export async function seedDemo() {
     model.parts = []
     model.stones = null
     model.stonesTable = []
+    if (!Array.isArray(model.tags)) model.tags = []
+    if (!model.metrics || typeof model.metrics !== 'object' || model.metricsVersion !== 1) {
+      model.metrics = emptyModelMetrics()
+      model.metricsVersion = 1
+    }
     if (!model.thumbnail) model.thumbnail = '/demo-thumb.png'
     model.shareToken = DEMO_SHARE_TOKEN
     model.shareRevokedAt = null

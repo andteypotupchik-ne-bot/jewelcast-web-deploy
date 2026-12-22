@@ -1,5 +1,5 @@
 import { memo, useRef, useState, useMemo, useEffect, useCallback } from 'react'
-import { Canvas, useThree, useLoader } from '@react-three/fiber'
+import { Canvas, useThree, useLoader, useFrame } from '@react-three/fiber'
 import { OrbitControls, Center, Html, GizmoHelper, GizmoViewport } from '@react-three/drei'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
@@ -175,6 +175,43 @@ function useCoarsePointer() {
     return () => query.removeEventListener?.('change', update)
   }, [])
   return coarse
+}
+
+function usePrefersReducedMotion() {
+  const [reduced, setReduced] = useState(() => (
+    typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+  ))
+  useEffect(() => {
+    const query = window.matchMedia?.('(prefers-reduced-motion: reduce)')
+    if (!query) return undefined
+    const update = () => setReduced(query.matches)
+    update()
+    query.addEventListener?.('change', update)
+    return () => query.removeEventListener?.('change', update)
+  }, [])
+  return reduced
+}
+
+// Направления камеры для пресетов ракурсов. Для вида сверху направление
+// слегка отклонено от оси Y, чтобы camera.up и lookAt не были параллельны.
+const CAMERA_DIRECTIONS = {
+  iso: [1, 0.72, 1],
+  front: [0, 0, 1],
+  side: [1, 0, 0],
+  top: [0, 1, 0.0001],
+}
+
+// Единая математика секущей плоскости для модели и тестового объекта.
+// THREE.Plane оставляет точки, где normal·p + constant >= 0.
+// Обычный режим (ось Y): normal=(0,-1,0), constant=h → остаётся y <= h.
+// Инверсия меняет знак нормали и свободного члена → остаётся y >= h.
+function createClipPlane(axis, height, inverted) {
+  const normal = new THREE.Vector3(0, -1, 0)
+  if (axis === 'x') normal.set(-1, 0, 0)
+  if (axis === 'z') normal.set(0, 0, -1)
+  const sign = inverted ? -1 : 1
+  normal.multiplyScalar(sign)
+  return new THREE.Plane(normal, sign * (Number(height) || 0))
 }
 
 function hasGeometryData(geometry) {
@@ -380,9 +417,12 @@ function WeightBadge() {
   const stonesCarats = Number.isFinite(stonesVolume) && stonesVolume > 0
     ? calculateWeight(stonesVolume, DIAMOND_DENSITY) * CARATS_PER_GRAM
     : null
+  const badgeLabel = `Вес металла: ${metalWeight != null ? `${metalWeight.toFixed(2)} г` : 'нет данных'}. Вставки: ${stonesCarats != null ? `≈ ${stonesCarats.toFixed(2)} ct` : 'нет данных'}. Вес металла — по выбранному сплаву, вставки — оценка по объёму STL камней (плотность алмаза 3,52 г/см³, 1 г = 5 ct), не входят в вес металла и техкарту.`
 
   return (
     <div
+      role="group"
+      aria-label={badgeLabel}
       className="brand-glass pointer-events-none absolute z-10 rounded-xl border border-border bg-panel/95 px-2.5 py-1.5 shadow-xl"
       style={{
         top: 'max(4px, env(safe-area-inset-top, 0px))',
@@ -417,6 +457,42 @@ function RenderSettings({ coarse }) {
       gl.transmissionResolutionScale = previous
     }
   }, [gl, coarse])
+  return null
+}
+
+function AutoRotateController() {
+  const controls = useThree((s) => s.controls)
+  const invalidate = useThree((s) => s.invalidate)
+  const autoRotate = useStore((s) => s.autoRotate)
+  const setAutoRotate = useStore((s) => s.setAutoRotate)
+  const reducedMotion = usePrefersReducedMotion()
+
+  useEffect(() => {
+    if (!autoRotate || !controls) return undefined
+    if (reducedMotion) {
+      setAutoRotate(false)
+      return undefined
+    }
+    controls.autoRotate = true
+    controls.autoRotateSpeed = 1.2
+    invalidate()
+    const stopTimer = window.setTimeout(() => setAutoRotate(false), 30_000)
+    const stop = () => setAutoRotate(false)
+    controls.addEventListener?.('start', stop)
+    return () => {
+      window.clearTimeout(stopTimer)
+      controls.removeEventListener?.('start', stop)
+      controls.autoRotate = false
+      invalidate()
+    }
+  }, [autoRotate, controls, reducedMotion, setAutoRotate, invalidate])
+
+  // При frameloop="demand" кадры не идут сами по себе: пока автоповорот включён,
+  // запрашиваем следующий кадр на каждом кадре, чтобы OrbitControls вращал модель.
+  useFrame(() => {
+    if (!autoRotate || !controls?.autoRotate) return
+    invalidate()
+  })
   return null
 }
 
@@ -466,6 +542,8 @@ function Viewport({
   const clippingEnabled = useStore((s) => s.clippingEnabled)
   const clippingHeight = useStore((s) => s.clippingHeight)
   const clippingAxis = useStore((s) => s.clippingAxis)
+  const clippingInverted = useStore((s) => s.clippingInverted)
+  const resetCamera = useStore((s) => s.resetCamera)
   const modelStats = useStore((s) => s.modelStats)
   const modelGeometryState = useSTLGeometry(modelUrl)
   const stonesGeometryState = useSTLGeometry(stonesUrl)
@@ -486,12 +564,28 @@ function Viewport({
   }, [])
   const exportErrorHandler = onExportError || onError
 
+  const handleDoubleClick = (event) => {
+    if (activeTool !== 'select') return
+    const target = event.target
+    if (target && typeof target.closest === 'function' && target.closest('button, a, input, textarea, select, [role="dialog"], [role="menu"]')) return
+    resetCamera()
+  }
+
   return (
     <div
       data-tour={tourId || undefined}
+      role="region"
+      aria-label="3D-просмотр модели"
       className="flex-1 bg-bg relative min-h-0"
       onPointerDown={onUserInteract || undefined}
+      onDoubleClick={handleDoubleClick}
     >
+      <p className="sr-only">
+        Интерактивная 3D-модель изделия. Вращайте её мышью или одним пальцем, приближайте колесом или
+        щипком. Двойной клик по области просмотра сбрасывает камеру. Горячие клавиши: R — сбросить
+        камеру, M — линейка, C — правка, S — сечение, V — сменить режим, 1–3 — solid, сетка, x-ray,
+        F — полноэкранный режим.
+      </p>
       {modelStats && <WeightBadge />}
 
       <ViewportBoundary onRetry={restartCanvas}>
@@ -532,6 +626,7 @@ function Viewport({
                   clippingEnabled={clippingEnabled}
                   clippingHeight={clippingHeight}
                   clippingAxis={clippingAxis}
+                  clippingInverted={clippingInverted}
                   annotations={annotations}
                   onAnnotationClick={onAnnotationClick}
                   onSelectAnnotation={onSelectAnnotation}
@@ -545,6 +640,7 @@ function Viewport({
                 clippingEnabled={clippingEnabled}
                 clippingHeight={clippingHeight}
                 clippingAxis={clippingAxis}
+                clippingInverted={clippingInverted}
                 coarse={coarse}
               />
             ) : null}
@@ -555,6 +651,7 @@ function Viewport({
           ))}
 
           <OrbitControls makeDefault />
+          <AutoRotateController />
           <gridHelper args={[200, 40, '#2A2A33', '#1C1C22']} position={[0, -20, 0]} />
 
           <GizmoHelper alignment="top-right" margin={[80, 118]}>
@@ -630,6 +727,9 @@ function useFitCamera(radius) {
   const { camera, controls, size } = useThree()
   const invalidate = useThree((s) => s.invalidate)
   const resetTrigger = useStore((s) => s.cameraResetTrigger)
+  const viewTrigger = useStore((s) => s.cameraViewTrigger)
+  const cameraView = useStore((s) => s.cameraView)
+  const lastViewTriggerRef = useRef(0)
   // Размер храним в ref: при ресайзе окна или открытии экранной клавиатуры
   // камера не должна сбрасывать выбранный пользователем ракурс.
   const sizeRef = useRef(size)
@@ -644,23 +744,29 @@ function useFitCamera(radius) {
     return camera.aspect || 1
   }, [camera])
 
+  const computeFitDistance = useCallback((aspect) => {
+    const safeRadius = Math.max(radius || 10, 0.5)
+    const verticalFov = (camera.fov * Math.PI) / 180
+    const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * aspect)
+    const limitingFov = Math.max(0.0001, Math.min(verticalFov, horizontalFov))
+    return { safeRadius, distance: (safeRadius / Math.sin(limitingFov / 2)) * 1.08 }
+  }, [camera, radius])
+
+  const resetDamping = useCallback(() => {
+    if (!controls?.enableDamping) return
+    controls.enableDamping = false
+    controls.update()
+    controls.enableDamping = true
+  }, [controls])
+
   const fit = useCallback(({ preserveView = false, minDistanceOnly = false } = {}) => {
     if (!controls) return
     const aspect = computeAspect()
     aspectRef.current = aspect
     // Сбрасываем остаточную инерцию damping и накопленный zoom, иначе после
     // жеста кнопка «Сброс» возвращает камеру не точно к исходному виду.
-    const wasDamping = controls.enableDamping
-    if (wasDamping) {
-      controls.enableDamping = false
-      controls.update()
-      controls.enableDamping = true
-    }
-    const safeRadius = Math.max(radius || 10, 0.5)
-    const verticalFov = (camera.fov * Math.PI) / 180
-    const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * aspect)
-    const limitingFov = Math.max(0.0001, Math.min(verticalFov, horizontalFov))
-    const distance = (safeRadius / Math.sin(limitingFov / 2)) * 1.08
+    resetDamping()
+    const { safeRadius, distance } = computeFitDistance(aspect)
     const defaultDirection = new THREE.Vector3(1, 0.72, 1).normalize()
     if (preserveView) {
       // При смене пропорций/ориентации пересчитываем дистанцию под limitingFov,
@@ -691,15 +797,48 @@ function useFitCamera(radius) {
     camera.updateProjectionMatrix()
     controls.update()
     invalidate()
-  }, [camera, controls, radius, invalidate, computeAspect])
+  }, [camera, controls, invalidate, computeAspect, computeFitDistance, resetDamping])
+
+  const applyPreset = useCallback((view) => {
+    if (!controls) return
+    const aspect = computeAspect()
+    aspectRef.current = aspect
+    resetDamping()
+    const { safeRadius, distance } = computeFitDistance(aspect)
+    const [x, y, z] = CAMERA_DIRECTIONS[view] || CAMERA_DIRECTIONS.iso
+    const direction = new THREE.Vector3(x, y, z).normalize()
+    controls.target.set(0, 0, 0)
+    camera.position.copy(direction).multiplyScalar(distance)
+    camera.up.set(0, 1, 0)
+    if (camera.isPerspectiveCamera) camera.aspect = aspect
+    camera.near = Math.max(0.01, safeRadius / 200)
+    camera.far = Math.max(2000, safeRadius * 200)
+    camera.updateProjectionMatrix()
+    if (Number.isFinite(controls.maxDistance) && controls.maxDistance < distance * 1.05) {
+      controls.maxDistance = distance * 1.05
+    }
+    controls.update()
+    invalidate()
+  }, [camera, controls, invalidate, computeAspect, computeFitDistance, resetDamping])
 
   useEffect(() => {
     fit({ preserveView: false })
   }, [fit])
 
   useEffect(() => {
-    if (resetTrigger > 0) fit({ preserveView: false })
+    if (resetTrigger > 0) {
+      useStore.getState().setAutoRotate(false)
+      fit({ preserveView: false })
+    }
   }, [resetTrigger, fit])
+
+  useEffect(() => {
+    if (!controls) return
+    if (viewTrigger <= 0 || viewTrigger === lastViewTriggerRef.current) return
+    lastViewTriggerRef.current = viewTrigger
+    useStore.getState().setAutoRotate(false)
+    applyPreset(cameraView)
+  }, [controls, viewTrigger, cameraView, applyPreset])
 
   useEffect(() => {
     if (!controls) return
@@ -758,6 +897,7 @@ function ModelViewer({
   clippingEnabled,
   clippingHeight,
   clippingAxis,
+  clippingInverted = false,
   annotations,
   onAnnotationClick,
   onSelectAnnotation,
@@ -772,6 +912,8 @@ function ModelViewer({
   const measureStart = useStore((s) => s.measureStart)
   const setMeasureStart = useStore((s) => s.setMeasureStart)
   const addMeasurement = useStore((s) => s.addMeasurement)
+  const stonesVisible = useStore((s) => s.stonesVisible)
+  const setClipRange = useStore((s) => s.setClipRange)
 
   const isValid = hasGeometryData(geometry)
 
@@ -805,12 +947,26 @@ function ModelViewer({
   useFitCamera(modelRadius)
   useOrbitLimits(modelRadius, coarse)
 
-  const clipPlane = useMemo(() => {
-    const normal = new THREE.Vector3(0, -1, 0)
-    if (clippingAxis === 'x') normal.set(-1, 0, 0)
-    if (clippingAxis === 'z') normal.set(0, 0, -1)
-    return new THREE.Plane(normal, clippingHeight)
-  }, [clippingHeight, clippingAxis])
+  const clipPlane = useMemo(
+    () => createClipPlane(clippingAxis, clippingHeight, clippingInverted),
+    [clippingHeight, clippingAxis, clippingInverted],
+  )
+
+  // Диапазон ползунка сечения берём из габаритов центрированной геометрии
+  // по текущей оси, чтобы сечение было полезным на моделях любого размера.
+  useEffect(() => {
+    if (!centered) return
+    if (!centered.boundingBox) centered.computeBoundingBox?.()
+    const bb = centered.boundingBox
+    if (!bb) return
+    const a = Number(bb.min?.[clippingAxis])
+    const b = Number(bb.max?.[clippingAxis])
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return
+    const min = Math.min(a, b)
+    const max = Math.max(a, b)
+    if (max - min < 0.02) setClipRange({ min: min - 1, max: max + 1 })
+    else setClipRange({ min, max })
+  }, [centered, clippingAxis, setClipRange])
 
   const handleClick = (e) => {
     if (!isValid) return
@@ -861,7 +1017,7 @@ function ModelViewer({
 
   return (
     <group>
-      <group key={`model-${clippingEnabled}-${viewMode}-${clippingAxis}`}>
+      <group key={`model-${clippingEnabled}-${viewMode}-${clippingAxis}-${clippingInverted ? 'inv' : 'norm'}`}>
         <mesh geometry={centered} onClick={handleClick}>
           {mainMat}
         </mesh>
@@ -886,13 +1042,14 @@ function ModelViewer({
           viewMode={viewMode}
           clippingEnabled={clippingEnabled}
           clipPlane={clipPlane}
+          visible={stonesVisible}
           onClick={handleClick}
         />
       )}
 
       {activeTool === 'measure' && measureStart && (
         <mesh position={measureStart}>
-          <sphereGeometry args={[0.08, 16, 16]} />
+          <sphereGeometry args={[markerRadius, 16, 16]} />
           <meshBasicMaterial color="#000000" />
         </mesh>
       )}
@@ -948,7 +1105,7 @@ function ModelViewer({
   )
 }
 
-function StonesModel({ source, center, viewMode, clippingEnabled, clipPlane, onClick = null }) {
+function StonesModel({ source, center, viewMode, clippingEnabled, clipPlane, visible = true, onClick = null }) {
   const gemEnvMap = useGemEnvironmentTexture()
   const geometry = useMemo(() => {
     if (!hasGeometryData(source)) return null
@@ -989,7 +1146,9 @@ function StonesModel({ source, center, viewMode, clippingEnabled, clipPlane, onC
     return () => setStonesVolume(null)
   }, [geometry, setStonesVolume])
 
-  if (!geometry) return null
+  // Камни могут быть скрыты пользователем: объём всё равно считаем, чтобы
+  // бейдж веса и панель информации показывали оценку карат.
+  if (!geometry || !visible) return null
   const clipProps = clippingEnabled ? { clippingPlanes: [clipPlane], clipShadows: true } : {}
   const edgeClipProps = clippingEnabled ? { clippingPlanes: [clipPlane] } : {}
 
@@ -1113,15 +1272,14 @@ function MeasurementLine({ start, end }) {
   )
 }
 
-function TestObject({ viewMode, clippingEnabled, clippingHeight, clippingAxis, coarse = false }) {
+function TestObject({ viewMode, clippingEnabled, clippingHeight, clippingAxis, clippingInverted = false, coarse = false }) {
   const geometry = useLoader(STLLoader, '/test-model.stl')
+  const setClipRange = useStore((s) => s.setClipRange)
 
-  const clipPlane = useMemo(() => {
-    const normal = new THREE.Vector3(0, -1, 0)
-    if (clippingAxis === 'x') normal.set(-1, 0, 0)
-    if (clippingAxis === 'z') normal.set(0, 0, -1)
-    return new THREE.Plane(normal, clippingHeight)
-  }, [clippingHeight, clippingAxis])
+  const clipPlane = useMemo(
+    () => createClipPlane(clippingAxis, clippingHeight, clippingInverted),
+    [clippingHeight, clippingAxis, clippingInverted],
+  )
 
   const centered = useMemo(() => {
     const g = geometry.clone()
@@ -1130,10 +1288,25 @@ function TestObject({ viewMode, clippingEnabled, clippingHeight, clippingAxis, c
     g.translate(-(bb.min.x + bb.max.x) / 2, -(bb.min.y + bb.max.y) / 2, -(bb.min.z + bb.max.z) / 2)
     g.scale(0.5, 0.5, 0.5)
     g.computeVertexNormals()
+    g.computeBoundingBox()
+    g.computeBoundingSphere()
     return g
   }, [geometry])
 
   useEffect(() => () => centered.dispose(), [centered])
+
+  useEffect(() => {
+    if (!centered.boundingBox) centered.computeBoundingBox?.()
+    const bb = centered.boundingBox
+    if (!bb) return
+    const a = Number(bb.min?.[clippingAxis])
+    const b = Number(bb.max?.[clippingAxis])
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return
+    const min = Math.min(a, b)
+    const max = Math.max(a, b)
+    if (max - min < 0.02) setClipRange({ min: min - 1, max: max + 1 })
+    else setClipRange({ min, max })
+  }, [centered, clippingAxis, setClipRange])
 
   const testRadius = useMemo(() => {
     centered.computeBoundingSphere()
@@ -1153,7 +1326,7 @@ function TestObject({ viewMode, clippingEnabled, clippingHeight, clippingAxis, c
   })()
 
   return (
-    <group key={`test-${clippingEnabled}-${viewMode}-${clippingAxis}`}>
+    <group key={`test-${clippingEnabled}-${viewMode}-${clippingAxis}-${clippingInverted ? 'inv' : 'norm'}`}>
       <mesh geometry={centered}>{material}</mesh>
       {clippingEnabled && viewMode !== 'wireframe' && (
         <mesh geometry={centered}>

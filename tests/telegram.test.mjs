@@ -25,10 +25,10 @@ test('comment notification escapes user content and adds model buttons', () => {
   assert.ok(built.html.includes('&lt;b&gt;сделай&lt;/b&gt; &amp; проверь'))
   assert.ok(!built.html.includes('<script>'))
   assert.equal(built.modelUrl, 'https://example.com/#/model/model-1')
-  assert.equal(built.publicUrl, 'https://example.com/#/v/tok123')
+  assert.equal(built.publicUrl, 'https://example.com/v/tok123')
   const flat = JSON.stringify(built.replyMarkup)
   assert.ok(flat.includes('https://example.com/#/model/model-1'))
-  assert.ok(flat.includes('https://example.com/#/v/tok123'))
+  assert.ok(flat.includes('https://example.com/v/tok123'))
 })
 
 test('comment notification handles empty text and revoked links', () => {
@@ -40,7 +40,7 @@ test('comment notification handles empty text and revoked links', () => {
   })
   assert.ok(built.html.includes('Без текста'))
   assert.equal(built.publicUrl, null)
-  assert.ok(!JSON.stringify(built.replyMarkup).includes('#/v/'))
+  assert.ok(!JSON.stringify(built.replyMarkup).includes('/v/'))
 })
 
 test('comment notification truncates long text', () => {
@@ -94,7 +94,7 @@ test('no-edits notification escapes content and adds buttons', () => {
   assert.ok(!built.html.includes('<script>'))
   const flat = JSON.stringify(built.replyMarkup)
   assert.ok(flat.includes('https://example.com/#/model/model-9'))
-  assert.ok(flat.includes('https://example.com/#/v/tok9'))
+  assert.ok(flat.includes('https://example.com/v/tok9'))
 })
 
 test('comment notification compacts overlong escaped text before Telegram limit', () => {

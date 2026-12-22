@@ -2,9 +2,17 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import Modal from './ui/Modal'
 import ConfirmDialog from './ui/ConfirmDialog'
+import { Badge } from './ui/Bits'
 import { useAuth } from '../AuthContext'
-import { api } from '../api'
-import { CopyIcon, CheckIcon, LinkIcon, ChevronDownIcon } from './ui/icons'
+import { api, formatDate } from '../api'
+import { CopyIcon, CheckIcon, LinkIcon, ChevronDownIcon, DownloadIcon, EyeIcon } from './ui/icons'
+
+const EXPIRY_PRESETS = [
+  { label: '1 день', days: 1 },
+  { label: '7 дней', days: 7 },
+  { label: '30 дней', days: 30 },
+  { label: 'Бессрочно', days: null },
+]
 
 function toLocalInput(value) {
   if (!value) return ''
@@ -14,17 +22,90 @@ function toLocalInput(value) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
+function formatNumber(value) {
+  return Number(value || 0).toLocaleString('ru-RU')
+}
+
+function formatExpiryForText(value) {
+  if (!value) return ''
+  const date = new Date(value)
+  if (!Number.isFinite(date.getTime())) return ''
+  return date.toLocaleString('ru-RU', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+function linkStatusOf({ token, shareFinishedAt, shareRevokedAt, shareExpiresAt, shareAlive }) {
+  if (!token) return 'none'
+  if (shareFinishedAt) return 'finished'
+  if (shareRevokedAt) return 'revoked'
+  if (shareExpiresAt) {
+    const expiresAt = new Date(shareExpiresAt).getTime()
+    if (Number.isFinite(expiresAt) && expiresAt < Date.now()) return 'expired'
+  }
+  if (shareAlive === false) return 'expired'
+  return 'active'
+}
+
+function linkStatusPresentation(status) {
+  if (status === 'active') {
+    return { label: 'Ссылка активна', badge: 'активна', tone: 'success', dot: 'bg-emerald-400' }
+  }
+  if (status === 'finished') {
+    return { label: 'Клиент завершил — нужна новая ссылка', badge: 'ссылка закрыта', tone: 'gold', dot: 'bg-amber-400' }
+  }
+  if (status === 'revoked') {
+    return { label: 'Ссылка отозвана', badge: 'отозвана', tone: 'danger', dot: 'bg-rose-400' }
+  }
+  if (status === 'expired') {
+    return { label: 'Срок ссылки истёк', badge: 'срок истёк', tone: 'gold', dot: 'bg-amber-400' }
+  }
+  return { label: 'Ссылка не создана', badge: 'не создана', tone: 'default', dot: 'bg-border' }
+}
+
 function describeRequestError(error, fallback) {
   const message = typeof error?.message === 'string' ? error.message.trim() : ''
   const status = Number(error?.status)
   const hasServerMessage = message && message !== 'Что-то пошло не так' && message !== 'Ошибка запроса'
   if (status === 403) return hasServerMessage ? message : 'Недостаточно прав для этого действия'
+  if (status === 409) return hasServerMessage ? message : 'Действие сейчас недоступно — попробуйте позже'
+  if (status === 413) return hasServerMessage ? message : 'Недостаточно места в хранилище'
   if (status === 429) return hasServerMessage ? message : 'Слишком много запросов. Попробуйте позже.'
-  if (status === 401) return hasServerMessage ? message : 'Сессия истекла — войдите заново'
+  if (status === 401) return 'Сессия истекла — войдите заново'
   if (!status && (error instanceof TypeError || /failed to fetch|networkerror|network request failed|load failed/i.test(message))) {
     return 'Нет связи с сервером. Проверьте подключение и попробуйте ещё раз.'
   }
   return message || fallback
+}
+
+async function copyTextToClipboard(text) {
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    let input = null
+    try {
+      input = document.createElement('textarea')
+      input.value = text
+      input.setAttribute('readonly', '')
+      input.style.position = 'fixed'
+      input.style.top = '-1000px'
+      input.style.opacity = '0'
+      document.body.appendChild(input)
+      input.select()
+      input.setSelectionRange?.(0, text.length)
+      return document.execCommand('copy') === true
+    } catch {
+      return false
+    } finally {
+      if (input) input.remove()
+    }
+  }
 }
 
 export default function ShareModal({
@@ -36,6 +117,11 @@ export default function ShareModal({
   shareExpiresAt,
   shareHasPassword,
   shareDownloadsDisabled = true,
+  shareFinishedAt,
+  shareRevokedAt,
+  shareAlive,
+  counts,
+  lastClientAt,
   readOnly = false,
   onShareSettings,
   onRevoke,
@@ -43,6 +129,8 @@ export default function ShareModal({
   const { user } = useAuth()
   const [copied, setCopied] = useState(false)
   const [copyError, setCopyError] = useState('')
+  const [copiedText, setCopiedText] = useState(false)
+  const [copyTextError, setCopyTextError] = useState('')
   const [revokeArmed, setRevokeArmed] = useState(false)
   const [revoking, setRevoking] = useState(false)
   const [revokeError, setRevokeError] = useState('')
@@ -61,19 +149,35 @@ export default function ShareModal({
   const sessionRef = useRef(0)
   const initialSettingsRef = useRef({ expiresAt: '', downloadsDisabled: true })
   const copyTimerRef = useRef(null)
+  const copyTextTimerRef = useRef(null)
   const revokeTimerRef = useRef(null)
   const savingRef = useRef(false)
   const revokingRef = useRef(false)
 
+  const origin = typeof window !== 'undefined' ? window.location.origin : ''
   const link = useMemo(() => {
     if (!token) return ''
-    return `${window.location.origin}/#/v/${token}`
-  }, [token])
+    return `${origin}/v/${encodeURIComponent(token)}`
+  }, [origin, token])
+  const previewLink = useMemo(() => {
+    if (!token) return ''
+    return `${origin}/#/v/${encodeURIComponent(token)}?preview=1`
+  }, [origin, token])
+  const status = linkStatusOf({ token, shareFinishedAt, shareRevokedAt, shareExpiresAt, shareAlive })
+  const statusMeta = linkStatusPresentation(status)
+  const hasPassword = Boolean(shareHasPassword) && !removePassword
 
   const clearCopyTimer = () => {
     if (copyTimerRef.current) {
       clearTimeout(copyTimerRef.current)
       copyTimerRef.current = null
+    }
+  }
+
+  const clearCopyTextTimer = () => {
+    if (copyTextTimerRef.current) {
+      clearTimeout(copyTextTimerRef.current)
+      copyTextTimerRef.current = null
     }
   }
 
@@ -89,6 +193,7 @@ export default function ShareModal({
     return () => {
       aliveRef.current = false
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      if (copyTextTimerRef.current) clearTimeout(copyTextTimerRef.current)
       if (revokeTimerRef.current) clearTimeout(revokeTimerRef.current)
     }
   }, [])
@@ -106,9 +211,12 @@ export default function ShareModal({
     savingRef.current = false
     revokingRef.current = false
     clearCopyTimer()
+    clearCopyTextTimer()
     clearRevokeTimer()
     setCopied(false)
     setCopyError('')
+    setCopiedText(false)
+    setCopyTextError('')
     setRevokeArmed(false)
     setRevoking(false)
     setRevokeError('')
@@ -128,7 +236,9 @@ export default function ShareModal({
       downloadsDisabled: Boolean(downloadsDefault),
     }
     setMinExpiresAt(toLocalInput(new Date()))
-    setSettingsOpen(Boolean(shareExpiresAt || shareHasPassword || downloadsDefault))
+    // Настройки раскрываем только если у ссылки уже есть явные ограничения;
+    // запрет скачивания по умолчанию сам по себе не должен разворачивать аккордеон.
+    setSettingsOpen(Boolean(shareExpiresAt || shareHasPassword))
     // Обновляем поля только при открытии окна, чтобы не сбрасывать введённые значения
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
@@ -163,37 +273,96 @@ export default function ShareModal({
     }, 2200)
   }
 
+  const markCopiedText = () => {
+    if (!aliveRef.current) return
+    setCopiedText(true)
+    setCopyTextError('')
+    clearCopyTextTimer()
+    copyTextTimerRef.current = setTimeout(() => {
+      copyTextTimerRef.current = null
+      if (aliveRef.current) setCopiedText(false)
+    }, 2200)
+  }
+
   const copy = async () => {
     if (!link) {
       setCopyError('Ссылка ещё не создана')
       return
     }
-    try {
-      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
-      await navigator.clipboard.writeText(link)
-      markCopied()
+    const ok = await copyTextToClipboard(link)
+    if (ok) markCopied()
+    else if (aliveRef.current) setCopyError('Не удалось скопировать ссылку — выделите её и скопируйте вручную')
+  }
+
+  const clientText = useMemo(() => {
+    if (!link) return ''
+    const parts = [
+      modelName
+        ? `Здравствуйте! Отправляю модель «${modelName}» в JewelCast.`
+        : 'Здравствуйте! Отправляю модель в JewelCast.',
+      `Ссылка: ${link}`,
+    ]
+    const expiryLabel = formatExpiryForText(expiresAt)
+    if (expiryLabel) parts.push(`Ссылка действует до ${expiryLabel}.`)
+    if (hasPassword || password.trim()) parts.push('Для открытия понадобится пароль — пришлю его отдельным сообщением.')
+    if (downloadsDisabled) parts.push('Скачивание по ссылке отключено: модель можно смотреть в 3D и оставлять правки.')
+    return parts.join(' ')
+  }, [link, modelName, expiresAt, hasPassword, password, downloadsDisabled])
+
+  const nativeShareText = useMemo(() => {
+    if (!link) return ''
+    const parts = [
+      modelName
+        ? `Здравствуйте! Отправляю модель «${modelName}» в JewelCast.`
+        : 'Здравствуйте! Отправляю модель в JewelCast.',
+    ]
+    const expiryLabel = formatExpiryForText(expiresAt)
+    if (expiryLabel) parts.push(`Ссылка действует до ${expiryLabel}.`)
+    if (hasPassword || password.trim()) parts.push('Для открытия понадобится пароль — пришлю его отдельным сообщением.')
+    if (downloadsDisabled) parts.push('Скачивание по ссылке отключено: модель можно смотреть в 3D и оставлять правки.')
+    return parts.join(' ')
+  }, [link, modelName, expiresAt, hasPassword, password, downloadsDisabled])
+
+  const copyClientText = async () => {
+    if (!clientText) {
+      setCopyTextError('Ссылка ещё не создана')
       return
-    } catch {
-      let input = null
-      try {
-        input = document.createElement('input')
-        input.value = link
-        input.setAttribute('readonly', '')
-        input.style.position = 'fixed'
-        input.style.top = '-1000px'
-        input.style.opacity = '0'
-        document.body.appendChild(input)
-        input.select()
-        input.setSelectionRange?.(0, link.length)
-        const ok = document.execCommand('copy')
-        if (!ok) throw new Error('copy failed')
-        markCopied()
-      } catch {
-        if (aliveRef.current) setCopyError('Не удалось скопировать ссылку — выделите её и скопируйте вручную')
-      } finally {
-        if (input) input.remove()
-      }
     }
+    const ok = await copyTextToClipboard(clientText)
+    if (ok) markCopiedText()
+    else if (aliveRef.current) setCopyTextError('Не удалось скопировать текст — выделите ссылку и скопируйте вручную')
+  }
+
+  const canNativeShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function'
+
+  const nativeShare = async () => {
+    if (!link) {
+      setCopyError('Ссылка ещё не создана')
+      return
+    }
+    if (!canNativeShare) {
+      await copyClientText()
+      return
+    }
+    try {
+      await navigator.share({ title: 'Jewelcast', text: nativeShareText, url: link })
+    } catch (err) {
+      if (err?.name === 'AbortError') return
+      await copyClientText()
+    }
+  }
+
+  const applyExpiryPreset = (days) => {
+    if (savingRef.current) return
+    if (days == null) {
+      setExpiresAt('')
+    } else {
+      const date = new Date(Date.now() + days * 24 * 60 * 60 * 1000)
+      date.setSeconds(0, 0)
+      setExpiresAt(toLocalInput(date))
+    }
+    setSettingsMessage('')
+    setSettingsError('')
   }
 
   const saveSettings = async () => {
@@ -322,13 +491,27 @@ export default function ShareModal({
 
   const shareText = encodeURIComponent(modelName ? `Модель «${modelName}» в JewelCast` : 'Модель в JewelCast')
   const encodedLink = encodeURIComponent(link)
-  const hasPassword = Boolean(shareHasPassword) && !removePassword
   const shareDisabled = !link
   const passwordLabel = shareHasPassword
     ? (removePassword
       ? (password ? '(новый пароль)' : '(будет снят)')
       : '(установлен)')
     : '(необязательно)'
+  const qrFileName = `jewelcast-${String(token || 'qr').replace(/[^a-zA-Z0-9_-]+/g, '').slice(0, 40) || 'qr'}.png`
+  const viewsValue = Number(counts?.views)
+  const hasViews = Boolean(counts) && Number.isFinite(viewsValue)
+  const lastOpenedAt = lastClientAt && Number.isFinite(new Date(lastClientAt).getTime()) ? lastClientAt : null
+  const lastOpenedLabel = lastOpenedAt
+    ? `последнее открытие ${formatDate(lastOpenedAt)}`
+    : lastClientAt === true
+      ? 'ссылку открывали'
+      : 'ссылку ещё не открывали'
+  const extraCounts = []
+  if (counts && typeof counts === 'object') {
+    if (Number.isFinite(Number(counts.downloads))) extraCounts.push(`Скачиваний ${formatNumber(counts.downloads)}`)
+    if (Number.isFinite(Number(counts.comments))) extraCounts.push(`Правок ${formatNumber(counts.comments)}`)
+    if (Number.isFinite(Number(counts.visitors))) extraCounts.push(`Гостей ${formatNumber(counts.visitors)}`)
+  }
 
   return (
     <>
@@ -380,12 +563,50 @@ export default function ShareModal({
         </div>
         {copyError && <div role="alert" className="text-[11px] text-danger">{copyError}</div>}
 
-        <div className="flex items-center gap-4">
-          <div className="w-28 h-28 rounded-xl bg-white p-1.5 shrink-0 flex items-center justify-center">
-            {qr ? (
-              <img src={qr} alt="QR-код ссылки" className="w-full h-full object-contain" />
-            ) : (
-              <span className="text-[10px] text-black/50">QR-код</span>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+          <Badge tone={statusMeta.tone}>{statusMeta.badge}</Badge>
+          <span className="inline-flex items-center gap-1.5 text-[11px] text-muted">
+            <span className={`w-1.5 h-1.5 rounded-full ${statusMeta.dot}`} />
+            {statusMeta.label}
+          </span>
+        </div>
+
+        {(hasViews || counts || lastClientAt) && (
+          <div className="rounded-xl border border-border bg-bg/40 px-3 py-2.5 space-y-1 text-[11px] text-muted">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              {hasViews && (
+                <>
+                  <span className="text-silver">Просмотров {formatNumber(viewsValue)}</span>
+                  <span aria-hidden="true">·</span>
+                </>
+              )}
+              <span>{lastOpenedLabel}</span>
+            </div>
+            {extraCounts.length > 0 && (
+              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px]">
+                {extraCounts.map((text) => <span key={text}>{text}</span>)}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+          <div className="shrink-0 space-y-2">
+            <div className="w-28 h-28 rounded-xl bg-white p-1.5 flex items-center justify-center">
+              {qr ? (
+                <img src={qr} alt="QR-код ссылки" className="w-full h-full object-contain" />
+              ) : (
+                <span className="text-[10px] text-black/50">QR-код</span>
+              )}
+            </div>
+            {qr && (
+              <a
+                href={qr}
+                download={qrFileName}
+                className="w-28 h-11 desktop:h-8 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center justify-center gap-1.5"
+              >
+                <DownloadIcon className="w-3.5 h-3.5" /> Скачать QR
+              </a>
             )}
           </div>
           <div className="min-w-0 flex-1 space-y-2">
@@ -423,9 +644,41 @@ export default function ShareModal({
               >
                 <LinkIcon className="w-3.5 h-3.5" /> WhatsApp
               </a>
+              {canNativeShare && (
+                <button
+                  type="button"
+                  onClick={nativeShare}
+                  disabled={!link}
+                  className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-1.5"
+                >
+                  <LinkIcon className="w-3.5 h-3.5" /> Поделиться…
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={copyClientText}
+                disabled={!link}
+                className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-1.5"
+              >
+                {copiedText ? <CheckIcon className="w-3.5 h-3.5" /> : <CopyIcon className="w-3.5 h-3.5" />}
+                {copiedText ? 'Текст скопирован' : 'Скопировать текст для клиента'}
+              </button>
+              {previewLink && status === 'active' && (
+                <a
+                  href={previewLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(event) => event.stopPropagation()}
+                  className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-sky-400/40 text-xs desktop:text-[11px] text-sky-200 hover:bg-sky-400/10 transition inline-flex items-center gap-1.5"
+                >
+                  <EyeIcon className="w-3.5 h-3.5" /> Открыть как клиент
+                </a>
+              )}
             </div>
+            {copyTextError && <div role="alert" className="text-[11px] text-danger">{copyTextError}</div>}
             <div className="text-[10px] text-muted leading-relaxed">
-              Наведите камеру телефона или отправьте ссылку в мессенджер.
+              Наведите камеру телефона или отправьте ссылку в мессенджер. «Открыть как клиент» покажет модель
+              глазами клиента без отправки ссылки.
             </div>
           </div>
         </div>
@@ -447,21 +700,36 @@ export default function ShareModal({
             {settingsOpen && (
               <div className="space-y-3">
             <div className="grid sm:grid-cols-2 gap-3">
-              <label className="block">
-                <span className="block text-[11px] text-muted mb-1">Действует до</span>
-                <input
-                  type="datetime-local"
-                  value={expiresAt}
-                  min={minExpiresAt}
-                  onChange={(event) => {
-                    setExpiresAt(event.target.value)
-                    setSettingsMessage('')
-                    setSettingsError('')
-                  }}
-                  className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-2.5 text-base desktop:text-xs text-silver outline-none focus:border-silver/60"
-                />
+              <div>
+                <label className="block">
+                  <span className="block text-[11px] text-muted mb-1">Действует до</span>
+                  <input
+                    type="datetime-local"
+                    value={expiresAt}
+                    min={minExpiresAt}
+                    onChange={(event) => {
+                      setExpiresAt(event.target.value)
+                      setSettingsMessage('')
+                      setSettingsError('')
+                    }}
+                    className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-2.5 text-base desktop:text-xs text-silver outline-none focus:border-silver/60"
+                  />
+                </label>
+                <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Быстрый срок действия ссылки">
+                  {EXPIRY_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => applyExpiryPreset(preset.days)}
+                      disabled={savingSettings}
+                      className="h-11 desktop:h-8 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 hover:bg-panelLight transition disabled:opacity-40"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
                 <span className="block text-[10px] text-muted mt-1">Местное время. Пустое поле — бессрочно.</span>
-              </label>
+              </div>
               <label className="block">
                 <span className="block text-[11px] text-muted mb-1">
                   Пароль {passwordLabel}
@@ -506,8 +774,8 @@ export default function ShareModal({
               <button
                 type="button"
                 onClick={saveSettings}
-                disabled={savingSettings}
-                className="h-11 desktop:h-9 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-50"
+                disabled={savingSettings || !dirty}
+                className="h-11 desktop:h-9 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40"
               >
                 {savingSettings ? 'Сохраняем…' : 'Сохранить настройки'}
               </button>
@@ -545,7 +813,7 @@ export default function ShareModal({
             <div className="text-[11px] text-muted leading-relaxed">
               {removePassword
                 ? 'Нажмите «Сохранить настройки», чтобы снять пароль. Если ввести новый пароль (минимум 8 символов), он заменит действующий.'
-                : 'Если оставить поле пароля пустым, действующий пароль не изменится. Новый пароль — минимум 8 символов, максимум 100. Срок жизни можно снять, очистив дату.'}
+                : 'Если оставить поле пароля пустым, действующий пароль не изменится. Новый пароль — минимум 8 символов, максимум 100. Срок жизни можно снять, очистив дату или выбрав «Бессрочно».'}
             </div>
               </div>
             )}
@@ -574,7 +842,7 @@ export default function ShareModal({
         <div className="flex items-center justify-between text-[11px] text-muted border-t border-border pt-3">
           <span>Открывать без входа</span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+            <span className={`w-1.5 h-1.5 rounded-full ${status === 'active' ? 'bg-emerald-400' : 'bg-amber-400'}`} />
             {user ? `Дизайнер: ${user.name}` : 'Публичная ссылка'}
           </span>
         </div>

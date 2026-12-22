@@ -15,12 +15,40 @@ const bullets = [
   'Портфолио дизайнера: авторские рендеры и фото работ с водяным знаком JewelCast, а не 3D-модели',
 ]
 
+const RESEND_COOLDOWN_SEC = 60
+const DEFAULT_CODE_TTL_SEC = 600
+
+function sanitizeReason(value) {
+  if (typeof value !== 'string') return ''
+  let clean = ''
+  for (const char of value) {
+    const code = char.charCodeAt(0)
+    clean += code < 32 || code === 127 ? ' ' : char
+  }
+  return clean.replace(/\s+/g, ' ').trim().slice(0, 300)
+}
+
 function friendlyError(error, fallback) {
   const message = typeof error?.message === 'string' ? error.message.trim() : ''
   if (!error?.status && (error?.name === 'TypeError' || /failed to fetch|networkerror|network request failed|load failed/i.test(message))) {
     return 'Нет связи с сервером. Проверьте подключение и попробуйте ещё раз.'
   }
+  const reason = sanitizeReason(error?.data?.reason)
+  if (error?.data?.error === 'account_blocked') {
+    if (reason) return `Аккаунт заблокирован. Причина: ${reason}`
+    return message || 'Аккаунт заблокирован. Обратитесь в поддержку.'
+  }
+  if (reason && !message) return `${fallback || 'Не получилось.'} Причина: ${reason}`
   return message || fallback
+}
+
+function blockedInfo(err) {
+  const reason = sanitizeReason(err?.data?.reason)
+  const rawMessage = typeof err?.message === 'string' ? err.message.trim() : ''
+  return {
+    reason,
+    message: rawMessage && !reason ? rawMessage : (rawMessage || 'Аккаунт заблокирован. Войдите позже или обратитесь в поддержку.'),
+  }
 }
 
 function fieldForError(code) {
@@ -30,8 +58,28 @@ function fieldForError(code) {
   return 'form'
 }
 
+function formatCountdown(totalSeconds) {
+  const safe = Math.max(0, Math.ceil(Number(totalSeconds) || 0))
+  const minutes = Math.floor(safe / 60)
+  const seconds = safe % 60
+  return `${minutes}:${String(seconds).padStart(2, '0')}`
+}
+
+function expiryFromResult(result, now) {
+  const seconds = Number(result?.expiresIn)
+  const ttl = Number.isFinite(seconds) && seconds > 0 ? seconds : DEFAULT_CODE_TTL_SEC
+  return now + ttl * 1000
+}
+
+function retryAfterSeconds(err, fallback = RESEND_COOLDOWN_SEC) {
+  const raw = err?.data?.retryAfter ?? err?.data?.retryAfterSec ?? err?.data?.retryAfterSeconds ?? err?.retryAfter
+  const value = Number(raw)
+  if (Number.isFinite(value) && value > 0) return Math.min(3600, Math.ceil(value))
+  return fallback
+}
+
 export default function Landing() {
-  const { user, loading, login, verifyTwoFactor, register, refresh } = useAuth()
+  const { user, loading, login, verifyTwoFactor, register, verifyRegistration } = useAuth()
   const navigate = useNavigate()
   const [mode, setMode] = useState(() => {
     try {
@@ -47,6 +95,11 @@ export default function Landing() {
   const [registrationChallenge, setRegistrationChallenge] = useState(null)
   const [twoFactorCode, setTwoFactorCode] = useState('')
   const [busy, setBusy] = useState(false)
+  const [resendBusy, setResendBusy] = useState(false)
+  const [resendCooldownUntil, setResendCooldownUntil] = useState(0)
+  const [forgotSent, setForgotSent] = useState(null)
+  const [blocked, setBlocked] = useState(null)
+  const [now, setNow] = useState(() => Date.now())
   const [error, setError] = useState('')
   const [errorField, setErrorField] = useState('')
   const [notice, setNotice] = useState('')
@@ -60,11 +113,21 @@ export default function Landing() {
   const emailRef = useRef(null)
   const passwordRef = useRef(null)
   const codeRef = useRef(null)
+  const prevModeRef = useRef(mode)
 
   useEffect(() => {
     let alive = true
     try {
       sessionStorage.removeItem('jc_auth_mode')
+    } catch {
+      // ignore
+    }
+    try {
+      const authNotice = sessionStorage.getItem('jc_auth_notice')
+      if (authNotice) {
+        sessionStorage.removeItem('jc_auth_notice')
+        if (authNotice === 'session_ended' && alive) setNotice('Сессия завершена. Войдите снова.')
+      }
     } catch {
       // ignore
     }
@@ -105,6 +168,31 @@ export default function Landing() {
     }
   }, [error, errorField])
 
+  const hasChallenge = Boolean(registrationChallenge || twoFactorChallenge)
+  useEffect(() => {
+    if (prevModeRef.current === mode) return undefined
+    prevModeRef.current = mode
+    if (blocked || hasChallenge) return undefined
+    if (mode === 'login' || mode === 'forgot') {
+      const frame = requestAnimationFrame(() => {
+        try {
+          emailRef.current?.focus({ preventScroll: true })
+        } catch {
+          // ignore
+        }
+      })
+      return () => cancelAnimationFrame(frame)
+    }
+    return undefined
+  }, [mode, blocked, hasChallenge])
+
+  useEffect(() => {
+    if (!registrationChallenge && !twoFactorChallenge && !forgotSent) return undefined
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [registrationChallenge, twoFactorChallenge, forgotSent])
+
   if (loading) {
     return (
       <div className="h-screen flex items-center justify-center bg-bg text-silver">
@@ -117,6 +205,11 @@ export default function Landing() {
   const verificationChallenge = registrationChallenge || twoFactorChallenge
   const isEmailVerification = Boolean(registrationChallenge) || twoFactorChallenge?.method === 'email'
   const isRegistrationVerification = Boolean(registrationChallenge)
+  const challengeRemaining = verificationChallenge?.expiresAtMs
+    ? Math.max(0, Math.ceil((verificationChallenge.expiresAtMs - now) / 1000))
+    : 0
+  const resendCooldown = Math.max(0, Math.ceil((resendCooldownUntil - now) / 1000))
+  const forgotCooldown = forgotSent ? Math.max(0, Math.ceil((forgotSent.cooldownUntil - now) / 1000)) : 0
 
   const clearError = () => {
     setError('')
@@ -147,42 +240,99 @@ export default function Landing() {
   const fillDemo = () => {
     clearError()
     setNotice('')
+    setBlocked(null)
     setTwoFactorChallenge(null)
     setRegistrationChallenge(null)
     setTwoFactorCode('')
+    setResendCooldownUntil(0)
     setMode('login')
     setForm((current) => ({ ...current, name: '', email: 'demo@jewelcast.local', password: 'jewelcast' }))
   }
 
-  const submit = async (event) => {
-    event.preventDefault()
-    if (busy) return
+  const resetBlocked = () => {
+    setBlocked(null)
     clearError()
     setNotice('')
+    setTwoFactorChallenge(null)
+    setRegistrationChallenge(null)
+    setTwoFactorCode('')
+    setResendCooldownUntil(0)
+    setMode('login')
+    setForm((current) => ({ ...current, password: '' }))
+  }
+
+  const submit = async (event) => {
+    event.preventDefault()
+    if (busy || blocked) return
+    clearError()
+    setNotice('')
+    if (registrationChallenge) {
+      const code = twoFactorCode.replace(/[\s-]+/g, '')
+      if (!/^\d{6}$/.test(code)) {
+        showError('Введите 6-значный код из письма', 'code')
+        return
+      }
+    } else if (twoFactorChallenge) {
+      const isEmailCode = twoFactorChallenge.method === 'email'
+      const code = isEmailCode ? twoFactorCode.replace(/[\s-]+/g, '') : twoFactorCode.trim()
+      if (isEmailCode ? !/^\d{6}$/.test(code) : !code) {
+        showError(
+          isEmailCode ? 'Введите 6-значный код из письма' : 'Введите код из приложения-аутентификатора или резервный код',
+          'code',
+        )
+        return
+      }
+    } else if (mode === 'forgot') {
+      if (!emailConfigured) return
+      if (!form.email.trim()) {
+        showError('Укажите email', 'email')
+        return
+      }
+      if (forgotCooldown > 0) {
+        showError(`Письмо уже отправлено. Повторить можно через ${formatCountdown(forgotCooldown)}`, 'email')
+        return
+      }
+    } else if (mode === 'login') {
+      if (!form.email.trim()) {
+        showError('Укажите email', 'email')
+        return
+      }
+      if (!form.password) {
+        showError('Введите пароль', 'password')
+        return
+      }
+    } else {
+      if (form.name.trim().length < 2) {
+        showError('Укажите имя (минимум 2 символа)', 'name')
+        return
+      }
+      if (!form.email.trim()) {
+        showError('Укажите email', 'email')
+        return
+      }
+      if (form.password.length < 8) {
+        showError('Пароль минимум 8 символов', 'password')
+        return
+      }
+    }
     setBusy(true)
     try {
       if (registrationChallenge) {
-        const code = twoFactorCode.trim()
-        if (!/^\d{6}$/.test(code)) {
-          showError('Введите 6-значный код из письма', 'code')
-          return
-        }
-        await api.verifyRegistration({ pendingToken: registrationChallenge.pendingToken, code })
+        const code = twoFactorCode.replace(/[\s-]+/g, '')
+        await verifyRegistration({ pendingToken: registrationChallenge.pendingToken, code })
         setRegistrationChallenge(null)
         setTwoFactorCode('')
-        await refresh()
+        setResendCooldownUntil(0)
         navigate('/library', { replace: true })
         return
       }
       if (twoFactorChallenge) {
-        const code = twoFactorCode.trim()
-        if (!code) {
-          showError(twoFactorChallenge.method === 'email' ? 'Введите 6-значный код из письма' : 'Введите код из приложения-аутентификатора или резервный код', 'code')
-          return
-        }
+        const isEmailCode = twoFactorChallenge.method === 'email'
+        const code = isEmailCode ? twoFactorCode.replace(/[\s-]+/g, '') : twoFactorCode.trim()
         const result = await verifyTwoFactor({ challengeToken: twoFactorChallenge.challengeToken, code })
         setTwoFactorChallenge(null)
         setTwoFactorCode('')
+        setResendCooldownUntil(0)
         if (result?.recoveryCodeUsed) {
           try {
             sessionStorage.setItem('jc_notice', `Использован резервный код. Осталось кодов: ${result.recoveryCodesLeft ?? 0}`)
@@ -194,49 +344,45 @@ export default function Landing() {
         return
       }
       if (mode === 'forgot') {
-        if (!emailConfigured) return
-        if (!form.email.trim()) {
-          showError('Укажите email', 'email')
-          return
-        }
-        const data = await api.forgotPassword(form.email)
-        setNotice(data?.message || 'Если аккаунт с таким email существует, мы отправили ссылку для сброса пароля.')
-        setForm({ ...form, password: '' })
+        const email = form.email.trim()
+        const data = await api.forgotPassword(email)
+        const sentAt = Date.now()
+        setForgotSent({
+          email,
+          message: typeof data?.message === 'string' ? data.message.trim() : '',
+          cooldownUntil: sentAt + RESEND_COOLDOWN_SEC * 1000,
+        })
+        setNow(sentAt)
+        setForm((current) => ({ ...current, password: '' }))
         return
       }
       if (mode === 'login') {
-        if (!form.email.trim()) {
-          showError('Укажите email', 'email')
-          return
-        }
-        if (!form.password) {
-          showError('Введите пароль', 'password')
-          return
-        }
-        const result = await login(form.email, form.password)
+        const result = await login(form.email.trim(), form.password)
         if (result?.twoFactorRequired) {
-          setTwoFactorChallenge(result)
+          const receivedAt = Date.now()
+          setTwoFactorChallenge({
+            ...result,
+            receivedAt,
+            expiresAtMs: expiryFromResult(result, receivedAt),
+          })
           setTwoFactorCode('')
+          setResendCooldownUntil(receivedAt + RESEND_COOLDOWN_SEC * 1000)
+          setNow(receivedAt)
           setForm((current) => ({ ...current, password: '' }))
           return
         }
       } else {
-        if (form.name.trim().length < 2) {
-          showError('Укажите имя (минимум 2 символа)', 'name')
-          return
-        }
-        if (!form.email.trim()) {
-          showError('Укажите email', 'email')
-          return
-        }
-        if (form.password.length < 8) {
-          showError('Пароль минимум 8 символов', 'password')
-          return
-        }
-        const result = await register({ ...form, name: form.name.trim() })
+        const result = await register({ ...form, name: form.name.trim(), email: form.email.trim() })
         if (result?.registrationVerificationRequired) {
-          setRegistrationChallenge(result)
+          const receivedAt = Date.now()
+          setRegistrationChallenge({
+            ...result,
+            receivedAt,
+            expiresAtMs: expiryFromResult(result, receivedAt),
+          })
           setTwoFactorCode('')
+          setResendCooldownUntil(receivedAt + RESEND_COOLDOWN_SEC * 1000)
+          setNow(receivedAt)
           setNotice('')
           return
         }
@@ -244,11 +390,20 @@ export default function Landing() {
       navigate('/library', { replace: true })
     } catch (err) {
       const code = err?.data?.error
+      if (code === 'account_blocked') {
+        setTwoFactorChallenge(null)
+        setRegistrationChallenge(null)
+        setTwoFactorCode('')
+        setResendCooldownUntil(0)
+        setBlocked(blockedInfo(err))
+        return
+      }
       const wasChallenge = Boolean(registrationChallenge || twoFactorChallenge)
       if (code === 'challenge_expired' || code === 'too_many_attempts') {
         setTwoFactorChallenge(null)
         setRegistrationChallenge(null)
         setTwoFactorCode('')
+        setResendCooldownUntil(0)
       }
       if (code === 'email_not_configured') {
         setEmailConfigured(false)
@@ -272,10 +427,75 @@ export default function Landing() {
     }
   }
 
+  const resendCode = async () => {
+    if (resendBusy || busy || !verificationChallenge) return
+    if (resendCooldown > 0) return
+    setResendBusy(true)
+    clearError()
+    setNotice('')
+    try {
+      const receivedAt = Date.now()
+      let data
+      if (registrationChallenge) {
+        data = await api.resendRegistration({ pendingToken: registrationChallenge.pendingToken })
+        setRegistrationChallenge((current) => (current ? {
+          ...current,
+          ...(data?.pendingToken ? { pendingToken: data.pendingToken } : {}),
+          receivedAt,
+          expiresAtMs: expiryFromResult(data, receivedAt),
+        } : current))
+      } else {
+        data = await api.resendTwoFactor({ challengeToken: twoFactorChallenge.challengeToken })
+        setTwoFactorChallenge((current) => (current ? {
+          ...current,
+          ...(data?.challengeToken ? { challengeToken: data.challengeToken } : {}),
+          receivedAt,
+          expiresAtMs: expiryFromResult(data, receivedAt),
+        } : current))
+      }
+      setResendCooldownUntil(receivedAt + RESEND_COOLDOWN_SEC * 1000)
+      setNow(receivedAt)
+      setTwoFactorCode('')
+      const ttl = Number(data?.expiresIn)
+      setNotice(Number.isFinite(ttl) && ttl > 0
+        ? `Код отправлен повторно. Действует ${formatCountdown(ttl)}.`
+        : 'Код отправлен повторно.')
+    } catch (err) {
+      const code = err?.data?.error
+      if (code === 'account_blocked') {
+        setTwoFactorChallenge(null)
+        setRegistrationChallenge(null)
+        setTwoFactorCode('')
+        setResendCooldownUntil(0)
+        setBlocked(blockedInfo(err))
+        return
+      }
+      if (code === 'challenge_expired' || code === 'too_many_attempts') {
+        setTwoFactorChallenge(null)
+        setRegistrationChallenge(null)
+        setTwoFactorCode('')
+        setResendCooldownUntil(0)
+        showError(friendlyError(err, 'Код устарел. Войдите или зарегистрируйтесь заново.'), 'form')
+        return
+      }
+      if (err?.status === 429 || code === 'rate_limited') {
+        const wait = retryAfterSeconds(err)
+        setResendCooldownUntil(Date.now() + wait * 1000)
+        setNow(Date.now())
+        showError(friendlyError(err, `Слишком часто. Повторить можно через ${formatCountdown(wait)}.`), 'code')
+        return
+      }
+      showError(friendlyError(err, 'Не удалось отправить код ещё раз'), 'code')
+    } finally {
+      setResendBusy(false)
+    }
+  }
+
   const resetTwoFactor = () => {
     setTwoFactorChallenge(null)
     setRegistrationChallenge(null)
     setTwoFactorCode('')
+    setResendCooldownUntil(0)
     clearError()
     setNotice('')
   }
@@ -299,6 +519,7 @@ export default function Landing() {
   const showFormAlert = Boolean(error) && !visibleFieldKeys.includes(errorField)
   const fieldError = (key) => (error && errorField === key ? error : '')
   const formErrorDescribedBy = showFormAlert ? 'landing-form-error' : undefined
+  const forgotSubmitBlocked = mode === 'forgot' && forgotCooldown > 0
 
   return (
     <div className="brand-bg min-h-screen bg-bg text-text relative overflow-hidden">
@@ -317,7 +538,7 @@ export default function Landing() {
           <Logo />
         </header>
 
-        <main className="flex-1 grid lg:grid-cols-[1.15fr_0.85fr] gap-5 lg:gap-16 items-center py-6 lg:py-10">
+        <main id="main-content" className="flex-1 grid lg:grid-cols-[1.15fr_0.85fr] gap-5 lg:gap-16 items-center py-6 lg:py-10">
           <section className="flex flex-col">
             <h1 className="brand-metal-text text-4xl md:text-5xl lg:text-[56px] leading-[1.02] font-extrabold tracking-tight drop-shadow-[0_2px_22px_rgba(192,197,206,0.12)]">
               JEWELCAST
@@ -339,6 +560,63 @@ export default function Landing() {
           </section>
 
           <section className="w-full max-w-md mx-auto lg:mx-0">
+            {blocked ? (
+              <div className="brand-glass bg-panel/90 border border-border rounded-2xl shadow-2xl overflow-hidden backdrop-blur">
+                <div role="alert" className="p-6 space-y-4">
+                  <div className="w-12 h-12 rounded-2xl border border-danger/40 bg-danger/10 text-danger flex items-center justify-center text-xl font-bold" aria-hidden="true">
+                    !
+                  </div>
+                  <div>
+                    <h2 className="text-lg font-bold text-white">Аккаунт заблокирован</h2>
+                    <p className="text-xs text-muted mt-2 leading-relaxed">
+                      {blocked.message || 'Вход в аккаунт ограничен администратором сервиса.'}
+                    </p>
+                  </div>
+                  {blocked.reason && (
+                    <div className="rounded-xl border border-danger/30 bg-danger/10 px-3.5 py-3 text-xs text-silver leading-relaxed">
+                      <span className="text-muted">Причина:</span>{' '}
+                      <span className="break-words">{blocked.reason}</span>
+                    </div>
+                  )}
+                  <div className="space-y-2.5">
+                    {supportEmail ? (
+                      <a
+                        href={`mailto:${supportEmail}?subject=${encodeURIComponent('JewelCast: доступ к аккаунту заблокирован')}`}
+                        className="w-full min-h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition inline-flex items-center justify-center px-4 text-center"
+                      >
+                        Написать в поддержку
+                      </a>
+                    ) : (
+                      <p className="text-[11px] text-muted leading-relaxed">
+                        Чтобы уточнить причину блокировки, обратитесь к администратору сервиса.
+                      </p>
+                    )}
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={resetBlocked}
+                        className="flex-1 min-w-[130px] min-h-11 rounded-lg border border-border text-sm text-silver hover:border-silver/50 transition"
+                      >
+                        На главную
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          try {
+                            window.location.reload()
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                        className="flex-1 min-w-[130px] min-h-11 rounded-lg border border-border text-sm text-muted hover:text-silver hover:border-silver/50 transition"
+                      >
+                        Обновить
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
             <div className="brand-glass bg-panel/90 border border-border rounded-2xl shadow-2xl overflow-hidden backdrop-blur">
               <div className="grid grid-cols-2 text-sm font-semibold">
                 <button
@@ -346,7 +624,7 @@ export default function Landing() {
                   disabled={busy || Boolean(verificationChallenge)}
                   aria-pressed={mode === 'login'}
                   onClick={() => switchMode('login')}
-                  className={`py-3.5 transition-colors disabled:opacity-50 ${mode === 'login' ? 'brand-tab-active bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
+                  className={`min-h-11 py-3.5 transition-colors disabled:opacity-50 ${mode === 'login' ? 'brand-tab-active bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
                 >
                   Вход
                 </button>
@@ -355,7 +633,7 @@ export default function Landing() {
                   disabled={busy || Boolean(verificationChallenge)}
                   aria-pressed={mode === 'register'}
                   onClick={() => switchMode('register')}
-                  className={`py-3.5 transition-colors disabled:opacity-50 ${mode === 'register' ? 'brand-tab-active bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
+                  className={`min-h-11 py-3.5 transition-colors disabled:opacity-50 ${mode === 'register' ? 'brand-tab-active bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
                 >
                   Регистрация
                 </button>
@@ -411,6 +689,31 @@ export default function Landing() {
                       />
                       {error && errorField === 'code' && (
                         <p id="landing-code-error" className="mt-1.5 text-xs text-danger leading-relaxed">{error}</p>
+                      )}
+                    </div>
+                    <div className="space-y-2">
+                      {isEmailVerification && (
+                        <button
+                          type="button"
+                          onClick={resendCode}
+                          disabled={busy || resendBusy || resendCooldown > 0}
+                          className="w-full min-h-11 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center justify-center gap-2 px-3"
+                        >
+                          {resendBusy && <Spinner className="w-3.5 h-3.5" label="" />}
+                          {resendCooldown > 0
+                            ? `Отправить код ещё раз через ${formatCountdown(resendCooldown)}`
+                            : 'Отправить код ещё раз'}
+                        </button>
+                      )}
+                      {verificationChallenge.expiresAtMs > 0 && (
+                        <div
+                          role="status"
+                          className={`text-center text-[11px] leading-relaxed ${challengeRemaining > 0 ? 'text-muted' : 'text-amber-300'}`}
+                        >
+                          {challengeRemaining > 0
+                            ? `Код действует ещё ${formatCountdown(challengeRemaining)}`
+                            : 'Срок действия кода истёк — запросите новый код.'}
+                        </div>
                       )}
                     </div>
                   </>
@@ -505,6 +808,21 @@ export default function Landing() {
                       </p>
                     )}
 
+                    {mode === 'forgot' && forgotSent && (
+                      <div className="rounded-xl border border-silver/25 bg-silver/[0.06] px-3.5 py-3 text-xs text-silver leading-relaxed space-y-1.5" role="status">
+                        <div>
+                          {forgotSent.message || 'Если аккаунт с таким email существует, мы отправили ссылку для сброса пароля.'}
+                        </div>
+                        <div className="text-[11px] text-muted">
+                          Проверьте почту <span className="text-silver break-all">{forgotSent.email}</span>.
+                          {' '}
+                          {forgotCooldown > 0
+                            ? `Повторно отправить можно через ${formatCountdown(forgotCooldown)}.`
+                            : 'Письмо можно отправить ещё раз.'}
+                        </div>
+                      </div>
+                    )}
+
                     {mode === 'login' && (
                       <div className="flex justify-end -mt-1">
                         <button
@@ -539,11 +857,19 @@ export default function Landing() {
                 {!forgotUnavailable && !forgotChecking && !forgotConfigError && (
                   <button
                     type="submit"
-                    disabled={busy}
+                    disabled={busy || forgotSubmitBlocked}
                     className="w-full h-11 rounded-lg bg-silver text-bg font-semibold text-sm hover:opacity-90 transition disabled:opacity-50 flex items-center justify-center gap-2"
                   >
                     {busy && <Spinner className="w-4 h-4" label="" />}
-                    {verificationChallenge ? 'Подтвердить код' : mode === 'forgot' ? 'Отправить ссылку' : mode === 'login' ? 'Войти в кабинет' : 'Создать кабинет дизайнера'}
+                    {verificationChallenge
+                      ? 'Подтвердить код'
+                      : mode === 'forgot'
+                        ? (forgotCooldown > 0
+                          ? `Отправить повторно через ${formatCountdown(forgotCooldown)}`
+                          : (forgotSent ? 'Отправить ссылку ещё раз' : 'Отправить ссылку'))
+                        : mode === 'login'
+                          ? 'Войти в кабинет'
+                          : 'Создать кабинет дизайнера'}
                   </button>
                 )}
 
@@ -551,7 +877,7 @@ export default function Landing() {
                   <button
                     type="button"
                     onClick={resetTwoFactor}
-                    disabled={busy}
+                    disabled={busy || resendBusy}
                     className="w-full min-h-11 desktop:min-h-6 rounded-lg text-xs text-muted hover:text-silver transition-colors inline-flex items-center justify-center disabled:opacity-40"
                   >
                     ← {isRegistrationVerification ? 'Назад к регистрации' : 'Назад ко входу'}
@@ -598,6 +924,7 @@ export default function Landing() {
                 )}
               </form>
             </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 mt-5 text-[11px] text-muted">
               <span>STL · вес по металлу · техкарта · усадка</span>
@@ -654,15 +981,28 @@ function Field({
   describedBy,
   inputRef,
   id,
+  onKeyDown,
+  onKeyUp,
+  onBlur,
   ...inputProps
 }) {
   const autoId = useId()
   const fieldId = id || autoId
   const [visible, setVisible] = useState(false)
+  const [capsLock, setCapsLock] = useState(false)
   const isPassword = type === 'password'
   const errorId = error ? `${fieldId}-error` : ''
   const hintId = hint ? `${fieldId}-hint` : ''
-  const describedByIds = [describedBy, hintId, errorId].filter(Boolean).join(' ') || undefined
+  const capsId = isPassword && capsLock ? `${fieldId}-caps` : ''
+  const describedByIds = [describedBy, hintId, capsId, errorId].filter(Boolean).join(' ') || undefined
+  const updateCapsLock = (event) => {
+    if (!isPassword || typeof event.getModifierState !== 'function') return
+    try {
+      setCapsLock(Boolean(event.getModifierState('CapsLock')))
+    } catch {
+      // ignore
+    }
+  }
   return (
     <div className="block">
       <label htmlFor={fieldId} className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">
@@ -676,6 +1016,18 @@ function Field({
           type={isPassword && visible ? 'text' : type}
           value={value}
           onChange={(event) => onChange(event.target.value)}
+          onKeyDown={(event) => {
+            updateCapsLock(event)
+            if (onKeyDown) onKeyDown(event)
+          }}
+          onKeyUp={(event) => {
+            updateCapsLock(event)
+            if (onKeyUp) onKeyUp(event)
+          }}
+          onBlur={(event) => {
+            if (isPassword) setCapsLock(false)
+            if (onBlur) onBlur(event)
+          }}
           aria-invalid={error ? 'true' : undefined}
           aria-describedby={describedByIds}
           className={`w-full h-11 bg-bg border rounded-lg px-3.5 ${isPassword ? 'pr-12' : ''} text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:ring-1 transition ${
@@ -697,6 +1049,11 @@ function Field({
           </button>
         )}
       </div>
+      {capsLock && (
+        <p id={capsId} role="status" className="mt-1 text-[11px] text-amber-300 leading-relaxed">
+          Включён Caps Lock
+        </p>
+      )}
       {hint && <p id={hintId} className="mt-1 text-[11px] text-muted leading-relaxed">{hint}</p>}
       {error && <p id={errorId} className="mt-1.5 text-xs text-danger leading-relaxed">{error}</p>}
     </div>

@@ -1,13 +1,26 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import express from 'express'
 import { db, save, flushRemoteSave, isAdminUser, isOwnerUser, isDemoUser } from './db.js'
 import { isValidEmailAddress } from './validation.js'
 import { deleteUploadFile, getFileStorageBackend } from './files.js'
 import { pgConfigured, isPgReady } from './pg.js'
+import { isS3Configured } from './s3.js'
+import { canDeliverEmail, isSmtpConfigured, isResendConfigured } from './email.js'
+import { isTelegramConfigured } from './telegram.js'
 import { createPreviewToken } from './preview.js'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const SESSION_TTL = 30 * DAY_MS
+const APP_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
+const AUDIT_CSV_COLUMNS = ['id', 'at', 'adminId', 'adminEmail', 'action', 'targetType', 'targetId', 'targetLabel', 'ip', 'meta']
+const AUDIT_CSV_LIMIT = 5000
+const USER_FILTERS = new Set(['blocked', 'unverified', 'no_2fa', 'admins', 'telegram', 'demo', 'with_models', 'eligible'])
+const USER_SORTS = new Set(['newest', 'oldest', 'name', 'models'])
+const BULK_USER_ACTIONS = new Set(['revoke_sessions', 'block', 'unblock'])
+const BULK_MAX_IDS = 100
 
 function adminSessionTtlMs() {
   const raw = String(process.env.ADMIN_SESSION_TTL_HOURS ?? '').trim()
@@ -53,19 +66,62 @@ function isLinkAlive(model, owner = null) {
 }
 
 function modelStorageBytes(model) {
-  return (Number(model.size) || 0)
-    + (model.parts || []).reduce((sum, part) => sum + (Number(part.size) || 0), 0)
-    + (Number(model.stones?.size) || 0)
+  return (Number(model?.size) || 0)
+    + (model?.parts || []).reduce((sum, part) => sum + (Number(part?.size) || 0), 0)
+    + (Number(model?.stones?.size) || 0)
 }
 
 function modelCountsFor(model) {
-  const events = model.events || []
+  if (!model || typeof model !== 'object') {
+    return { views: 0, downloads: 0, comments: 0, visitors: 0 }
+  }
+  const events = Array.isArray(model.events) ? model.events : []
+  const metrics = model.metrics && typeof model.metrics === 'object' && !Array.isArray(model.metrics)
+    ? model.metrics
+    : null
+  const metricNumber = (key) => {
+    if (!metrics || metrics[key] === undefined || metrics[key] === null) return null
+    const value = Number(metrics[key])
+    return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : null
+  }
+  const eventViews = events.filter((event) => event?.type === 'view').length
+  const eventDownloads = events.filter((event) => event?.type === 'download-model' || event?.type === 'download-card').length
+  const visibleComments = (Array.isArray(model.comments) ? model.comments : [])
+    .filter((comment) => !comment?.hidden)
+    .length
+  const metricViews = metricNumber('views')
+  const metricDownloadsModel = metricNumber('downloadsModel')
+  const metricDownloadsCard = metricNumber('downloadsCard')
+  const metricComments = metricNumber('comments')
   return {
-    views: events.filter((event) => event.type === 'view').length,
-    downloads: events.filter((event) => event.type === 'download-model' || event.type === 'download-card').length,
-    comments: (model.comments || []).filter((comment) => !comment.hidden).length,
+    views: metricViews !== null ? metricViews : eventViews,
+    downloads: metricDownloadsModel !== null || metricDownloadsCard !== null
+      ? (metricDownloadsModel || 0) + (metricDownloadsCard || 0)
+      : eventDownloads,
+    comments: metricComments !== null ? metricComments : visibleComments,
     visitors: Object.keys(model.visitors || {}).length,
   }
+}
+
+function isTwoFactorEnabled(user) {
+  return Boolean(user?.twoFactorEnabledAt && (user.twoFactorSecret || user.twoFactorMethod === 'email'))
+}
+
+function safeModelTags(model) {
+  if (!Array.isArray(model?.tags)) return []
+  const tags = []
+  const seen = new Set()
+  for (const item of model.tags) {
+    if (typeof item !== 'string') continue
+    const tag = item.trim().slice(0, 40)
+    if (!tag) continue
+    const key = tag.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    tags.push(tag)
+    if (tags.length >= 20) break
+  }
+  return tags
 }
 
 function parsePaging(req, defaultLimit = 25, maxLimit = 100) {
@@ -96,7 +152,7 @@ function safeUserRow(user, stats = {}, sessionsCount = 0) {
     blockedAt: user.blockedAt || null,
     blockedReason: user.blockedReason || null,
     telegramLinked: Boolean(user.telegramChatId),
-    twoFactorEnabled: Boolean(user.twoFactorEnabledAt && (user.twoFactorSecret || user.twoFactorMethod === 'email')),
+    twoFactorEnabled: isTwoFactorEnabled(user),
     modelsCount: stats.models || 0,
     storageBytes: stats.storageBytes || 0,
     views: stats.views || 0,
@@ -114,6 +170,7 @@ function safeModelRow(model, owner) {
     partsCount: (model.parts || []).length,
     stats: model.stats || null,
     counts: modelCountsFor(model),
+    tags: safeModelTags(model),
     ownerId: model.ownerId,
     ownerName: owner?.name || model.ownerName || '',
     ownerEmail: owner?.email || '',
@@ -161,7 +218,208 @@ async function persistNow() {
   await flushRemoteSave()
 }
 
-function buildOverview({ metrics, streamCounts }) {
+function safeAuditRow(entry) {
+  return {
+    id: entry?.id || null,
+    at: entry?.at || null,
+    adminId: entry?.adminId || null,
+    adminEmail: entry?.adminEmail || null,
+    action: entry?.action || '',
+    targetType: entry?.targetType || null,
+    targetId: entry?.targetId || null,
+    targetLabel: entry?.targetLabel || null,
+    meta: entry?.meta && typeof entry.meta === 'object' ? entry.meta : {},
+    ip: entry?.ip || null,
+  }
+}
+
+function nonNegativeInt(value, fallback = 0) {
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 ? Math.floor(number) : fallback
+}
+
+function isProductionLike() {
+  return process.env.NODE_ENV === 'production'
+    || Boolean(process.env.RENDER)
+    || Boolean(process.env.RENDER_EXTERNAL_URL)
+}
+
+function envFlag(name, fallback) {
+  const raw = String(process.env[name] ?? '').trim().toLowerCase()
+  if (!raw) return fallback
+  if (['1', 'true', 'yes', 'on'].includes(raw)) return true
+  if (['0', 'false', 'no', 'off'].includes(raw)) return false
+  return fallback
+}
+
+function demoReadonlyEnabled() {
+  const raw = String(process.env.DEMO_READONLY ?? '').trim()
+  return raw === '1' || (raw !== '0' && isProductionLike())
+}
+
+function appVersion() {
+  const fromEnv = String(process.env.APP_VERSION || '').trim()
+  if (fromEnv) return fromEnv.slice(0, 64)
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'))
+    return String(pkg.version || '0.0.0').slice(0, 64)
+  } catch {
+    return '0.0.0'
+  }
+}
+
+function appCommit() {
+  const raw = process.env.GIT_SHA
+    || process.env.GIT_COMMIT
+    || process.env.COMMIT_SHA
+    || process.env.RENDER_GIT_COMMIT
+    || process.env.SOURCE_VERSION
+    || process.env.VERCEL_GIT_COMMIT_SHA
+    || ''
+  return String(raw).trim().slice(0, 64) || 'unknown'
+}
+
+function fallbackEmailProvider() {
+  const disabledRaw = String(process.env.EMAIL_ENABLED ?? '').trim().toLowerCase()
+  if (['false', '0', 'off'].includes(disabledRaw)) return 'none'
+  if (isSmtpConfigured()) return 'smtp'
+  if (isResendConfigured()) return 'resend'
+  if (canDeliverEmail()) return 'dev'
+  return 'none'
+}
+
+function buildFallbackDiagnostics(metrics = {}) {
+  const now = Date.now()
+  const users = Array.isArray(db.users) ? db.users : []
+  const models = Array.isArray(db.models) ? db.models : []
+  const activeModels = models.filter((model) => !model.deletedAt)
+  const pendingState = db.pendingUploads && typeof db.pendingUploads === 'object' ? db.pendingUploads : {}
+  const pendingEntries = Object.values(pendingState).filter((item) => item && typeof item === 'object')
+  const pendingUploads = {
+    count: pendingEntries.length,
+    bytes: pendingEntries.reduce((sum, item) => sum + Math.max(0, Number(item.size) || 0), 0),
+  }
+  const retentionRaw = Number(process.env.DELETED_MODEL_RETENTION_DAYS)
+  const retentionDays = Number.isFinite(retentionRaw) && retentionRaw >= 1 ? Math.floor(retentionRaw) : 30
+  const cutoff = now - retentionDays * DAY_MS
+  const deletedDue = models.filter((model) => {
+    if (!model.deletedAt) return false
+    const time = dateMs(model.deletedAt)
+    return time > 0 && time < cutoff
+  }).length
+  const modelsBytes = activeModels.reduce((sum, model) => sum + modelStorageBytes(model), 0)
+  let portfolioWorksBytes = 0
+  for (const user of users) {
+    for (const work of Array.isArray(user?.portfolioWorks) ? user.portfolioWorks : []) {
+      portfolioWorksBytes += Math.max(0, Number(work?.size) || 0)
+    }
+  }
+  const startedAt = Number(metrics?.startedAt)
+  const uptimeSec = Number.isFinite(startedAt) && startedAt > 0
+    ? Math.max(0, Math.round((now - startedAt) / 1000))
+    : Math.max(0, Math.round(process.uptime()))
+  const provider = fallbackEmailProvider()
+  return {
+    version: appVersion(),
+    commit: appCommit(),
+    uptimeSec,
+    db: { configured: Boolean(pgConfigured), ok: pgConfigured ? Boolean(isPgReady()) : true },
+    files: { backend: getFileStorageBackend(), s3Configured: isS3Configured() },
+    pendingUploads,
+    deletedDue,
+    storage: { modelsBytes, portfolioWorks: portfolioWorksBytes, totalBytes: modelsBytes + portfolioWorksBytes },
+    integrations: {
+      emailConfigured: provider !== 'none' && canDeliverEmail(),
+      emailProvider: provider,
+      telegramConfigured: isTelegramConfigured(),
+      admin2faRequired: envFlag('ADMIN_2FA_REQUIRED', isProductionLike()),
+      registration2faRequired: envFlag('REGISTRATION_2FA_REQUIRED', isProductionLike()),
+      demoReadonly: demoReadonlyEnabled(),
+    },
+  }
+}
+
+function normalizeDiagnostics(raw, metrics = {}) {
+  const fallback = buildFallbackDiagnostics(metrics)
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null
+  if (!src) return fallback
+  const dbSrc = src.db && typeof src.db === 'object' && !Array.isArray(src.db) ? src.db : {}
+  const filesSrc = src.files && typeof src.files === 'object' && !Array.isArray(src.files) ? src.files : {}
+  const pendingSrc = src.pendingUploads && typeof src.pendingUploads === 'object' && !Array.isArray(src.pendingUploads) ? src.pendingUploads : {}
+  const storageSrc = src.storage && typeof src.storage === 'object' && !Array.isArray(src.storage) ? src.storage : {}
+  const intSrc = src.integrations && typeof src.integrations === 'object' && !Array.isArray(src.integrations) ? src.integrations : {}
+  const mergeBool = (value, fallbackValue) => (typeof value === 'boolean' ? value : fallbackValue)
+  const backend = ['s3', 'postgres', 'local'].includes(filesSrc.backend) ? filesSrc.backend : fallback.files.backend
+  const providerRaw = String(intSrc.emailProvider ?? '').trim().toLowerCase()
+  const provider = /^[a-z0-9_-]{1,24}$/.test(providerRaw) ? providerRaw : fallback.integrations.emailProvider
+  const version = String(src.version ?? fallback.version).trim().slice(0, 64) || fallback.version
+  const commit = src.commit === null
+    ? null
+    : (typeof src.commit === 'string' ? src.commit.trim().slice(0, 64) : fallback.commit)
+  return {
+    version,
+    commit,
+    uptimeSec: nonNegativeInt(src.uptimeSec, fallback.uptimeSec),
+    db: {
+      configured: mergeBool(dbSrc.configured, fallback.db.configured),
+      ok: mergeBool(dbSrc.ok, fallback.db.ok),
+    },
+    files: {
+      backend,
+      s3Configured: mergeBool(filesSrc.s3Configured, fallback.files.s3Configured),
+    },
+    pendingUploads: {
+      count: nonNegativeInt(pendingSrc.count, fallback.pendingUploads.count),
+      bytes: nonNegativeInt(pendingSrc.bytes, fallback.pendingUploads.bytes),
+    },
+    deletedDue: nonNegativeInt(src.deletedDue, fallback.deletedDue),
+    storage: {
+      modelsBytes: nonNegativeInt(storageSrc.modelsBytes, fallback.storage.modelsBytes),
+      portfolioWorks: nonNegativeInt(storageSrc.portfolioWorks, fallback.storage.portfolioWorks),
+      totalBytes: nonNegativeInt(storageSrc.totalBytes, fallback.storage.totalBytes),
+    },
+    integrations: {
+      emailConfigured: mergeBool(intSrc.emailConfigured, fallback.integrations.emailConfigured),
+      emailProvider: provider,
+      telegramConfigured: mergeBool(intSrc.telegramConfigured, fallback.integrations.telegramConfigured),
+      admin2faRequired: mergeBool(intSrc.admin2faRequired, fallback.integrations.admin2faRequired),
+      registration2faRequired: mergeBool(intSrc.registration2faRequired, fallback.integrations.registration2faRequired),
+      demoReadonly: mergeBool(intSrc.demoReadonly, fallback.integrations.demoReadonly),
+    },
+  }
+}
+
+function resolveDiagnostics(getDiagnostics, metrics) {
+  if (typeof getDiagnostics === 'function') {
+    try {
+      return normalizeDiagnostics(getDiagnostics(), metrics)
+    } catch {
+      // fall through to the safe local fallback
+    }
+  }
+  return buildFallbackDiagnostics(metrics)
+}
+
+function resolveAdminSessionExpiresAt(req, callback) {
+  if (typeof callback === 'function') {
+    try {
+      const raw = callback(req)
+      const value = typeof raw === 'number'
+        ? raw
+        : (raw instanceof Date ? raw.getTime() : (typeof raw === 'string' && raw.trim() ? Date.parse(raw) : NaN))
+      if (Number.isFinite(value) && value > 0) return value
+    } catch {
+      // fall through to the session-based fallback
+    }
+  }
+  const session = req?.session
+  const created = dateMs(session?.createdAt)
+  if (!created) return null
+  const admin = session?.adminSession === true || isAdminUser(req?.user)
+  return created + (admin ? adminSessionTtlMs() : SESSION_TTL)
+}
+
+function buildOverview({ metrics, streamCounts, req = null, getDiagnostics, adminSessionExpiresAt }) {
   const now = Date.now()
   const users = Array.isArray(db.users) ? db.users : []
   const models = Array.isArray(db.models) ? db.models : []
@@ -170,6 +428,7 @@ function buildOverview({ metrics, streamCounts }) {
   const activeSessions = Object.values(db.sessions || {}).filter((session) => (
     isSessionActive(session, usersById.get(session?.userId), now)
   )).length
+  const diagnostics = resolveDiagnostics(getDiagnostics, metrics)
 
   let views = 0
   let downloads = 0
@@ -219,6 +478,7 @@ function buildOverview({ metrics, streamCounts }) {
       createdAt: model.createdAt || null,
       deletedAt: model.deletedAt || null,
     }))
+  const streamSnapshot = typeof streamCounts === 'function' ? streamCounts() : {}
 
   return {
     generatedAt: new Date().toISOString(),
@@ -247,9 +507,12 @@ function buildOverview({ metrics, streamCounts }) {
       storage: pgConfigured ? (isPgReady() ? 'postgres' : 'degraded') : 'local',
       db: pgConfigured ? (isPgReady() ? 'ok' : 'degraded') : 'local',
       files: getFileStorageBackend(),
-      uptimeSec: Math.round((Date.now() - metrics.startedAt) / 1000),
+      storageBackend: diagnostics.files.backend,
+      version: diagnostics.version,
+      commit: diagnostics.commit,
+      uptimeSec: diagnostics.uptimeSec ?? Math.round((Date.now() - metrics.startedAt) / 1000),
       memoryRssBytes: process.memoryUsage().rss,
-      streams: streamCounts(),
+      streams: streamSnapshot,
       metrics: {
         requests: metrics.requests,
         apiRequests: metrics.apiRequests,
@@ -258,6 +521,14 @@ function buildOverview({ metrics, streamCounts }) {
         byStatus: metrics.byStatus,
       },
       auditEntries: Array.isArray(db.auditLog) ? db.auditLog.length : 0,
+      emailConfigured: diagnostics.integrations.emailConfigured,
+      emailProvider: diagnostics.integrations.emailProvider,
+      telegramConfigured: diagnostics.integrations.telegramConfigured,
+      s3Configured: diagnostics.files.s3Configured,
+      integrations: { ...diagnostics.integrations },
+      adminSessionExpiresAt: resolveAdminSessionExpiresAt(req, adminSessionExpiresAt),
+      pendingUploads: { ...diagnostics.pendingUploads },
+      deletedDue: diagnostics.deletedDue,
     },
   }
 }
@@ -398,7 +669,196 @@ function buildAnalytics(days) {
   }
 }
 
-export function createAdminRouter({ metrics, streamCounts, closeUserStreams, closeOwnerModelStreams, closeModelStreams, checkRateLimit, revokeUserSecrets = () => {}, isModelUploadBusy = () => false }) {
+function collectUserStats() {
+  const stats = new Map()
+  for (const model of db.models || []) {
+    const current = stats.get(model.ownerId) || { models: 0, storageBytes: 0, views: 0, comments: 0 }
+    const counts = modelCountsFor(model)
+    current.views += counts.views
+    if (!model.deletedAt) {
+      current.models += 1
+      current.storageBytes += modelStorageBytes(model)
+      current.comments += counts.comments
+    }
+    stats.set(model.ownerId, current)
+  }
+  const usersById = new Map((db.users || []).map((user) => [user.id, user]))
+  const now = Date.now()
+  const sessionsByUser = new Map()
+  for (const session of Object.values(db.sessions || {})) {
+    if (!isSessionActive(session, usersById.get(session?.userId), now)) continue
+    sessionsByUser.set(session.userId, (sessionsByUser.get(session.userId) || 0) + 1)
+  }
+  return { stats, sessionsByUser }
+}
+
+function userMatchesFilter(user, filter, stats) {
+  switch (filter) {
+    case 'blocked':
+      return Boolean(user.blocked)
+    case 'unverified':
+      return user.emailVerified !== true
+    case 'no_2fa':
+      return !isTwoFactorEnabled(user)
+    case 'admins':
+      return isAdminUser(user)
+    case 'telegram':
+      return Boolean(user.telegramChatId)
+    case 'demo':
+      return isDemoUser(user)
+    case 'with_models':
+      return (stats?.models || 0) > 0
+    case 'eligible':
+      return user.emailVerified === true && !isAdminUser(user) && !isDemoUser(user) && !user.blocked
+    default:
+      return true
+  }
+}
+
+function buildUserSegments(users, stats) {
+  const segments = {
+    all: users.length,
+    blocked: 0,
+    unverified: 0,
+    no_2fa: 0,
+    admins: 0,
+    telegram: 0,
+    demo: 0,
+    with_models: 0,
+    eligible: 0,
+  }
+  for (const user of users) {
+    if (user.blocked) segments.blocked += 1
+    if (user.emailVerified !== true) segments.unverified += 1
+    if (!isTwoFactorEnabled(user)) segments.no_2fa += 1
+    if (isAdminUser(user)) segments.admins += 1
+    if (user.telegramChatId) segments.telegram += 1
+    if (isDemoUser(user)) segments.demo += 1
+    if ((stats.get(user.id)?.models || 0) > 0) segments.with_models += 1
+    if (user.emailVerified === true && !isAdminUser(user) && !isDemoUser(user) && !user.blocked) segments.eligible += 1
+  }
+  return segments
+}
+
+function sortAdminUsers(users, sort, stats) {
+  const nameValue = (user) => String(user.name || user.email || '').trim().toLowerCase()
+  const newest = (a, b) => (dateMs(b.createdAt) - dateMs(a.createdAt))
+    || nameValue(a).localeCompare(nameValue(b))
+    || String(a.id || '').localeCompare(String(b.id || ''))
+  switch (sort) {
+    case 'oldest':
+      return users.sort((a, b) => (dateMs(a.createdAt) - dateMs(b.createdAt))
+        || nameValue(a).localeCompare(nameValue(b))
+        || String(a.id || '').localeCompare(String(b.id || '')))
+    case 'name':
+      return users.sort((a, b) => nameValue(a).localeCompare(nameValue(b), 'ru')
+        || (dateMs(b.createdAt) - dateMs(a.createdAt)))
+    case 'models':
+      return users.sort((a, b) => ((stats.get(b.id)?.models || 0) - (stats.get(a.id)?.models || 0)) || newest(a, b))
+    case 'newest':
+    default:
+      return users.sort(newest)
+  }
+}
+
+function parseAuditTime(value, endOfDay = false) {
+  if (value === undefined || value === null) return null
+  const raw = String(value).trim()
+  if (!raw) return null
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw)
+  if (dateOnly) {
+    const year = Number(dateOnly[1])
+    const month = Number(dateOnly[2])
+    const day = Number(dateOnly[3])
+    const time = Date.UTC(
+      year,
+      month - 1,
+      day,
+      endOfDay ? 23 : 0,
+      endOfDay ? 59 : 0,
+      endOfDay ? 59 : 0,
+      endOfDay ? 999 : 0,
+    )
+    const check = new Date(time)
+    if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null
+    return time
+  }
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})[T ]/.exec(raw)
+  if (!isoMatch) return null
+  const year = Number(isoMatch[1])
+  const month = Number(isoMatch[2])
+  const day = Number(isoMatch[3])
+  const check = new Date(Date.UTC(year, month - 1, day))
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null
+  const normalized = raw.includes(' ') && !raw.includes('T') ? raw.replace(' ', 'T') : raw
+  const time = Date.parse(normalized)
+  return Number.isFinite(time) ? time : null
+}
+
+function parseAuditFilters(query = {}) {
+  const action = String(query.action || '').trim().slice(0, 100)
+  const q = String(query.q || '').trim().toLowerCase().slice(0, 100)
+  const adminId = String(query.adminId || '').trim().slice(0, 100)
+  const fromRaw = String(query.from || '').trim().slice(0, 64)
+  const toRaw = String(query.to || '').trim().slice(0, 64)
+  const fromMs = parseAuditTime(fromRaw, false)
+  const toMs = parseAuditTime(toRaw, true)
+  return { action, q, adminId, fromMs, toMs, fromRaw, toRaw }
+}
+
+function filterAuditEntries(entries, filters) {
+  const { action, q, adminId, fromMs, toMs } = filters
+  return entries.filter((entry) => {
+    if (action && String(entry?.action || '').toLowerCase() !== action.toLowerCase()) return false
+    if (adminId && String(entry?.adminId || '') !== adminId) return false
+    if (q) {
+      const haystack = `${entry?.adminEmail || ''} ${entry?.targetLabel || ''} ${entry?.targetId || ''} ${entry?.action || ''}`.toLowerCase()
+      if (!haystack.includes(q)) return false
+    }
+    if (fromMs !== null || toMs !== null) {
+      const time = dateMs(entry?.at)
+      if (!time) return false
+      if (fromMs !== null && time < fromMs) return false
+      if (toMs !== null && time > toMs) return false
+    }
+    return true
+  })
+}
+
+function csvCell(value) {
+  let text = ''
+  if (value !== null && value !== undefined) {
+    if (typeof value === 'string') text = value
+    else if (typeof value === 'object') {
+      try {
+        text = JSON.stringify(value)
+      } catch {
+        text = ''
+      }
+    } else {
+      text = String(value)
+    }
+  }
+  if (text === undefined || text === null) text = ''
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`
+  if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`
+  return text
+}
+
+export function createAdminRouter({
+  metrics,
+  streamCounts,
+  closeUserStreams = () => {},
+  closeOwnerModelStreams = () => {},
+  closeModelStreams = () => {},
+  checkRateLimit,
+  revokeUserSecrets = () => {},
+  isModelUploadBusy = () => false,
+  getDiagnostics,
+  runMaintenance,
+  sendAdminTestEmail,
+  adminSessionExpiresAt,
+}) {
   const router = express.Router()
 
   const writeLimit = (req, res, next) => {
@@ -408,31 +868,98 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
     next()
   }
 
-  const collectUserStats = () => {
-    const stats = new Map()
-    for (const model of db.models || []) {
-      const current = stats.get(model.ownerId) || { models: 0, storageBytes: 0, views: 0, comments: 0 }
-      const counts = modelCountsFor(model)
-      current.views += counts.views
-      if (!model.deletedAt) {
-        current.models += 1
-        current.storageBytes += modelStorageBytes(model)
-        current.comments += counts.comments
+  const revokeAllUserSessions = (target) => {
+    let revokedSessions = 0
+    for (const [token, session] of Object.entries(db.sessions || {})) {
+      if (session?.userId === target.id) {
+        if (isSessionActive(session, target)) revokedSessions += 1
+        delete db.sessions[token]
       }
-      stats.set(model.ownerId, current)
     }
-    const usersById = new Map((db.users || []).map((user) => [user.id, user]))
-    const now = Date.now()
-    const sessionsByUser = new Map()
-    for (const session of Object.values(db.sessions || {})) {
-      if (!isSessionActive(session, usersById.get(session?.userId), now)) continue
-      sessionsByUser.set(session.userId, (sessionsByUser.get(session.userId) || 0) + 1)
+    revokeUserSecrets(target)
+    closeUserStreams(target.id)
+    for (const model of db.models || []) {
+      if (model.ownerId === target.id) closeOwnerModelStreams(model.id)
     }
-    return { stats, sessionsByUser }
+    return revokedSessions
   }
 
   router.get('/overview', (req, res) => {
-    res.json(buildOverview({ metrics, streamCounts }))
+    res.json(buildOverview({
+      metrics,
+      streamCounts,
+      req,
+      getDiagnostics,
+      adminSessionExpiresAt,
+    }))
+  })
+
+  router.get('/diagnostics', (req, res) => {
+    res.json(resolveDiagnostics(getDiagnostics, metrics))
+  })
+
+  router.post('/diagnostics/test-email', writeLimit, async (req, res) => {
+    if (!checkRateLimit(`admin-test-email:${req.user.id}`, 5, 10 * 60 * 1000)) {
+      return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
+    }
+    if (typeof sendAdminTestEmail !== 'function') {
+      return res.status(503).json({ error: 'email_not_configured', message: 'Почта не настроена' })
+    }
+    let sendError = null
+    try {
+      await sendAdminTestEmail(req.user)
+    } catch (error) {
+      sendError = error
+    }
+    if (sendError) {
+      const message = String(sendError?.message || '')
+      const notConfigured = /email_not_configured|not\s*configured|disabled/i.test(message)
+      const code = notConfigured ? 'email_not_configured' : 'email_send_failed'
+      addAudit(req, 'admin.test_email_failed', { type: 'user', id: req.user.id, label: req.user.email }, {
+        delivered: false,
+        error: code,
+      })
+      try {
+        await persistNow()
+      } catch {
+        // ошибка сохранения аудита не должна скрывать результат отправки
+      }
+      if (notConfigured) {
+        return res.status(503).json({ error: 'email_not_configured', message: 'Почта не настроена' })
+      }
+      return res.status(502).json({ error: 'email_send_failed', message: 'Не удалось отправить тестовое письмо. Проверьте настройки почты.' })
+    }
+    addAudit(req, 'admin.test_email', { type: 'user', id: req.user.id, label: req.user.email }, {
+      delivered: true,
+      to: req.user.email,
+    })
+    try {
+      await persistNow()
+    } catch {
+      // письмо уже отправлено; ошибка сохранения аудита не должна превращать успех в 502
+    }
+    return res.json({ ok: true, to: req.user.email })
+  })
+
+  router.post('/maintenance/purge', writeLimit, async (req, res) => {
+    let result
+    if (typeof runMaintenance === 'function') {
+      try {
+        result = await runMaintenance('purge')
+      } catch {
+        return res.status(502).json({ error: 'maintenance_failed', message: 'Не удалось выполнить обслуживание' })
+      }
+    } else {
+      result = { ok: true, purgedModels: 0, deletedFiles: 0, clearedPending: 0 }
+    }
+    const counts = {
+      purgedModels: nonNegativeInt(result?.purgedModels, 0),
+      deletedFiles: nonNegativeInt(result?.deletedFiles, 0),
+      clearedPending: nonNegativeInt(result?.clearedPending ?? result?.purgedPendingUploads, 0),
+    }
+    addAudit(req, 'admin.maintenance_purge', { type: 'system', label: 'purge' }, counts)
+    await persistNow()
+    res.json({ ok: true, ...counts })
   })
 
   router.get('/analytics', (req, res) => {
@@ -445,11 +972,18 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
   router.get('/users', (req, res) => {
     const { page, limit } = parsePaging(req, 25, 100)
     const query = String(req.query.q || '').trim().toLowerCase().slice(0, 100)
+    const filterRaw = String(req.query.filter || '').trim().toLowerCase()
+    const activeFilter = USER_FILTERS.has(filterRaw) ? filterRaw : ''
+    const sortRaw = String(req.query.sort || '').trim().toLowerCase()
+    const activeSort = USER_SORTS.has(sortRaw) ? sortRaw : 'newest'
     const { stats, sessionsByUser } = collectUserStats()
-    let users = [...(db.users || [])].sort((a, b) => dateMs(b.createdAt) - dateMs(a.createdAt))
+    const allUsers = Array.isArray(db.users) ? db.users : []
+    const segments = buildUserSegments(allUsers, stats)
+    let users = allUsers.filter((user) => !activeFilter || userMatchesFilter(user, activeFilter, stats.get(user.id)))
     if (query) {
       users = users.filter((user) => `${user.email || ''} ${user.name || ''} ${user.id || ''}`.toLowerCase().includes(query))
     }
+    sortAdminUsers(users, activeSort, stats)
     const result = paginate(users, page, limit)
     res.json({
       users: result.items.map((user) => safeUserRow(user, stats.get(user.id), sessionsByUser.get(user.id) || 0)),
@@ -458,22 +992,61 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
       pages: result.pages,
       limit: result.limit,
       query,
+      filter: activeFilter || null,
+      sort: activeSort,
+      segments,
     })
+  })
+
+  router.get('/users/:id/sessions', (req, res) => {
+    const target = (db.users || []).find((user) => user.id === req.params.id)
+    if (!target) return res.status(404).json({ error: 'not_found', message: 'Пользователь не найден' })
+    const now = Date.now()
+    const currentHash = String(req.session?.token || req.sessionToken || '')
+    const sessions = []
+    for (const [key, session] of Object.entries(db.sessions || {})) {
+      if (session?.userId !== target.id) continue
+      if (!isSessionActive(session, target, now)) continue
+      const isAdminSession = session.adminSession === true || isAdminUser(target)
+      const created = dateMs(session.createdAt)
+      const prefix = String(key).slice(0, 8)
+      sessions.push({
+        id: prefix,
+        idPrefix: prefix,
+        device: classifyDevice(session.userAgent),
+        ip: session.ip ? String(session.ip).slice(0, 64) : null,
+        createdAt: session.createdAt || null,
+        lastSeenAt: session.lastSeenAt || session.createdAt || null,
+        current: Boolean(currentHash && String(key) === currentHash),
+        twoFactor: Boolean(session.twoFactorAt || session.twoFactor),
+        admin: Boolean(isAdminSession),
+        expiresAt: created
+          ? new Date(created + (isAdminSession ? adminSessionTtlMs() : SESSION_TTL)).toISOString()
+          : null,
+      })
+    }
+    sessions.sort((a, b) => dateMs(b.createdAt) - dateMs(a.createdAt))
+    res.json({ ok: true, userId: target.id, sessions, total: sessions.length })
   })
 
   router.get('/models', (req, res) => {
     const { page, limit } = parsePaging(req, 25, 100)
     const query = String(req.query.q || '').trim().toLowerCase().slice(0, 100)
     const ownerId = String(req.query.ownerId || '').trim().slice(0, 100)
+    const tag = String(req.query.tag || '').trim().toLowerCase().slice(0, 40)
     const includeDeleted = req.query.includeDeleted === '1' || req.query.includeDeleted === 'true'
     const ownerById = new Map((db.users || []).map((user) => [user.id, user]))
     let models = [...(db.models || [])]
     if (!includeDeleted) models = models.filter((model) => !model.deletedAt)
     if (ownerId) models = models.filter((model) => model.ownerId === ownerId)
+    if (tag) {
+      models = models.filter((model) => safeModelTags(model).some((item) => item.toLowerCase() === tag))
+    }
     if (query) {
       models = models.filter((model) => {
         const owner = ownerById.get(model.ownerId)
-        return `${model.name || ''} ${model.fileName || ''} ${model.ownerName || ''} ${owner?.email || ''} ${model.id || ''}`.toLowerCase().includes(query)
+        const tagsText = safeModelTags(model).join(' ')
+        return `${model.name || ''} ${model.fileName || ''} ${model.ownerName || ''} ${owner?.email || ''} ${model.id || ''} ${tagsText}`.toLowerCase().includes(query)
       })
     }
     models.sort((a, b) => dateMs(b.createdAt) - dateMs(a.createdAt))
@@ -485,11 +1058,13 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
       pages: result.pages,
       limit: result.limit,
       query,
+      tag: tag || null,
       includeDeleted,
     })
   })
 
   router.get('/admins', (req, res) => {
+    const { sessionsByUser } = collectUserStats()
     const admins = (db.users || [])
       .filter((user) => isAdminUser(user))
       .sort((a, b) => dateMs(a.createdAt) - dateMs(b.createdAt))
@@ -501,10 +1076,14 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
         isOwner: isOwnerUser(user),
         isSelf: user.id === req.user.id,
         removable: !isOwnerUser(user) && user.id !== req.user.id,
+        twoFactorEnabled: isTwoFactorEnabled(user),
+        sessionsCount: sessionsByUser.get(user.id) || 0,
+        ownerActive: isOwnerUser(user) && !user.blocked,
       }))
     res.json({
       admins,
       total: admins.length,
+      ownerActive: admins.some((admin) => admin.ownerActive),
     })
   })
 
@@ -591,26 +1170,160 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
 
   router.get('/audit', (req, res) => {
     const { page, limit } = parsePaging(req, 30, 100)
-    const entries = [...(db.auditLog || [])].reverse()
+    const filters = parseAuditFilters(req.query)
+    const entries = filterAuditEntries([...(db.auditLog || [])].reverse(), filters)
     const result = paginate(entries, page, limit)
     res.json({
-      entries: result.items.map((entry) => ({
-        id: entry.id,
-        at: entry.at,
-        adminId: entry.adminId,
-        adminEmail: entry.adminEmail,
-        action: entry.action,
-        targetType: entry.targetType,
-        targetId: entry.targetId,
-        targetLabel: entry.targetLabel,
-        meta: entry.meta || {},
-        ip: entry.ip || null,
-      })),
+      entries: result.items.map(safeAuditRow),
       total: result.total,
       page: result.page,
       pages: result.pages,
       limit: result.limit,
     })
+  })
+
+  router.get('/audit/export', async (req, res) => {
+    const filters = parseAuditFilters(req.query)
+    const filtered = filterAuditEntries([...(db.auditLog || [])].reverse(), filters)
+    const rows = filtered.slice(0, AUDIT_CSV_LIMIT)
+    const lines = [AUDIT_CSV_COLUMNS.join(',')]
+    for (const entry of rows) {
+      const row = safeAuditRow(entry)
+      lines.push(AUDIT_CSV_COLUMNS.map((column) => csvCell(column === 'meta' ? row.meta : row[column])).join(','))
+    }
+    const csv = `\uFEFF${lines.join('\n')}`
+    addAudit(req, 'admin.audit_export', { type: 'audit', label: 'csv' }, {
+      exported: rows.length,
+      truncated: filtered.length > rows.length,
+      action: filters.action || null,
+      q: filters.q || null,
+      adminId: filters.adminId || null,
+      from: filters.fromMs !== null ? filters.fromRaw : null,
+      to: filters.toMs !== null ? filters.toRaw : null,
+    })
+    try {
+      await persistNow()
+    } catch {
+      // Экспорт не должен терять CSV из-за ошибки сохранения аудита
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8')
+    res.setHeader('Content-Disposition', `attachment; filename="jewelcast-audit-${Date.now()}.csv"`)
+    res.setHeader('Cache-Control', 'no-store')
+    res.status(200).send(csv)
+  })
+
+  router.post('/users/bulk', writeLimit, async (req, res) => {
+    const action = String(req.body?.action || '').trim()
+    if (!BULK_USER_ACTIONS.has(action)) {
+      return res.status(400).json({ error: 'bad_action', message: 'Неизвестное массовое действие' })
+    }
+    const rawIds = req.body?.ids
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      return res.status(400).json({ error: 'bad_request', message: 'Передайте список ids' })
+    }
+    if (rawIds.length > 1000) {
+      return res.status(400).json({ error: 'too_many_ids', message: 'Слишком много пользователей за один раз (максимум 100)' })
+    }
+    const ids = []
+    const seen = new Set()
+    for (const raw of rawIds) {
+      if (typeof raw !== 'string') {
+        return res.status(400).json({ error: 'bad_request', message: 'Некорректный список ids' })
+      }
+      const id = raw.trim()
+      if (!id || id.length > 200) {
+        return res.status(400).json({ error: 'bad_request', message: 'Некорректный список ids' })
+      }
+      if (seen.has(id)) continue
+      seen.add(id)
+      ids.push(id)
+    }
+    if (ids.length === 0) {
+      return res.status(400).json({ error: 'bad_request', message: 'Передайте список ids' })
+    }
+    if (ids.length > BULK_MAX_IDS) {
+      return res.status(400).json({ error: 'too_many_ids', message: 'Максимум 100 пользователей за один раз' })
+    }
+    const reasonRaw = String(req.body?.reason ?? '').trim().slice(0, 200)
+    const blockReason = reasonRaw || 'Нарушение правил сервиса'
+    const batchId = crypto.randomUUID()
+    const results = []
+    let changed = false
+
+    for (const id of ids) {
+      try {
+        const target = (db.users || []).find((user) => user.id === id)
+        if (!target) {
+          results.push({ id, ok: false, error: 'not_found', message: 'Пользователь не найден' })
+          continue
+        }
+        if (action === 'revoke_sessions') {
+          if (target.id === req.user.id) {
+            results.push({ id, ok: false, error: 'cannot_modify_self', message: 'Нельзя завершить текущую сессию через админку' })
+            continue
+          }
+          if (isOwnerUser(target)) {
+            results.push({ id, ok: false, error: 'owner_protected', message: 'Сессии владельца сервиса нельзя завершить из панели' })
+            continue
+          }
+          const revokedSessions = revokeAllUserSessions(target)
+          addAudit(req, 'user.revoke_sessions', { type: 'user', id: target.id, label: target.email }, {
+            revokedSessions,
+            bulk: true,
+            batchId,
+          })
+          changed = true
+          results.push({ id, ok: true, revokedSessions })
+          continue
+        }
+
+        const blocked = action === 'block'
+        if (target.id === req.user.id) {
+          results.push({
+            id,
+            ok: false,
+            error: 'cannot_modify_self',
+            message: blocked ? 'Нельзя заблокировать себя' : 'Нельзя разблокировать себя',
+          })
+          continue
+        }
+        if (isAdminUser(target)) {
+          results.push({ id, ok: false, error: 'cannot_modify_admin', message: 'Нельзя заблокировать администратора' })
+          continue
+        }
+        if (blocked && isDemoUser(target)) {
+          results.push({ id, ok: false, error: 'demo_protected', message: 'Демо-аккаунт нельзя заблокировать' })
+          continue
+        }
+        let revokedSessions = 0
+        if (blocked) {
+          target.blocked = true
+          target.blockedAt = new Date().toISOString()
+          target.blockedReason = blockReason
+          revokedSessions = revokeAllUserSessions(target)
+        } else {
+          target.blocked = false
+          delete target.blockedAt
+          delete target.blockedReason
+        }
+        addAudit(req, blocked ? 'user.block' : 'user.unblock', { type: 'user', id: target.id, label: target.email }, {
+          blocked,
+          reason: blocked ? target.blockedReason : null,
+          revokedSessions,
+          bulk: true,
+          batchId,
+        })
+        changed = true
+        results.push({ id, ok: true, revokedSessions })
+      } catch {
+        results.push({ id, ok: false, error: 'internal_error', message: 'Не удалось выполнить действие' })
+      }
+    }
+
+    if (changed) await persistNow()
+    const processed = results.filter((item) => item.ok).length
+    const failed = results.length - processed
+    res.json({ ok: true, results, processed, failed, total: results.length })
   })
 
   router.post('/users/:id/block', writeLimit, async (req, res) => {
@@ -630,17 +1343,7 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
       target.blocked = true
       target.blockedAt = new Date().toISOString()
       target.blockedReason = String(req.body?.reason || '').trim().slice(0, 200) || 'Нарушение правил сервиса'
-      revokeUserSecrets(target)
-      for (const [token, session] of Object.entries(db.sessions || {})) {
-        if (session?.userId === target.id) {
-          if (isSessionActive(session, target)) revokedSessions += 1
-          delete db.sessions[token]
-        }
-      }
-      closeUserStreams(target.id)
-      for (const model of db.models || []) {
-        if (model.ownerId === target.id) closeOwnerModelStreams(model.id)
-      }
+      revokedSessions = revokeAllUserSessions(target)
     } else {
       target.blocked = false
       delete target.blockedAt
@@ -663,18 +1366,7 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
     if (isOwnerUser(target)) {
       return res.status(403).json({ error: 'owner_protected', message: 'Сессии владельца сервиса нельзя завершить из панели' })
     }
-    let revokedSessions = 0
-    for (const [token, session] of Object.entries(db.sessions || {})) {
-      if (session?.userId === target.id) {
-        if (isSessionActive(session, target)) revokedSessions += 1
-        delete db.sessions[token]
-      }
-    }
-    revokeUserSecrets(target)
-    closeUserStreams(target.id)
-    for (const model of db.models || []) {
-      if (model.ownerId === target.id) closeOwnerModelStreams(model.id)
-    }
+    const revokedSessions = revokeAllUserSessions(target)
     addAudit(req, 'user.revoke_sessions', { type: 'user', id: target.id, label: target.email }, { revokedSessions })
     await persistNow()
     res.json({ ok: true, revokedSessions })

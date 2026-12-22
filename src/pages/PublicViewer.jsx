@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useParams, Link } from 'react-router-dom'
+import { useParams, Link, useSearchParams } from 'react-router-dom'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
 import { useStore } from '../store'
-import { api, getVisitorId, setLinkPassword, getVisitorHeaders } from '../api'
+import { api, getVisitorId, setLinkPassword, getVisitorHeaders, formatBytes } from '../api'
 import { streamSSE } from '../sse'
 import { decodePreviewBuffer } from '../previewCodec'
 import useMediaQuery from '../useMediaQuery'
@@ -20,7 +20,7 @@ import { Spinner } from '../components/ui/Bits'
 import { downloadBlob, downloadSTL, shrinkFactor } from '../utils'
 import {
   DownloadIcon, TrashIcon, MessageIcon, RulerIcon, HomeIcon, CloseIcon, CheckIcon, LinkIcon,
-  MoreIcon, FullscreenIcon, ArrowLeftIcon,
+  MoreIcon, FullscreenIcon, ArrowLeftIcon, ClockIcon,
 } from '../components/ui/icons'
 
 const TABS = [
@@ -61,16 +61,70 @@ function describeLoadError(err, fallback) {
   return err?.data?.message || err?.message || fallback
 }
 
+function linkErrorCode(err) {
+  return err?.data?.error || err?.data?.code || ''
+}
+
+function plural(count, forms) {
+  const n = Math.abs(count) % 100
+  const n1 = n % 10
+  if (n > 10 && n < 20) return forms[2]
+  if (n1 > 1 && n1 < 5) return forms[1]
+  if (n1 === 1) return forms[0]
+  return forms[2]
+}
+
+// Читает тело ответа (в т.ч. бинарный поток модели) чанками, чтобы показывать
+// прогресс загрузки по Content-Length. Без тела/заголовка возвращает arrayBuffer.
+async function readResponseBuffer(response, onProgress) {
+  const lengthHeader = response.headers?.get?.('content-length')
+  const parsedTotal = Number(lengthHeader)
+  const total = Number.isFinite(parsedTotal) && parsedTotal > 0 ? parsedTotal : 0
+  const body = response.body
+  if (!body || typeof body.getReader !== 'function') {
+    const buffer = await response.arrayBuffer()
+    onProgress?.({ loaded: buffer.byteLength, total })
+    return buffer
+  }
+  const reader = body.getReader()
+  const chunks = []
+  let loaded = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value && value.byteLength) {
+        chunks.push(value)
+        loaded += value.byteLength
+        onProgress?.({ loaded, total })
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock?.()
+    } catch {
+      // блокировка уже снята
+    }
+  }
+  const output = new Uint8Array(loaded)
+  let offset = 0
+  for (const chunk of chunks) {
+    output.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return output.buffer
+}
+
 const PUBLIC_TOUR_STEPS = [
   {
     target: 'client-view',
     title: '3D-просмотр модели',
-    text: 'Вращайте изделие мышью или пальцем, приближайте колесом или жестом. Справа — вес, габариты и параметры модели.',
+    text: 'Вращайте изделие мышью или пальцем, приближайте колесом или жестом, двойной клик сбрасывает камеру. Справа — вес, габариты и параметры модели.',
   },
   {
     target: 'client-dock',
     title: 'Инструменты просмотра',
-    text: 'Линейка, правки, сечение, режимы solid / сетка / x-ray, металл и сброс камеры — на нижней панели. Для правки включите иконку сообщения и кликните по изделию.',
+    text: 'Линейка (M), правки (C), сечение (S), режимы solid / сетка / x-ray (1/2/3 или V), ракурсы, металл и сброс камеры (R) — на нижней панели. Для правки включите иконку сообщения и кликните по изделию.',
   },
   {
     target: 'client-download',
@@ -97,7 +151,7 @@ const MOBILE_PUBLIC_TOUR_STEPS = [
   {
     target: 'client-dock',
     title: 'Инструменты просмотра',
-    text: 'Линейка, правка, сечение, режим вида, металл и сброс камеры — на нижней панели. Для правки включите «Правка» и коснитесь изделия.',
+    text: 'Линейка, правка, сечение, режим вида, ракурсы, металл и сброс камеры — на нижней панели. Для правки включите «Правка» и коснитесь изделия.',
   },
   {
     target: 'client-download',
@@ -118,6 +172,15 @@ const MOBILE_PUBLIC_TOUR_STEPS = [
 
 export default function PublicViewer() {
   const { token } = useParams()
+  const [searchParams] = useSearchParams()
+  const ownerPreviewRequested = (() => {
+    if (searchParams.get('preview') === '1') return true
+    if (typeof window === 'undefined') return false
+    const hash = window.location.hash || ''
+    const queryIndex = hash.indexOf('?')
+    if (queryIndex === -1) return false
+    return new URLSearchParams(hash.slice(queryIndex + 1)).get('preview') === '1'
+  })()
   const setModel = useStore((s) => s.setModel)
   const clearModel = useStore((s) => s.clearModel)
   const setStonesTable = useStore((s) => s.setStonesTable)
@@ -130,11 +193,13 @@ export default function PublicViewer() {
   const setExportInkSaver = useStore((s) => s.setExportInkSaver)
   const setExportFormat = useStore((s) => s.setExportFormat)
   const setClippingEnabled = useStore((s) => s.setClippingEnabled)
+  const measurements = useStore((s) => s.measurements)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
   const materials = useStore((s) => s.materials)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
   const modelUrl = useStore((s) => s.modelUrl)
   const isTouchUi = useMediaQuery('(max-width: 1023px), (pointer: coarse)')
+  const finePointer = useMediaQuery('(pointer: fine)')
 
   const [state, setState] = useState('loading')
   const [meta, setMeta] = useState(null)
@@ -175,6 +240,12 @@ export default function PublicViewer() {
   const [tourOpen, setTourOpen] = useState(false)
   const [finishOpen, setFinishOpen] = useState(false)
   const [finishing, setFinishing] = useState(false)
+  const [loadProgress, setLoadProgress] = useState(null)
+  const [unreadCommentIds, setUnreadCommentIds] = useState([])
+  const [syncStoppedByRate, setSyncStoppedByRate] = useState(false)
+  const [isOnline, setIsOnline] = useState(() => (
+    typeof navigator === 'undefined' || navigator.onLine !== false
+  ))
 
   const passwordRef = useRef('')
   const passwordTokenRef = useRef('')
@@ -190,16 +261,29 @@ export default function PublicViewer() {
   const stonesObjectUrlRef = useRef(null)
   const sheetRef = useRef(null)
   const sheetCloseRef = useRef(null)
+  const sheetScrollRef = useRef(null)
+  const sheetDragRef = useRef(null)
+  const sheetResetTimerRef = useRef(null)
+  const moreButtonRef = useRef(null)
+  const moreMenuRef = useRef(null)
+  const prevCommentsRef = useRef(null)
+  const commentsRef = useRef([])
+  const prevMeasurementsLenRef = useRef(measurements.length)
+  const prevCommentsTabVisibleRef = useRef(false)
+
+  commentsRef.current = comments
 
   const visitorLabel = meta?.visitor?.label || ''
   const adminPreview = Boolean(meta?.adminPreview)
   const portfolioView = Boolean(meta?.portfolioView)
-  const readOnlyView = adminPreview || portfolioView
+  const ownerPreview = Boolean(meta?.ownerPreview)
+  const readOnlyView = adminPreview || portfolioView || ownerPreview
+  const canComment = !readOnlyView
   const demoLink = Boolean(meta?.demoLink)
   const canFinish = !readOnlyView && !demoLink
   const model = meta?.model
   const downloadsDisabled = Boolean(model?.downloadsDisabled)
-  const canDownload = !readOnlyView && !downloadsDisabled
+  const canDownload = !adminPreview && !portfolioView && !downloadsDisabled
   const parts = model?.parts || []
   const stonesVersion = model?.stones ? String(model.stones.createdAt || model.stones.size || '') : ''
   const activePart = selectedPart === 'assembly' ? null : parts.find((part) => part.id === selectedPart) || null
@@ -219,12 +303,77 @@ export default function PublicViewer() {
     }
     return counts
   }, [comments])
+  const loadTotal = Number(loadProgress?.total) || 0
+  const loadLoaded = Number(loadProgress?.loaded) || 0
+  const hasLoadTotal = loadTotal > 0
+  const loadPercent = hasLoadTotal
+    ? Math.min(100, Math.max(0, Math.round((loadLoaded / loadTotal) * 100)))
+    : null
+  const commentsTabVisible = tab === 'comments' && (!isTouchUi || panelOpen)
 
   const forgetPassword = useCallback(() => {
     passwordRef.current = ''
     setLinkPassword('')
     clearStoredPassword(token)
   }, [token])
+
+  const publicHeaders = useCallback((extra = {}) => {
+    const headers = { ...getVisitorHeaders(), ...extra }
+    if (ownerPreviewRequested) headers['x-jc-owner-preview'] = '1'
+    return headers
+  }, [ownerPreviewRequested])
+
+  const postPublicEvent = useCallback((payload) => {
+    // В предпросмотре/read-only статистику не пишем (сервер тоже её не учитывает).
+    if (readOnlyView) return Promise.resolve(null)
+    return api.request(`/api/public/${encodeURIComponent(token)}/events`, {
+      method: 'POST',
+      headers: publicHeaders(),
+      body: { ...payload, visitorId: getVisitorId() },
+    })
+  }, [token, readOnlyView, publicHeaders])
+
+  const syncCommentsFromServer = useCallback((nextComments, { markUnread = false } = {}) => {
+    const list = Array.isArray(nextComments) ? nextComments : []
+    const prevMap = prevCommentsRef.current
+    const added = []
+    if (markUnread && prevMap instanceof Map) {
+      for (const comment of list) {
+        if (!comment || !comment.id) continue
+        const prev = prevMap.get(comment.id)
+        if (!prev) {
+          if (comment.authorType === 'designer') added.push(comment.id)
+          continue
+        }
+        const reply = comment.reply || ''
+        const repliedAt = comment.repliedAt || ''
+        const resolved = Boolean(comment.resolved)
+        if (prev.reply !== reply || prev.repliedAt !== repliedAt || prev.resolved !== resolved) {
+          added.push(comment.id)
+        }
+      }
+    }
+    const nextMap = new Map()
+    for (const comment of list) {
+      if (!comment || !comment.id) continue
+      nextMap.set(comment.id, {
+        reply: comment.reply || '',
+        repliedAt: comment.repliedAt || '',
+        resolved: Boolean(comment.resolved),
+      })
+    }
+    prevCommentsRef.current = nextMap
+    setUnreadCommentIds((current) => {
+      const validIds = new Set(list.map((comment) => comment?.id).filter(Boolean))
+      const next = new Set()
+      for (const id of current) {
+        if (validIds.has(id)) next.add(id)
+      }
+      for (const id of added) next.add(id)
+      if (next.size === current.length && current.every((id) => next.has(id))) return current
+      return Array.from(next)
+    })
+  }, [])
 
   const requestPublicMeta = useCallback(async () => {
     // Публичный meta выдаёт одноразовые токены и обновляет view-cookie.
@@ -235,11 +384,11 @@ export default function PublicViewer() {
     metaLockRef.current = new Promise((resolve) => { release = resolve })
     try {
       await previous.catch(() => {})
-      return await api.publicMeta(token)
+      return await api.request(`/api/public/${encodeURIComponent(token)}`, { headers: publicHeaders() })
     } finally {
       release()
     }
-  }, [token])
+  }, [token, publicHeaders])
 
   const loadMeta = useCallback(async ({ mode = 'foreground', pwd } = {}) => {
     const isBackground = mode === 'background'
@@ -257,12 +406,15 @@ export default function PublicViewer() {
         viewerTokenRef.current = ''
         stonesTokenRef.current = ''
         tokenUsedRef.current = { model: '', stones: '' }
+        prevCommentsRef.current = null
+        setUnreadCommentIds([])
         metaRef.current = result
         setMeta(result)
         setError('')
         setPasswordError('')
         setPasswordInput('')
         setSyncError('')
+        setSyncStoppedByRate(false)
         setState('deleted')
         return { ok: false, status: 410, deleted: true }
       }
@@ -278,10 +430,13 @@ export default function PublicViewer() {
         // Локальные правки, отправленные/удалённые во время запроса, не
         // перетираем устаревшим ответом сервера.
         if (commentsVersion === localCommentsVersionRef.current) {
-          setComments(result.model?.comments || [])
+          const nextComments = result.model?.comments || []
+          syncCommentsFromServer(nextComments, { markUnread: true })
+          setComments(nextComments)
         }
         setStonesTable(result.model?.stonesTable || [])
         setSyncError('')
+        setSyncStoppedByRate(false)
         return { ok: true }
       }
       viewerTokenRef.current = result.viewerToken || ''
@@ -292,7 +447,9 @@ export default function PublicViewer() {
       metaRef.current = result
       setMeta(result)
       if (commentsVersion === localCommentsVersionRef.current) {
-        setComments(result.model.comments || [])
+        const nextComments = result.model.comments || []
+        syncCommentsFromServer(nextComments, { markUnread: false })
+        setComments(nextComments)
       }
       setStonesTable(result.model.stonesTable || [])
       setError('')
@@ -300,16 +457,39 @@ export default function PublicViewer() {
       setPasswordInput('')
       setShowPassword(false)
       setSyncError('')
+      setSyncStoppedByRate(false)
       setState('ready')
       return { ok: true }
     } catch (err) {
       if (stale()) return { ok: false, stale: true }
       const status = Number(err?.status || 0)
       const serverMessage = describeLoadError(err, '')
+      const errorCode = linkErrorCode(err)
       const invalidateViewer = () => {
         viewerTokenRef.current = ''
         stonesTokenRef.current = ''
         tokenUsedRef.current = { model: '', stones: '' }
+      }
+      const applyTerminalState = (nextState) => {
+        invalidateViewer()
+        forgetPassword()
+        prevCommentsRef.current = null
+        setUnreadCommentIds([])
+        setError('')
+        setPasswordError('')
+        setPasswordInput('')
+        setSyncError('')
+        setSyncStoppedByRate(false)
+        setState(nextState)
+      }
+
+      if (errorCode === 'link_finished') {
+        applyTerminalState('finished')
+        return { ok: false, status, error: serverMessage, code: errorCode }
+      }
+      if (errorCode === 'link_expired') {
+        applyTerminalState('expired')
+        return { ok: false, status, error: serverMessage, code: errorCode }
       }
 
       if (isBackground) {
@@ -317,18 +497,22 @@ export default function PublicViewer() {
           invalidateViewer()
           forgetPassword()
           setError('')
-          setPasswordInput('')
-          setPasswordError(err?.data?.error === 'bad_password' ? 'Неверный пароль' : '')
+          setPasswordInput(attemptPassword || '')
+          setPasswordError(errorCode === 'bad_password' ? 'Неверный пароль' : '')
           setSyncError('')
+          setSyncStoppedByRate(false)
           setState('locked')
           return { ok: false, status, error: serverMessage }
         }
         if (status === 403 || status === 404 || status === 410) {
           invalidateViewer()
           if (status !== 403) forgetPassword()
+          prevCommentsRef.current = null
+          setUnreadCommentIds([])
           setPasswordError('')
           setError(serverMessage || (status === 403 ? 'Доступ к модели закрыт' : 'Ссылка больше не работает'))
           setSyncError('')
+          setSyncStoppedByRate(false)
           setState(status === 403 ? 'error' : 'missing')
           return { ok: false, status, error: serverMessage }
         }
@@ -339,6 +523,7 @@ export default function PublicViewer() {
           : status === 0
             ? (serverMessage || 'Нет связи с сервером — данные могли устареть')
             : (serverMessage || 'Не удалось обновить данные')
+        if (status === 429) setSyncStoppedByRate(true)
         setSyncError(message)
         return { ok: false, status, error: serverMessage, rateLimited: status === 429 }
       }
@@ -347,8 +532,10 @@ export default function PublicViewer() {
         invalidateViewer()
         forgetPassword()
         setError('')
-        setPasswordInput('')
-        setPasswordError(err?.data?.error === 'bad_password' ? 'Неверный пароль' : '')
+        // Введённый пароль не стираем при ошибке: пользователь должен иметь
+        // возможность поправить опечатку и повторить попытку.
+        setPasswordInput(attemptPassword || '')
+        setPasswordError(errorCode === 'bad_password' ? 'Неверный пароль' : '')
         setState('locked')
         return { ok: false, status: 401 }
       }
@@ -372,6 +559,8 @@ export default function PublicViewer() {
       if (status === 404 || status === 410) {
         invalidateViewer()
         forgetPassword()
+        prevCommentsRef.current = null
+        setUnreadCommentIds([])
         setPasswordError('')
         setError(serverMessage || '')
         setState('missing')
@@ -385,7 +574,7 @@ export default function PublicViewer() {
       setState('error')
       return { ok: false, status, error: serverMessage }
     }
-  }, [token, forgetPassword, setStonesTable, requestPublicMeta])
+  }, [token, forgetPassword, setStonesTable, requestPublicMeta, syncCommentsFromServer])
 
   useEffect(() => {
     mountedRef.current = true
@@ -419,6 +608,8 @@ export default function PublicViewer() {
     }
     localCommentsVersionRef.current += 1
     metaRef.current = null
+    prevCommentsRef.current = null
+    setUnreadCommentIds([])
     setState('loading')
     setMeta(null)
     setComments([])
@@ -431,8 +622,10 @@ export default function PublicViewer() {
     setUnlocking(false)
     setFileError('')
     setFileLoading(false)
+    setLoadProgress(null)
     setStonesError('')
     setSyncError('')
+    setSyncStoppedByRate(false)
     setFileRetryKey(0)
     setFinishOpen(false)
     setFinishing(false)
@@ -457,6 +650,7 @@ export default function PublicViewer() {
       setIsExporting(false)
       setClippingEnabled(false)
       setFileLoading(false)
+      setLoadProgress(null)
       setFileError('')
       setStonesError('')
       setSyncError('')
@@ -475,15 +669,24 @@ export default function PublicViewer() {
     setPasswordError('')
     const result = await loadMeta({ mode: 'unlock', pwd: next })
     if (!mountedRef.current) return
+    // Введённый пароль очищаем только после успешного открытия: при ошибке
+    // (в т.ч. 401 bad_password) поле сохраняет значение для исправления.
     if (result?.ok) setPasswordInput('')
-    else if (result?.status !== 429) setPasswordInput('')
     setUnlocking(false)
   }
 
-  const retryLoad = () => {
+  const retryLoad = useCallback(() => {
     if (stateRef.current === 'loading') return
     setReloadKey((value) => value + 1)
-  }
+  }, [])
+
+  const retryModelLoad = useCallback(() => {
+    setFileError('')
+    setStonesError('')
+    setFileLoading(true)
+    setSelectedComment(null)
+    setFileRetryKey((value) => value + 1)
+  }, [])
 
   const showPasswordForm = () => {
     setError('')
@@ -501,14 +704,19 @@ export default function PublicViewer() {
     let refreshGeneration = 0
     const part = selectedPart === 'assembly' ? null : (model.parts || []).find((item) => item.id === selectedPart)
     const baseUrl = part
-      ? `/api/public/${token}/model?part=${encodeURIComponent(part.id)}`
-      : `/api/public/${token}/model`
+      ? `/api/public/${encodeURIComponent(token)}/model?part=${encodeURIComponent(part.id)}`
+      : `/api/public/${encodeURIComponent(token)}/model`
 
     const isActive = () => !cancelled && !signal.aborted
     const abortError = () => {
       const error = new Error('Загрузка отменена')
       error.name = 'AbortError'
       return error
+    }
+    const invalidateViewerTokens = () => {
+      viewerTokenRef.current = ''
+      stonesTokenRef.current = ''
+      tokenUsedRef.current = { model: '', stones: '' }
     }
 
     setFileError('')
@@ -523,7 +731,46 @@ export default function PublicViewer() {
       let fresh
       try {
         fresh = await requestPublicMeta()
-      } catch {
+      } catch (err) {
+        if (!isActive()) return false
+        const code = linkErrorCode(err)
+        const status = Number(err?.status || 0)
+        if (code === 'link_finished' || code === 'link_expired') {
+          invalidateViewerTokens()
+          forgetPassword()
+          prevCommentsRef.current = null
+          setUnreadCommentIds([])
+          setError('')
+          setPasswordError('')
+          setPasswordInput('')
+          setSyncError('')
+          setLoadProgress(null)
+          setState(code === 'link_finished' ? 'finished' : 'expired')
+          throw abortError()
+        }
+        if (status === 401) {
+          invalidateViewerTokens()
+          forgetPassword()
+          setError('')
+          setPasswordError(code === 'bad_password' ? 'Неверный пароль' : '')
+          setPasswordInput((value) => value || passwordRef.current || '')
+          setLoadProgress(null)
+          setState('locked')
+          throw abortError()
+        }
+        if (status === 403 || status === 404 || status === 410) {
+          invalidateViewerTokens()
+          if (status !== 403) {
+            forgetPassword()
+            prevCommentsRef.current = null
+            setUnreadCommentIds([])
+          }
+          setPasswordError('')
+          setError(describeLoadError(err, status === 403 ? 'Доступ к модели закрыт' : 'Ссылка больше не работает'))
+          setLoadProgress(null)
+          setState(status === 403 ? 'error' : 'missing')
+          throw abortError()
+        }
         return false
       }
       // Устаревший ответ (отменённый эффект или более новый refresh) не должен
@@ -531,15 +778,16 @@ export default function PublicViewer() {
       if (!isActive() || generation !== refreshGeneration) return false
       if (fresh?.deleted) {
         forgetPassword()
-        viewerTokenRef.current = ''
-        stonesTokenRef.current = ''
-        tokenUsedRef.current = { model: '', stones: '' }
+        invalidateViewerTokens()
+        prevCommentsRef.current = null
+        setUnreadCommentIds([])
         metaRef.current = fresh
         setMeta(fresh)
         setError('')
         setPasswordError('')
         setPasswordInput('')
         setSyncError('')
+        setLoadProgress(null)
         setState('deleted')
         throw abortError()
       }
@@ -551,7 +799,9 @@ export default function PublicViewer() {
       setMeta(fresh)
       if (fresh.model?.name) useStore.getState().setModelName?.(fresh.model.name)
       if (commentsVersion === localCommentsVersionRef.current) {
-        setComments(fresh.model?.comments || [])
+        const nextComments = fresh.model?.comments || []
+        syncCommentsFromServer(nextComments, { markUnread: true })
+        setComments(nextComments)
       }
       setStonesTable(fresh.model?.stonesTable || [])
       return true
@@ -559,7 +809,7 @@ export default function PublicViewer() {
 
     const fetchPreviewBlob = async (url, kind = 'model') => {
       const request = async (tokenValue) => {
-        const headers = getVisitorHeaders()
+        const headers = publicHeaders()
         if (tokenValue) headers['x-jewelcast-view'] = tokenValue
         const response = await fetch(url, { credentials: 'include', headers, signal })
         return { response, tokenUsed: tokenValue }
@@ -587,7 +837,11 @@ export default function PublicViewer() {
       }
       if (tokenUsed && tokenFor(kind) === tokenUsed) tokenUsedRef.current[kind] = tokenUsed
       const encoding = response.headers.get('x-jewelcast-encoding') || ''
-      const raw = await response.arrayBuffer()
+      const raw = await readResponseBuffer(response, (progress) => {
+        if (kind === 'model' && isActive()) {
+          setLoadProgress({ loaded: progress.loaded, total: progress.total })
+        }
+      })
       if (!isActive()) throw abortError()
       const decoded = decodePreviewBuffer(raw, tokenUsed, encoding, `visitor:${getVisitorId().slice(0, 16)}`)
       return new Blob([decoded], { type: 'model/stl' })
@@ -595,6 +849,7 @@ export default function PublicViewer() {
 
     const loadPart = async () => {
       try {
+        setLoadProgress({ loaded: 0, total: 0 })
         const currentModelToken = tokenFor('model')
         if (currentModelToken && tokenUsedRef.current.model === currentModelToken) {
           await refreshTokens()
@@ -602,6 +857,7 @@ export default function PublicViewer() {
         }
         const blob = await fetchPreviewBlob(baseUrl, 'model')
         if (!isActive()) return
+        setLoadProgress(null)
         const nextUrl = URL.createObjectURL(blob)
         const previousUrl = modelObjectUrlRef.current
         modelObjectUrlRef.current = nextUrl
@@ -641,7 +897,7 @@ export default function PublicViewer() {
               await refreshTokens()
               if (!isActive()) return
             }
-            const stonesBlob = await fetchPreviewBlob(`/api/public/${token}/stones?v=${encodeURIComponent(stonesVersion)}`, 'stones')
+            const stonesBlob = await fetchPreviewBlob(`/api/public/${encodeURIComponent(token)}/stones?v=${encodeURIComponent(stonesVersion)}`, 'stones')
             if (!isActive()) return
             const nextStonesUrl = URL.createObjectURL(stonesBlob)
             const previousStonesUrl = stonesObjectUrlRef.current
@@ -658,6 +914,7 @@ export default function PublicViewer() {
         }
       } catch (err) {
         if (isActive() && err?.name !== 'AbortError') {
+          setLoadProgress(null)
           setFileError(err?.message || 'Не удалось загрузить файл модели')
           setFileLoading(false)
         }
@@ -669,6 +926,7 @@ export default function PublicViewer() {
       controller.abort()
       // Текущую модель не очищаем: при смене детали/ошибке старая модель
       // остаётся на экране, а оверлей загрузки снимается по завершении запроса.
+      setLoadProgress(null)
       clearMeasurements()
       setActiveTool('select')
       setIsExporting(false)
@@ -682,7 +940,9 @@ export default function PublicViewer() {
   ])
 
   useEffect(() => {
-    if (state !== 'ready' || !model?.fileUrl || readOnlyView) return undefined
+    // Владельческий предпросмотр тоже получает живые обновления (read-only),
+    // а админ-предпросмотр и портфолио — нет.
+    if (state !== 'ready' || !model?.fileUrl || adminPreview || portfolioView) return undefined
     const controller = new AbortController()
     const { signal } = controller
     let refreshTimer = null
@@ -691,6 +951,7 @@ export default function PublicViewer() {
     let attempt = 0
     let refreshAttempt = 0
     let refreshStopped = false
+    let stoppedByRateLimit = false
     let disposed = false
     const relevantEvents = new Set(['model-updated', 'comment-added', 'comment-updated', 'comment-deleted'])
 
@@ -723,6 +984,20 @@ export default function PublicViewer() {
       signal.addEventListener('abort', done, { once: true })
     })
 
+    const waitUntilVisible = () => new Promise((resolve) => {
+      if (signal.aborted || typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+        resolve()
+        return
+      }
+      const done = () => {
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', done)
+        signal.removeEventListener('abort', done)
+        resolve()
+      }
+      document.addEventListener('visibilitychange', done)
+      signal.addEventListener('abort', done, { once: true })
+    })
+
     const clearRefreshTimers = () => {
       if (refreshTimer) clearTimeout(refreshTimer)
       refreshTimer = null
@@ -740,12 +1015,18 @@ export default function PublicViewer() {
       const result = await loadMeta({ mode: 'background' })
       if (signal.aborted || disposed) return
       if (result?.ok || result?.stale) {
-        if (result?.ok) refreshAttempt = 0
+        if (result?.ok) {
+          refreshAttempt = 0
+          stoppedByRateLimit = false
+          setSyncStoppedByRate(false)
+        }
         return
       }
       const status = Number(result?.status || 0)
       if (status === 429) {
         refreshStopped = true
+        stoppedByRateLimit = true
+        setSyncStoppedByRate(true)
         return
       }
       if (status === 0 || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
@@ -777,6 +1058,9 @@ export default function PublicViewer() {
       const kind = payload.kind
       if (kind === 'connected') {
         attempt = 0
+        stoppedByRateLimit = false
+        setSyncStoppedByRate(false)
+        setSyncError('')
         return
       }
       if (kind === 'comment-added' && payload.authorType === 'designer') {
@@ -827,7 +1111,7 @@ export default function PublicViewer() {
       clearRefreshTimers()
     }
     const onOnline = () => {
-      if (signal.aborted || disposed) return
+      if (signal.aborted || disposed || stoppedByRateLimit) return
       refreshStopped = false
       refreshAttempt = 0
       setSyncError('')
@@ -840,6 +1124,12 @@ export default function PublicViewer() {
 
     const connect = async () => {
       while (!signal.aborted && !disposed) {
+        // Не переподключаемся, пока вкладка скрыта: ждём возвращения на страницу.
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          await waitUntilVisible()
+          if (signal.aborted || disposed) break
+          continue
+        }
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
           setSyncError('Нет сети — обновление приостановлено')
           refreshStopped = true
@@ -854,8 +1144,8 @@ export default function PublicViewer() {
           if (!streamError) streamError = err || new Error('SSE error')
         }
         try {
-          const result = await streamSSE(`/api/public/${token}/stream`, {
-            headers: getVisitorHeaders(),
+          const result = await streamSSE(`/api/public/${encodeURIComponent(token)}/stream`, {
+            headers: publicHeaders(),
             signal,
             onMessage: handlePayload,
             onError,
@@ -879,6 +1169,8 @@ export default function PublicViewer() {
           }
           if (result?.status === 429) {
             refreshStopped = true
+            stoppedByRateLimit = true
+            setSyncStoppedByRate(true)
             break
           }
           if (result?.status === 0 || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
@@ -899,6 +1191,8 @@ export default function PublicViewer() {
           // до ручного «Повторить».
           setSyncError('Слишком много запросов — обновление приостановлено')
           refreshStopped = true
+          stoppedByRateLimit = true
+          setSyncStoppedByRate(true)
           break
         }
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -910,8 +1204,17 @@ export default function PublicViewer() {
           setSyncError('')
           continue
         }
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          await waitUntilVisible()
+          if (signal.aborted || disposed) break
+        }
         attempt = Math.min(attempt + 1, 10)
         await wait(backoffDelay(attempt))
+        if (signal.aborted || disposed) break
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          await waitUntilVisible()
+          if (signal.aborted || disposed) break
+        }
       }
     }
     connect()
@@ -925,7 +1228,7 @@ export default function PublicViewer() {
       controller.abort()
       runStreamCleanup()
     }
-  }, [state, model?.fileUrl, token, readOnlyView, loadMeta, syncRetryKey])
+  }, [state, model?.fileUrl, token, adminPreview, portfolioView, loadMeta, syncRetryKey, publicHeaders])
 
   useEffect(() => {
     if (state !== 'ready' || !model || readOnlyView) return
@@ -954,7 +1257,7 @@ export default function PublicViewer() {
   }, [canDownload])
 
   useEffect(() => {
-    if (!readOnlyView && !downloadsDisabled) return undefined
+    if (canDownload) return undefined
     const onKeyDown = (event) => {
       if ((event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 's') {
         event.preventDefault()
@@ -962,7 +1265,7 @@ export default function PublicViewer() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [readOnlyView, downloadsDisabled])
+  }, [canDownload])
 
   const hideHint = useCallback(() => {
     setShowGestureHint(false)
@@ -1101,6 +1404,174 @@ export default function PublicViewer() {
     if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
   }, [])
 
+  // Аналитика замеров: отправляем только при добавлении нового замера,
+  // не при очистке и не начальном монтировании; сервер дедуплицирует 2 c.
+  useEffect(() => {
+    const count = measurements.length
+    const previous = prevMeasurementsLenRef.current
+    prevMeasurementsLenRef.current = count
+    if (count <= previous) return
+    if (readOnlyView || state !== 'ready') return
+    postPublicEvent({ type: 'measure' }).catch(() => {})
+  }, [measurements.length, readOnlyView, state, postPublicEvent])
+
+  // Непрочитанные ответы дизайнера сбрасываются, когда пользователь открывает вкладку правок.
+  useEffect(() => {
+    const wasVisible = prevCommentsTabVisibleRef.current
+    prevCommentsTabVisibleRef.current = commentsTabVisible
+    if (commentsTabVisible && !wasVisible) setUnreadCommentIds([])
+  }, [commentsTabVisible])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const update = () => setIsOnline(typeof navigator === 'undefined' || navigator.onLine !== false)
+    window.addEventListener('online', update)
+    window.addEventListener('offline', update)
+    update()
+    return () => {
+      window.removeEventListener('online', update)
+      window.removeEventListener('offline', update)
+    }
+  }, [])
+
+  // При возвращении сети повторяем то, что не удалось: загрузку, файл модели или синхронизацию.
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const onOnline = () => {
+      if (stateRef.current === 'error') {
+        retryLoad()
+        return
+      }
+      if (stateRef.current !== 'ready') return
+      if (fileError) retryModelLoad()
+      if (syncError && !syncStoppedByRate) setSyncRetryKey((value) => value + 1)
+    }
+    window.addEventListener('online', onOnline)
+    return () => window.removeEventListener('online', onOnline)
+  }, [fileError, syncError, syncStoppedByRate, retryLoad, retryModelLoad])
+
+  // Возврат на вкладку: обновляем метаданные и переподключаем SSE с нулевым backoff.
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') return
+      if (stateRef.current !== 'ready') return
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSyncError('Нет сети — обновление приостановлено')
+        return
+      }
+      if (syncStoppedByRate) return
+      loadMeta({ mode: 'background' })
+      if (!adminPreview && !portfolioView) setSyncRetryKey((value) => value + 1)
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [loadMeta, syncStoppedByRate, adminPreview, portfolioView])
+
+  // Горячие клавиши публичного просмотрщика. Capture-фаза нужна, чтобы Escape
+  // при активном замере не дошёл до глобального обработчика App и не сбросил всё.
+  useEffect(() => {
+    if (state !== 'ready') return undefined
+    const onKeyDown = (event) => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+      const target = event.target
+      if (target && typeof target.closest === 'function' && target.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]')) return
+      if (target?.isContentEditable) return
+      if (document.querySelector('[role="dialog"]')) return
+      if (moreOpen) return
+      const store = useStore.getState()
+      if (event.key === 'Escape') {
+        if (store.measureStart) {
+          event.preventDefault()
+          event.stopPropagation()
+          store.setMeasureStart(null)
+        }
+        return
+      }
+      if (event.repeat) return
+      const code = String(event.code || '')
+      const letter = /^Key[A-Z]$/.test(code) ? code.slice(3).toLowerCase() : String(event.key || '').toLowerCase()
+      const digit = /^Digit[1-3]$/.test(code)
+        ? code.slice(5)
+        : /^Numpad[1-3]$/.test(code)
+          ? code.slice(6)
+          : event.key
+      if (letter === 'r') {
+        event.preventDefault()
+        store.resetCamera()
+        return
+      }
+      if (letter === 'm') {
+        event.preventDefault()
+        store.setActiveTool(store.activeTool === 'measure' ? 'select' : 'measure')
+        return
+      }
+      if (letter === 'c') {
+        if (!canComment) return
+        event.preventDefault()
+        store.setActiveTool(store.activeTool === 'comment' ? 'select' : 'comment')
+        return
+      }
+      if (letter === 's') {
+        event.preventDefault()
+        const next = !store.clippingEnabled
+        store.setClippingEnabled(next)
+        if (next) store.setClippingHeight(0)
+        return
+      }
+      if (letter === 'v') {
+        event.preventDefault()
+        const order = ['solid', 'wireframe', 'xray']
+        const index = order.indexOf(store.viewMode)
+        store.setViewMode(order[(index + 1) % order.length])
+        return
+      }
+      if (digit === '1') {
+        event.preventDefault()
+        store.setViewMode('solid')
+        return
+      }
+      if (digit === '2') {
+        event.preventDefault()
+        store.setViewMode('wireframe')
+        return
+      }
+      if (digit === '3') {
+        event.preventDefault()
+        store.setViewMode('xray')
+        return
+      }
+      if (letter === 'f') {
+        event.preventDefault()
+        toggleFocus()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [state, canComment, moreOpen, toggleFocus])
+
+  useEffect(() => {
+    if (!moreOpen) return undefined
+    const frame = requestAnimationFrame(() => {
+      const first = moreMenuRef.current?.querySelector('[role="menuitem"]:not([disabled])')
+      first?.focus?.({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [moreOpen])
+
+  useEffect(() => {
+    if (!moreOpen) return undefined
+    const onKeyDown = (event) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      setMoreOpen(false)
+      moreButtonRef.current?.focus?.()
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [moreOpen])
+
   useEffect(() => {
     if (!toast) return undefined
     const timer = setTimeout(() => setToast(''), 3000)
@@ -1124,6 +1595,7 @@ export default function PublicViewer() {
 
   const annotations = activeComments
   const unresolvedCount = annotations.filter((comment) => !comment.resolved).length
+  const totalUnresolvedCount = comments.filter((comment) => !comment.resolved && !comment.hidden).length
 
   const handleSheetKeyDown = (event) => {
     if (event.key === 'Escape') {
@@ -1158,39 +1630,85 @@ export default function PublicViewer() {
     }
   }
 
+  const closeMoreMenu = useCallback((restoreFocus = false) => {
+    setMoreOpen(false)
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => moreButtonRef.current?.focus?.())
+    }
+  }, [])
+
+  const handleMoreMenuKeyDown = (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      setMoreOpen(false)
+      moreButtonRef.current?.focus?.()
+      return
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    const items = Array.from(moreMenuRef.current?.querySelectorAll('[role="menuitem"]:not([disabled])') || [])
+    if (!items.length) return
+    const current = items.indexOf(document.activeElement)
+    let next = current
+    if (event.key === 'ArrowDown') next = current < 0 ? 0 : (current + 1) % items.length
+    else if (event.key === 'ArrowUp') next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = items.length - 1
+    items[next]?.focus?.()
+  }
+
   const handleAnnotationClick = useCallback((point) => {
     if (readOnlyView) return
     setCommentPoint(point)
     setCommentOpen(true)
   }, [readOnlyView])
 
-  const handleSelectAnnotation = useCallback((comment) => {
+  const handleSelectComment = useCallback((comment) => {
+    if (!comment) return
     setSelectedComment(comment)
+    if (comment.id) setUnreadCommentIds((current) => current.filter((id) => id !== comment.id))
     setTab('comments')
     setPanelOpen(true)
+    // Комментарий может относиться к другой детали — переключаем деталь,
+    // выбранный комментарий сохраняется, а эффект загрузки подгрузит её STL.
+    const partId = comment.partId || 'assembly'
+    const currentParts = metaRef.current?.model?.parts || []
+    if (partId === 'assembly' || currentParts.some((part) => part.id === partId)) {
+      setSelectedPart((current) => (current === partId ? current : partId))
+    }
   }, [])
+
+  const handleSelectAnnotation = handleSelectComment
 
   const handleUserInteract = useCallback(() => {
     if (showGestureHint) hideHint()
   }, [showGestureHint, hideHint])
 
   const startComment = () => {
+    if (readOnlyView) return
     setPanelOpen(false)
     setTab('comments')
     setActiveTool('comment')
   }
 
   const saveComment = async ({ text, sketch, point }) => {
+    if (readOnlyView) return false
     setSavingComment(true)
     setError('')
     try {
-      const result = await api.publicComment(token, { text, sketch, point, partId: selectedPart })
+      const result = await api.request(`/api/public/${encodeURIComponent(token)}/comments`, {
+        method: 'POST',
+        headers: publicHeaders(),
+        body: { text, sketch, point, partId: selectedPart, visitorId: getVisitorId() },
+      })
       localCommentsVersionRef.current += 1
-      setComments((prev) => (
-        prev.some((comment) => comment.id === result.comment.id)
-          ? prev.map((comment) => (comment.id === result.comment.id ? result.comment : comment))
-          : [...prev, result.comment]
-      ))
+      const base = commentsRef.current
+      const nextComments = base.some((comment) => comment.id === result.comment.id)
+        ? base.map((comment) => (comment.id === result.comment.id ? result.comment : comment))
+        : [...base, result.comment]
+      syncCommentsFromServer(nextComments, { markUnread: false })
+      setComments(nextComments)
       setSelectedComment(result.comment)
       setCommentOpen(false)
       setCommentPoint(null)
@@ -1199,22 +1717,31 @@ export default function PublicViewer() {
       setPanelOpen(true)
       setError('')
       setToast('Правка отправлена дизайнеру')
+      return true
     } catch (err) {
       setError(err.message || 'Не удалось отправить правку')
+      return false
     } finally {
       setSavingComment(false)
     }
   }
 
   const deleteComment = async () => {
-    if (!commentToDelete) return
+    if (!commentToDelete || readOnlyView) return
     const target = commentToDelete
     setDeletingComment(true)
     setError('')
     try {
-      await api.publicDeleteComment(token, target.id)
+      await api.request(`/api/public/${encodeURIComponent(token)}/comments/${encodeURIComponent(target.id)}`, {
+        method: 'DELETE',
+        headers: publicHeaders(),
+        body: { visitorId: getVisitorId() },
+      })
       localCommentsVersionRef.current += 1
-      setComments((prev) => prev.filter((comment) => comment.id !== target.id))
+      const nextComments = commentsRef.current.filter((comment) => comment.id !== target.id)
+      syncCommentsFromServer(nextComments, { markUnread: false })
+      setComments(nextComments)
+      setUnreadCommentIds((current) => current.filter((id) => id !== target.id))
       if (selectedComment?.id === target.id) setSelectedComment(null)
       setCommentToDelete(null)
       setError('')
@@ -1237,9 +1764,9 @@ export default function PublicViewer() {
       if (Number.isFinite(safeShrink) && safeShrink > 0 && safeShrink <= 25) {
         params.set('shrinkPct', String(safeShrink))
       }
-      const response = await fetch(`/api/public/${token}/model?${params.toString()}`, {
+      const response = await fetch(`/api/public/${encodeURIComponent(token)}/model?${params.toString()}`, {
         credentials: 'include',
-        headers: getVisitorHeaders(),
+        headers: publicHeaders(),
       })
       if (!response.ok) {
         let message = 'Не удалось скачать модель'
@@ -1296,7 +1823,7 @@ export default function PublicViewer() {
     setExportFormat(format)
     setIsExporting(true)
     setDownload({ open: false, kind: 'card' })
-    api.publicEvent(token, { type: 'download-card', shrinkPct: 0 }).catch(() => {})
+    postPublicEvent({ type: 'download-card', shrinkPct: 0 }).catch(() => {})
     setToast('Готовим техкарту — файл скачается автоматически')
   }
 
@@ -1313,7 +1840,7 @@ export default function PublicViewer() {
     setFinishing(true)
     setError('')
     try {
-      await api.publicEvent(token, { type: 'no-edits' })
+      await postPublicEvent({ type: 'no-edits' })
       forgetPassword()
       setFinishOpen(false)
       setError('')
@@ -1326,10 +1853,15 @@ export default function PublicViewer() {
   }
 
   const deleteForMe = async () => {
+    if (readOnlyView) return
     setDeleting(true)
     setError('')
     try {
-      await api.publicDelete(token)
+      await api.request(`/api/public/${encodeURIComponent(token)}/delete`, {
+        method: 'POST',
+        headers: publicHeaders(),
+        body: { visitorId: getVisitorId() },
+      })
       forgetPassword()
       setError('')
       setState('deleted')
@@ -1340,18 +1872,117 @@ export default function PublicViewer() {
     }
   }
 
-  const retryModelLoad = () => {
-    setFileError('')
-    setStonesError('')
-    setFileLoading(true)
-    setSelectedComment(null)
-    setFileRetryKey((value) => value + 1)
-  }
-
   const retrySync = () => {
     setSyncError('')
+    setSyncStoppedByRate(false)
     setSyncRetryKey((value) => value + 1)
     loadMeta({ mode: 'background' })
+  }
+
+  // Свайп вниз по ручке/шапке мобильной шторки закрывает её (если контент
+  // прокручен к началу). Живой transform пишем напрямую в DOM без ререндеров.
+  const clearSheetDragStyles = useCallback(() => {
+    if (sheetResetTimerRef.current) {
+      window.clearTimeout(sheetResetTimerRef.current)
+      sheetResetTimerRef.current = null
+    }
+    const sheet = sheetRef.current
+    if (sheet) {
+      sheet.style.transform = ''
+      sheet.style.transition = ''
+    }
+  }, [])
+
+  useEffect(() => {
+    sheetDragRef.current = null
+    clearSheetDragStyles()
+    return clearSheetDragStyles
+  }, [panelOpen, clearSheetDragStyles])
+
+  const startSheetDrag = (event) => {
+    if (event.isPrimary === false) return
+    if (event.pointerType === 'mouse' && event.button !== 0) return
+    if (event.target && typeof event.target.closest === 'function' && event.target.closest('button, a, input, textarea, select, [role="button"]')) return
+    const scroller = sheetScrollRef.current
+    if (scroller && scroller.scrollTop > 0) return
+    if (sheetResetTimerRef.current) {
+      window.clearTimeout(sheetResetTimerRef.current)
+      sheetResetTimerRef.current = null
+    }
+    const sheet = sheetRef.current
+    if (sheet) {
+      sheet.style.transition = 'none'
+      sheet.style.transform = ''
+    }
+    sheetDragRef.current = {
+      pointerId: event.pointerId,
+      startY: event.clientY,
+      startTime: performance.now(),
+      lastY: event.clientY,
+      active: true,
+    }
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId)
+    } catch {
+      // ignore
+    }
+  }
+
+  const moveSheetDrag = (event) => {
+    const drag = sheetDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    drag.lastY = event.clientY
+    const deltaY = event.clientY - drag.startY
+    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    if (reduced) return
+    const sheet = sheetRef.current
+    if (!sheet) return
+    if (deltaY > 0) {
+      if (event.cancelable) event.preventDefault()
+      const maxShift = typeof window !== 'undefined' ? (window.innerHeight || 800) : 800
+      sheet.style.transform = `translateY(${Math.min(deltaY, maxShift)}px)`
+    } else {
+      sheet.style.transform = ''
+    }
+  }
+
+  const endSheetDrag = (event, cancelled = false) => {
+    const drag = sheetDragRef.current
+    if (!drag || (event && drag.pointerId !== event.pointerId)) return
+    sheetDragRef.current = null
+    try {
+      event?.currentTarget?.releasePointerCapture?.(drag.pointerId)
+    } catch {
+      // ignore
+    }
+    const endY = event?.clientY ?? drag.lastY
+    const peakY = Math.max(endY, drag.lastY)
+    const deltaY = Math.max(0, peakY - drag.startY)
+    const elapsed = Math.max(1, performance.now() - drag.startTime)
+    const velocity = deltaY / elapsed
+    const shouldClose = !cancelled && (deltaY > 90 || (deltaY > 24 && velocity > 0.5))
+    if (shouldClose) {
+      clearSheetDragStyles()
+      setPanelOpen(false)
+      return
+    }
+    const sheet = sheetRef.current
+    if (!sheet) return
+    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    if (reduced) {
+      sheet.style.transform = ''
+      sheet.style.transition = ''
+      return
+    }
+    sheet.style.transition = 'transform 160ms ease-out'
+    sheet.style.transform = ''
+    sheetResetTimerRef.current = window.setTimeout(() => {
+      sheetResetTimerRef.current = null
+      if (sheetRef.current) {
+        sheetRef.current.style.transition = ''
+        sheetRef.current.style.transform = ''
+      }
+    }, 180)
   }
 
   const handleExportError = useCallback((message) => {
@@ -1361,17 +1992,17 @@ export default function PublicViewer() {
 
   if (state === 'loading') {
     return (
-      <div className="brand-bg viewport-shell flex flex-col items-center justify-center gap-4 bg-bg text-muted">
+      <main id="main-content" className="brand-bg viewport-shell flex flex-col items-center justify-center gap-4 bg-bg text-muted">
         <Logo />
         <Spinner className="w-6 h-6" />
-        <div className="text-xs">Открываем модель…</div>
-      </div>
+        <div className="text-xs">{isOnline ? 'Открываем модель…' : 'Нет сети — подключаемся…'}</div>
+      </main>
     )
   }
 
   if (state === 'deleted') {
     return (
-      <div className="brand-bg viewport-min bg-bg text-text flex flex-col">
+      <main id="main-content" className="brand-bg viewport-min bg-bg text-text flex flex-col">
         <PublicHeader minimal />
         <div className="flex-1 flex items-center justify-center px-6">
           <div className="max-w-md text-center">
@@ -1388,39 +2019,79 @@ export default function PublicViewer() {
             </Link>
           </div>
         </div>
-      </div>
+      </main>
     )
   }
 
   if (state === 'finished') {
     return (
-      <div className="brand-bg viewport-min bg-bg text-text flex flex-col">
+      <main id="main-content" className="brand-bg viewport-min bg-bg text-text flex flex-col">
         <PublicHeader minimal />
         <div className="flex-1 flex items-center justify-center px-6">
           <div className="max-w-md text-center">
             <div className="w-14 h-14 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 flex items-center justify-center mx-auto">
               <CheckIcon className="w-6 h-6" />
             </div>
-            <h1 className="text-xl font-bold text-white mt-5">Всё готово!</h1>
-            <p className="text-sm text-muted mt-3 leading-relaxed">
-              Ссылка закрыта и больше не открывается. Дизайнер увидит отметку «Всё готово» в кабинете и аналитике;
-              уведомление придёт, если у него подключён Telegram.
+            <h1 className="text-xl font-bold text-white mt-5">Ссылка закрыта</h1>
+            <p className="text-sm text-muted mt-3 leading-relaxed" role="status">
+              Ссылка закрыта клиентом — попросите дизайнера создать новую. Эта ссылка больше не открывается.
             </p>
             <p className="text-xs text-amber-200/80 mt-2 leading-relaxed">
-              Если позже понадобятся изменения, попросите у дизайнера новую ссылку — эта уже не восстановится.
+              Дизайнер увидит отметку «Всё готово» в кабинете и аналитике. Если понадобятся изменения,
+              он создаст новую ссылку — эта уже не восстановится.
             </p>
-            <Link to="/" className="inline-flex mt-6 min-h-11 h-11 px-4 items-center justify-center rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition">
-              На главную JewelCast
-            </Link>
+            <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+              <Link to="/" className="inline-flex min-h-11 h-11 px-4 items-center justify-center rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition">
+                На главную JewelCast
+              </Link>
+              <button
+                type="button"
+                onClick={retryLoad}
+                className="min-h-11 h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition"
+              >
+                Проверить снова
+              </button>
+            </div>
           </div>
         </div>
-      </div>
+      </main>
+    )
+  }
+
+  if (state === 'expired') {
+    return (
+      <main id="main-content" className="brand-bg viewport-min bg-bg text-text flex flex-col">
+        <PublicHeader minimal />
+        <div className="flex-1 flex items-center justify-center px-6">
+          <div className="max-w-md text-center">
+            <div className="w-14 h-14 rounded-full bg-amber-400/10 border border-amber-400/30 text-amber-200 flex items-center justify-center mx-auto">
+              <ClockIcon className="w-6 h-6" />
+            </div>
+            <h1 className="text-xl font-bold text-white mt-5">Срок действия ссылки истёк</h1>
+            <p className="text-sm text-muted mt-3 leading-relaxed" role="status">
+              Срок действия ссылки истёк. Попросите дизайнера создать новую ссылку, чтобы снова открыть модель.
+            </p>
+            <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+              <Link to="/" className="inline-flex min-h-11 h-11 px-4 items-center justify-center rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition">
+                На главную JewelCast
+              </Link>
+              <button
+                type="button"
+                onClick={retryLoad}
+                className="min-h-11 h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition"
+              >
+                Проверить снова
+              </button>
+            </div>
+          </div>
+        </div>
+      </main>
     )
   }
 
   if (state === 'locked') {
     return (
-      <div className="brand-bg viewport-min bg-bg text-text flex flex-col">
+      <main id="main-content" className="brand-bg viewport-min bg-bg text-text flex flex-col">
         <header className="safe-header border-b border-border flex items-center justify-between">
           <span className="text-[10px] uppercase tracking-[0.18em] text-muted">Просмотр модели</span>
           <Logo compact />
@@ -1445,8 +2116,11 @@ export default function PublicViewer() {
                 value={passwordInput}
                 onChange={(event) => { setPasswordInput(event.target.value); setPasswordError('') }}
                 placeholder="Введите пароль"
-                autoFocus
+                autoFocus={finePointer}
                 autoComplete="current-password"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 aria-label="Пароль"
                 aria-invalid={passwordError ? 'true' : undefined}
                 aria-describedby={passwordError ? 'public-viewer-password-error' : undefined}
@@ -1467,6 +2141,11 @@ export default function PublicViewer() {
                 {passwordError}
               </div>
             )}
+            {!isOnline && (
+              <div role="status" className="mt-2 text-xs text-amber-200 leading-relaxed">
+                Нет сети — проверьте подключение и попробуйте снова.
+              </div>
+            )}
             <button
               type="submit"
               disabled={unlocking}
@@ -1477,13 +2156,13 @@ export default function PublicViewer() {
             </button>
           </form>
         </div>
-      </div>
+      </main>
     )
   }
 
   if (state === 'rate_limited') {
     return (
-      <div className="brand-bg viewport-min bg-bg text-text flex flex-col">
+      <main id="main-content" className="brand-bg viewport-min bg-bg text-text flex flex-col">
         <PublicHeader minimal />
         <div className="flex-1 flex items-center justify-center px-6">
           <div className="max-w-md text-center">
@@ -1518,13 +2197,13 @@ export default function PublicViewer() {
             </div>
           </div>
         </div>
-      </div>
+      </main>
     )
   }
 
   if (state === 'missing') {
     return (
-      <div className="brand-bg viewport-min bg-bg text-text flex flex-col">
+      <main id="main-content" className="brand-bg viewport-min bg-bg text-text flex flex-col">
         <PublicHeader minimal />
         <div className="flex-1 flex items-center justify-center px-6">
           <div className="max-w-md text-center">
@@ -1552,22 +2231,26 @@ export default function PublicViewer() {
             </div>
           </div>
         </div>
-      </div>
+      </main>
     )
   }
 
   if (state === 'error') {
     return (
-      <div className="brand-bg viewport-min bg-bg text-text flex flex-col">
+      <main id="main-content" className="brand-bg viewport-min bg-bg text-text flex flex-col">
         <PublicHeader minimal />
         <div className="flex-1 flex items-center justify-center px-6">
           <div className="max-w-md text-center">
             <div className="w-14 h-14 rounded-full bg-panelLight border border-border text-muted flex items-center justify-center mx-auto">
               <LinkIcon className="w-6 h-6" />
             </div>
-            <h1 className="text-xl font-bold text-white mt-5">Не удалось загрузить модель</h1>
+            <h1 className="text-xl font-bold text-white mt-5">
+              {isOnline ? 'Не удалось загрузить модель' : 'Нет сети'}
+            </h1>
             <p className="text-sm text-muted mt-3 leading-relaxed" role="alert">
-              {error || 'Проверьте подключение к интернету и попробуйте ещё раз.'}
+              {!isOnline
+                ? 'Нет сети — проверьте подключение к интернету и попробуйте ещё раз.'
+                : error || 'Проверьте подключение к интернету и попробуйте ещё раз.'}
             </p>
             <div className="mt-6 flex flex-wrap justify-center gap-2.5">
               <button
@@ -1593,7 +2276,7 @@ export default function PublicViewer() {
             </div>
           </div>
         </div>
-      </div>
+      </main>
     )
   }
 
@@ -1601,7 +2284,8 @@ export default function PublicViewer() {
   const menuItem = 'w-full min-h-12 px-3 rounded-xl text-sm text-silver hover:bg-panelLight active:bg-panelLight transition-colors flex items-center gap-3 text-left'
 
   return (
-    <div
+    <main
+      id="main-content"
       className="brand-bg viewport-shell flex flex-col bg-bg text-text overflow-hidden"
       onContextMenu={canDownload ? undefined : (event) => event.preventDefault()}
     >
@@ -1674,9 +2358,16 @@ export default function PublicViewer() {
             <button
               type="button"
               onClick={() => { setMoreOpen(false); setPanelOpen(true) }}
+              title={unreadCommentIds.length > 0 ? 'Есть новые ответы дизайнера' : 'Открыть панель'}
               className="h-11 px-3 rounded-xl border border-border text-xs text-silver hover:border-silver/40 transition-colors desktop:hidden inline-flex items-center gap-1.5 shrink-0"
             >
               Панель
+              {unreadCommentIds.length > 0 && (
+                <>
+                  <span className="w-2 h-2 rounded-full bg-sky-400 shrink-0" aria-hidden="true" />
+                  <span className="sr-only">есть новые ответы дизайнера</span>
+                </>
+              )}
               {unresolvedCount > 0 && (
                 <span className="min-w-[16px] h-4 px-1 rounded-full bg-danger text-white text-[9px] font-bold flex items-center justify-center">
                   {unresolvedCount}
@@ -1686,12 +2377,18 @@ export default function PublicViewer() {
 
             <div className="relative desktop:hidden">
               <button
+                ref={moreButtonRef}
                 type="button"
                 data-tour="client-more"
-                onClick={() => setMoreOpen((open) => !open)}
+                id="public-more-button"
+                onClick={() => {
+                  if (moreOpen) closeMoreMenu(false)
+                  else setMoreOpen(true)
+                }}
                 title="Ещё"
                 aria-label="Ещё"
                 aria-haspopup="menu"
+                aria-controls="public-more-menu"
                 aria-expanded={moreOpen}
                 className={`${headerIconBtn} ${moreOpen ? 'bg-panelLight text-white border-silver/40' : ''}`}
               >
@@ -1702,11 +2399,14 @@ export default function PublicViewer() {
                   <div
                     className="fixed inset-0 z-30 cursor-default"
                     aria-hidden="true"
-                    onClick={() => setMoreOpen(false)}
+                    onClick={() => closeMoreMenu(true)}
                   />
                   <div
+                    ref={moreMenuRef}
+                    id="public-more-menu"
                     role="menu"
                     aria-label="Дополнительные действия"
+                    onKeyDown={handleMoreMenuKeyDown}
                     className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(280px,calc(100vw-24px))] rounded-2xl border border-border bg-panel p-1.5 shadow-2xl animate-fade-in"
                   >
                     {canDownload && (
@@ -1799,6 +2499,15 @@ export default function PublicViewer() {
         </header>
       )}
 
+      {ownerPreview && !focusMode && (
+        <div
+          role="status"
+          className="shrink-0 border-b border-sky-400/30 bg-sky-400/10 px-3 py-1.5 text-center text-[11px] leading-snug text-sky-100"
+        >
+          Предпросмотр: так ссылку видит клиент · статистика не записывается
+        </div>
+      )}
+
       {focusMode && (
         <button
           type="button"
@@ -1810,6 +2519,16 @@ export default function PublicViewer() {
         >
           <CloseIcon className="w-5 h-5" />
         </button>
+      )}
+
+      {ownerPreview && focusMode && (
+        <div
+          role="status"
+          className="fixed z-40 left-1/2 -translate-x-1/2 pointer-events-none rounded-full border border-sky-400/35 bg-panel/95 px-3 py-1.5 text-[10px] text-sky-100 shadow-xl whitespace-nowrap"
+          style={{ top: 'max(12px, env(safe-area-inset-top))' }}
+        >
+          Предпросмотр · статистика не записывается
+        </div>
       )}
 
       <div className="flex-1 flex min-h-0 relative">
@@ -1843,9 +2562,38 @@ export default function PublicViewer() {
             </div>
           ) : (fileLoading || !modelUrl) && (
             <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none px-4">
-              <div className="brand-glass flex items-center gap-2.5 rounded-2xl border border-border bg-panel/95 px-4 py-3 text-xs text-silver shadow-xl">
-                <Spinner className="w-4 h-4" />
-                Загружаем модель…
+              <div
+                role="status"
+                aria-live="polite"
+                className="brand-glass flex flex-col gap-2 rounded-2xl border border-border bg-panel/95 px-4 py-3 text-xs text-silver shadow-xl min-w-[220px] max-w-[min(92vw,340px)]"
+              >
+                <div className="flex items-center gap-2.5">
+                  <Spinner className="w-4 h-4 shrink-0" />
+                  <span className="flex-1">
+                    {hasLoadTotal ? `Загружаем модель… ${loadPercent}%` : 'Загружаем модель…'}
+                  </span>
+                  {hasLoadTotal && (
+                    <span className="text-[10px] text-muted tabular-nums whitespace-nowrap">
+                      {formatBytes(loadLoaded)} / {formatBytes(loadTotal)}
+                    </span>
+                  )}
+                </div>
+                <div
+                  className="h-1.5 rounded-full bg-bg overflow-hidden"
+                  role="progressbar"
+                  aria-label="Загрузка файла модели"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={hasLoadTotal ? loadPercent : undefined}
+                >
+                  <div
+                    className={`h-full rounded-full bg-silver transition-[width] duration-150 ${hasLoadTotal ? '' : 'w-1/3 animate-pulse-soft'}`}
+                    style={hasLoadTotal ? { width: `${loadPercent}%` } : undefined}
+                  />
+                </div>
+                {!isOnline && (
+                  <div className="text-[10px] text-amber-200">Нет сети — загрузка приостановится до подключения</div>
+                )}
               </div>
             </div>
           )}
@@ -1903,10 +2651,22 @@ export default function PublicViewer() {
                 </Link>
               ) : (
                 <div className="bg-panel/95 border border-border rounded-lg px-3 py-2 text-[11px] text-muted inline-flex items-center gap-1.5">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-                  <span className="text-silver/90 font-medium truncate">{adminPreview ? 'Предпросмотр администратора' : (visitorLabel || 'Гость')}</span>
+                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isOnline ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+                  <span className="text-silver/90 font-medium truncate">
+                    {ownerPreview
+                      ? 'Предпросмотр ссылки'
+                      : adminPreview
+                        ? 'Предпросмотр администратора'
+                        : (visitorLabel || 'Гость')}
+                  </span>
                   <span className="text-muted/60 max-[339px]:hidden">·</span>
-                  <span className="truncate max-[339px]:hidden">{readOnlyView ? 'только просмотр' : <>правки <span className="hidden xs:inline">точками </span>на модели</>}</span>
+                  <span className="truncate max-[339px]:hidden">
+                    {!isOnline
+                      ? 'нет сети'
+                      : readOnlyView
+                        ? 'только просмотр'
+                        : <>правки <span className="hidden xs:inline">точками </span>на модели</>}
+                  </span>
                 </div>
               )}
             </div>
@@ -1937,7 +2697,13 @@ export default function PublicViewer() {
 
         {!isTouchUi && (
         <aside className="brand-panel hidden desktop:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
-          <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} hideComments={portfolioView} />
+          <PanelTabs
+            tab={tab}
+            setTab={setTab}
+            commentsCount={unresolvedCount}
+            unreadCount={unreadCommentIds.length}
+            hideComments={portfolioView}
+          />
           <div className="flex-1 min-h-0 overflow-y-auto" role="tabpanel">
             {tab === 'info' && (
               <ModelInfoPanel
@@ -1956,12 +2722,14 @@ export default function PublicViewer() {
               <CommentsPanel
                 comments={annotations}
                 allComments={comments}
+                parts={parts}
+                unreadIds={unreadCommentIds}
                 activePartId={selectedPart}
                 activePartName={activePartName}
                 hasParts={parts.length > 0}
                 visitorLabel={visitorLabel}
                 selectedId={selectedComment?.id}
-                onSelect={setSelectedComment}
+                onSelect={handleSelectComment}
                 onDelete={readOnlyView ? undefined : setCommentToDelete}
                 onStartComment={readOnlyView ? undefined : startComment}
                 onNoEdits={canFinish ? askFinish : undefined}
@@ -1970,7 +2738,15 @@ export default function PublicViewer() {
             )}
           </div>
           <div className="px-4 py-3 border-t border-border text-[10px] text-muted flex items-center justify-between">
-            <span>{adminPreview ? 'Предпросмотр админа' : portfolioView ? 'Портфолио' : 'Без регистрации'}</span>
+            <span>
+              {ownerPreview
+                ? 'Предпросмотр'
+                : adminPreview
+                  ? 'Предпросмотр админа'
+                  : portfolioView
+                    ? 'Портфолио'
+                    : 'Без регистрации'}
+            </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
               {readOnlyView ? 'Только просмотр' : 'Живая ссылка'}
@@ -1999,25 +2775,43 @@ export default function PublicViewer() {
             className="brand-glass absolute inset-x-0 bottom-0 mx-auto w-full sm:max-w-2xl h-[min(82dvh,720px)] max-h-[calc(100dvh-24px)] bg-panel border-t border-border rounded-t-2xl flex flex-col shadow-2xl overflow-hidden animate-slide-up"
             style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
           >
-            <div className="pt-2.5 pb-1 flex justify-center shrink-0" aria-hidden="true">
-              <span className="brand-handle w-10 h-1 rounded-full bg-border" />
+            <div
+              className="shrink-0 touch-none select-none cursor-grab active:cursor-grabbing"
+              onPointerDown={startSheetDrag}
+              onPointerMove={moveSheetDrag}
+              onPointerUp={(event) => endSheetDrag(event, false)}
+              onPointerCancel={(event) => endSheetDrag(event, true)}
+            >
+              <div className="pt-2.5 pb-1 flex justify-center" aria-hidden="true">
+                <span className="brand-handle w-10 h-1 rounded-full bg-border" />
+              </div>
+              <div className="px-4 pb-2 flex items-center justify-between shrink-0">
+                <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted">
+                  {tab === 'comments' ? 'Правки' : 'Модель'}
+                </span>
+                <button
+                  ref={sheetCloseRef}
+                  type="button"
+                  onClick={() => setPanelOpen(false)}
+                  aria-label="Закрыть панель"
+                  className="w-11 h-11 -mr-2 rounded-xl text-muted hover:text-white hover:bg-panelLight flex items-center justify-center transition-colors"
+                >
+                  <CloseIcon className="w-5 h-5" />
+                </button>
+              </div>
             </div>
-            <div className="px-4 pb-2 flex items-center justify-between shrink-0">
-              <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted">
-                {tab === 'comments' ? 'Правки' : 'Модель'}
-              </span>
-              <button
-                ref={sheetCloseRef}
-                type="button"
-                onClick={() => setPanelOpen(false)}
-                aria-label="Закрыть панель"
-                className="w-11 h-11 -mr-2 rounded-xl text-muted hover:text-white hover:bg-panelLight flex items-center justify-center transition-colors"
-              >
-                <CloseIcon className="w-5 h-5" />
-              </button>
-            </div>
-            <PanelTabs tab={tab} setTab={setTab} commentsCount={unresolvedCount} hideComments={portfolioView} />
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain" role="tabpanel">
+            <PanelTabs
+              tab={tab}
+              setTab={setTab}
+              commentsCount={unresolvedCount}
+              unreadCount={unreadCommentIds.length}
+              hideComments={portfolioView}
+            />
+            <div
+              ref={sheetScrollRef}
+              className="flex-1 min-h-0 overflow-y-auto overscroll-contain"
+              role="tabpanel"
+            >
               {tab === 'info' && (
                 <ModelInfoPanel
                   model={model}
@@ -2035,12 +2829,14 @@ export default function PublicViewer() {
                 <CommentsPanel
                   comments={annotations}
                   allComments={comments}
+                  parts={parts}
+                  unreadIds={unreadCommentIds}
                   activePartId={selectedPart}
                   activePartName={activePartName}
                   hasParts={parts.length > 0}
                   visitorLabel={visitorLabel}
                   selectedId={selectedComment?.id}
-                  onSelect={setSelectedComment}
+                  onSelect={handleSelectComment}
                   onDelete={readOnlyView ? undefined : setCommentToDelete}
                   onStartComment={readOnlyView ? undefined : startComment}
                   onNoEdits={canFinish ? askFinish : undefined}
@@ -2157,6 +2953,12 @@ export default function PublicViewer() {
         }
       >
         <div className="space-y-3 text-sm text-muted leading-relaxed">
+          {totalUnresolvedCount > 0 && (
+            <div className="rounded-xl border border-amber-400/35 bg-amber-400/10 px-3.5 py-3 text-xs text-amber-100 leading-relaxed">
+              <b>В работе ещё {totalUnresolvedCount} {plural(totalUnresolvedCount, ['правка', 'правки', 'правок'])}.</b>{' '}
+              Они останутся в кабинете дизайнера, но ссылка закроется и клиент не сможет их дополнить.
+            </div>
+          )}
           <div className="rounded-xl border border-amber-400/35 bg-amber-400/10 px-3.5 py-3 text-xs text-amber-100 leading-relaxed">
             <b>Внимание:</b> после нажатия «Да, всё готово» эта ссылка будет удалена и перестанет открываться у вас и у других получателей.
           </div>
@@ -2168,10 +2970,15 @@ export default function PublicViewer() {
         </div>
       </Modal>
 
-      {(toast || error) && (
+      <div
+        className="fixed inset-x-0 z-[220] flex flex-col items-center gap-2 px-4 pointer-events-none"
+        style={{ bottom: 'calc(96px + env(safe-area-inset-bottom, 0px))' }}
+      >
         <div
-          className="fixed inset-x-0 z-[220] flex flex-col items-center gap-2 px-4 pointer-events-none"
-          style={{ bottom: 'calc(96px + env(safe-area-inset-bottom, 0px))' }}
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          className="flex flex-col items-center gap-2 pointer-events-none"
         >
           {toast && (
             <div className="brand-glass pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg px-3.5 py-2 shadow-xl animate-fade-in inline-flex items-center gap-2">
@@ -2179,6 +2986,8 @@ export default function PublicViewer() {
               {toast}
             </div>
           )}
+        </div>
+        <div role="alert" className="flex flex-col items-center gap-2 pointer-events-none">
           {error && (
             <div className="brand-glass !border-danger/40 pointer-events-auto max-w-[min(92vw,440px)] text-xs text-danger bg-panel border rounded-lg pl-3.5 pr-1 py-1 shadow-xl animate-fade-in flex items-start gap-2">
               <span className="flex-1 text-left leading-relaxed py-1.5">{error}</span>
@@ -2193,10 +3002,10 @@ export default function PublicViewer() {
             </div>
           )}
         </div>
-      )}
+      </div>
 
       <Tutorial open={tourOpen} steps={tourSteps} onClose={closeTour} />
-    </div>
+    </main>
   )
 }
 
@@ -2209,12 +3018,13 @@ function PublicHeader({ minimal }) {
   )
 }
 
-function PanelTabs({ tab, setTab, commentsCount = 0, hideComments = false }) {
+function PanelTabs({ tab, setTab, commentsCount = 0, unreadCount = 0, hideComments = false }) {
   const tabs = hideComments ? TABS.filter((item) => item.id !== 'comments') : TABS
   return (
     <div role="tablist" aria-label="Разделы панели модели" className={`grid ${tabs.length > 1 ? 'grid-cols-2' : 'grid-cols-1'} border-b border-border shrink-0`}>
       {tabs.map((item) => {
         const active = tab === item.id
+        const hasUnread = item.id === 'comments' && unreadCount > 0
         return (
           <button
             key={item.id}
@@ -2222,12 +3032,19 @@ function PanelTabs({ tab, setTab, commentsCount = 0, hideComments = false }) {
             role="tab"
             aria-selected={active}
             onClick={() => setTab(item.id)}
+            title={hasUnread ? 'Есть новые ответы дизайнера' : undefined}
             className={`h-12 flex items-center justify-center gap-1.5 text-[11px] font-medium border-b-2 transition-colors ${
               active ? 'brand-tab-active border-silver text-white bg-panelLight/40' : 'border-transparent text-muted hover:text-silver'
             }`}
           >
             <item.icon className="w-3.5 h-3.5" />
             {item.label}
+            {hasUnread && (
+              <>
+                <span className="w-2 h-2 rounded-full bg-sky-400 shrink-0" aria-hidden="true" />
+                <span className="sr-only">есть новые ответы дизайнера</span>
+              </>
+            )}
             {item.id === 'comments' && commentsCount > 0 && (
               <span className="text-[10px] px-1.5 rounded bg-[#ff453a]/15 text-[#ff453a]">{commentsCount}</span>
             )}

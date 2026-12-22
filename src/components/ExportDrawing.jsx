@@ -640,6 +640,70 @@ function drawPassportCell(ctx, cell, data, theme) {
   ctx.restore()
 }
 
+function drawScaleBar(ctx, { modelSize, theme, minX, maxRight }) {
+  const safeSize = Math.max(Number(modelSize) || 0, 0.001)
+  // Та же математика, что и у ортографических видов: камера охватывает
+  // квадрат со стороной 2 * frameSize (frameSize = modelSize * 0.7) и
+  // рендерит его в квадрат 1000×1000, который затем вписывается в ячейку вида.
+  const frameSize = safeSize * 0.7
+  const pad = 34
+  const boxW = (VIEW_SPLIT_X - FRAME) - pad * 2
+  const boxH = (SPLIT_Y - CONTENT_TOP) - pad * 2
+  const viewScale = Math.min(boxW / 1000, boxH / 1000)
+  const pxPerMm = (1000 * viewScale) / (2 * frameSize)
+  if (!Number.isFinite(pxPerMm) || pxPerMm <= 0) return
+
+  const maxBarPx = 360
+  const candidates = [50, 20, 10, 5, 2, 1]
+  let lengthMm = candidates[candidates.length - 1]
+  for (const candidate of candidates) {
+    if (candidate * pxPerMm <= maxBarPx) {
+      lengthMm = candidate
+      break
+    }
+  }
+  const barPx = Math.max(20, lengthMm * pxPerMm)
+  const centerY = CONTENT_BOTTOM + FOOTER_H / 2
+  const labelY = centerY - 22
+  const barY = centerY - 2
+  const barH = 12
+  const barX = Math.max(minX + barPx, maxRight - barPx)
+
+  ctx.save()
+  ctx.textBaseline = 'middle'
+  ctx.textAlign = 'center'
+  setFont(ctx, 'bold', 22)
+  ctx.fillStyle = theme.ink
+  ctx.fillText(`${lengthMm} мм`, barX + barPx / 2, labelY)
+
+  // Полосатая линейка: половина залита, половина светлая — читается в обеих темах.
+  ctx.fillStyle = theme.tileBg
+  ctx.fillRect(barX, barY, barPx, barH)
+  ctx.fillStyle = theme.ink
+  ctx.fillRect(barX, barY, barPx / 2, barH)
+  ctx.strokeStyle = theme.ink
+  ctx.lineWidth = 2.5
+  ctx.strokeRect(barX, barY, barPx, barH)
+  ctx.beginPath()
+  ctx.moveTo(barX + barPx / 2, barY - 4)
+  ctx.lineTo(barX + barPx / 2, barY + barH + 4)
+  ctx.moveTo(barX, barY - 4)
+  ctx.lineTo(barX, barY + barH + 4)
+  ctx.moveTo(barX + barPx, barY - 4)
+  ctx.lineTo(barX + barPx, barY + barH + 4)
+  ctx.stroke()
+
+  const caption = 'Масштаб видов'
+  setFont(ctx, 'normal', 18)
+  const captionW = ctx.measureText(caption).width
+  if (barX - captionW - 14 >= minX) {
+    ctx.textAlign = 'right'
+    ctx.fillStyle = theme.muted
+    ctx.fillText(caption, barX - 14, barY + barH / 2)
+  }
+  ctx.restore()
+}
+
 function drawSheet(ctx, data) {
   const { topImg, frontImg, sideImg, isoImg, logoImg, stats } = data
   const theme = data.inkSaver ? THEMES.ink : THEMES.normal
@@ -755,17 +819,24 @@ function drawSheet(ctx, data) {
   ctx.textBaseline = 'middle'
   ctx.textAlign = 'left'
   setFont(ctx, 'normal', 23)
+  const footerNote = 'Расчёты справочные: вес = объём × плотность; усадка по формуле 1/(1 − s/100).'
+  const footerNoteWidth = ctx.measureText(footerNote).width
   ctx.fillStyle = theme.muted
-  ctx.fillText(
-    'Расчёты справочные: вес = объём × плотность; усадка по формуле 1/(1 − s/100).',
-    FRAME + 56,
-    CONTENT_BOTTOM + FOOTER_H / 2,
-  )
-  ctx.textAlign = 'right'
+  ctx.fillText(footerNote, FRAME + 56, CONTENT_BOTTOM + FOOTER_H / 2)
+  const pageLabel = 'JewelCast · 1 / 1'
   setFont(ctx, 'bold', 24)
+  const pageLabelWidth = ctx.measureText(pageLabel).width
+  ctx.textAlign = 'right'
   ctx.fillStyle = theme.ink
-  ctx.fillText('JewelCast · 1 / 1', RIGHT - 56, CONTENT_BOTTOM + FOOTER_H / 2)
+  ctx.fillText(pageLabel, RIGHT - 56, CONTENT_BOTTOM + FOOTER_H / 2)
   ctx.restore()
+
+  drawScaleBar(ctx, {
+    modelSize,
+    theme,
+    minX: FRAME + 56 + footerNoteWidth + 36,
+    maxRight: RIGHT - 56 - pageLabelWidth - 44,
+  })
 }
 
 const EDGE_SYNC_TRI_LIMIT = 3000

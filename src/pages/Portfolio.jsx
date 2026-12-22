@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import { api } from '../api'
 import { resizeAvatar } from '../avatar'
+import { workImageSrc } from '../portfolioImage'
 import { PortfolioLinkIcon, portfolioLinkMeta } from '../portfolioLinks'
 import Logo from '../components/ui/Logo'
 import { Spinner } from '../components/ui/Bits'
@@ -18,6 +19,7 @@ import {
   CloseIcon,
   CopyIcon,
   EyeIcon,
+  EyeOffIcon,
   LinkIcon,
   PlusIcon,
   ShieldIcon,
@@ -28,6 +30,52 @@ import {
 
 const MAX_PORTFOLIO_WORKS = 12
 const PORTFOLIO_LINK_PRESETS = ['Instagram', 'Telegram', 'WhatsApp', 'VK', 'Behance', 'Dribbble', 'Kwork', 'FL.ru', 'Freelancehunt', 'Etsy', 'Личный сайт']
+
+const localIconProps = {
+  fill: 'none',
+  stroke: 'currentColor',
+  strokeWidth: 1.8,
+  strokeLinecap: 'round',
+  strokeLinejoin: 'round',
+  viewBox: '0 0 24 24',
+  'aria-hidden': true,
+  focusable: 'false',
+}
+
+function ArrowUpIcon({ className = 'h-4 w-4' }) {
+  return (
+    <svg {...localIconProps} className={className}>
+      <path d="M12 19V5" />
+      <path d="m6 11 6-6 6 6" />
+    </svg>
+  )
+}
+
+function ArrowDownIcon({ className = 'h-4 w-4' }) {
+  return (
+    <svg {...localIconProps} className={className}>
+      <path d="M12 5v14" />
+      <path d="m6 13 6 6 6-6" />
+    </svg>
+  )
+}
+
+function StarIcon({ className = 'h-4 w-4' }) {
+  return (
+    <svg {...localIconProps} className={className}>
+      <path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9Z" />
+    </svg>
+  )
+}
+
+function StarOffIcon({ className = 'h-4 w-4' }) {
+  return (
+    <svg {...localIconProps} className={className}>
+      <path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9Z" />
+      <path d="m4 4 16 16" />
+    </svg>
+  )
+}
 
 let portfolioLinkCounter = 0
 
@@ -131,6 +179,43 @@ function worksFromUser(user) {
   return Array.isArray(user?.portfolioWorks) ? user.portfolioWorks.filter((work) => work && typeof work === 'object') : null
 }
 
+function linksComparisonKey(links) {
+  const list = Array.isArray(links) ? links : []
+  return JSON.stringify(
+    list
+      .map((item) => ({
+        label: String(item?.label || '').trim().slice(0, 40),
+        url: String(item?.url || '').trim(),
+      }))
+      .filter((item) => item.label || item.url),
+  )
+}
+
+function orderWorksByIds(works, ids) {
+  const source = Array.isArray(works) ? works : []
+  const byId = new Map(source.map((work) => [work.id, work]))
+  const ordered = []
+  const seen = new Set()
+  for (const id of Array.isArray(ids) ? ids : []) {
+    if (byId.has(id) && !seen.has(id)) {
+      ordered.push(byId.get(id))
+      seen.add(id)
+    }
+  }
+  for (const work of source) {
+    if (!seen.has(work.id)) {
+      ordered.push(work)
+      seen.add(work.id)
+    }
+  }
+  return ordered
+}
+
+function portfolioPublicUrl(userId) {
+  const origin = typeof window !== 'undefined' && window.location ? window.location.origin : ''
+  return `${origin}/p/${encodeURIComponent(String(userId || ''))}`
+}
+
 function normalizePortfolioData(data) {
   const designer = data?.designer && typeof data.designer === 'object' ? data.designer : null
   const works = Array.isArray(data?.works) ? data.works.filter((work) => work && typeof work === 'object') : []
@@ -161,10 +246,17 @@ export default function Portfolio() {
   const [worksError, setWorksError] = useState('')
   const [copiedLink, setCopiedLink] = useState(false)
   const [copyError, setCopyError] = useState('')
+  const [guestPreview, setGuestPreview] = useState(false)
+  const [orderBusy, setOrderBusy] = useState(false)
+  const [coverBusyKey, setCoverBusyKey] = useState(null)
+  const [profileInitial, setProfileInitial] = useState(null)
+  const [confirmDiscardProfile, setConfirmDiscardProfile] = useState(false)
 
   const avatarInputRef = useRef(null)
   const copiedTimerRef = useRef(null)
   const requestSeqRef = useRef(0)
+  const orderBusyRef = useRef(false)
+  const coverBusyRef = useRef(false)
 
   const refetch = useCallback(async ({ quiet = false } = {}) => {
     const seq = ++requestSeqRef.current
@@ -196,6 +288,15 @@ export default function Portfolio() {
     setLightboxId(null)
     setNotice('')
     setWorksError('')
+    setGuestPreview(false)
+    orderBusyRef.current = false
+    coverBusyRef.current = false
+    setOrderBusy(false)
+    setCoverBusyKey(null)
+    setProfileInitial(null)
+    setConfirmDiscardProfile(false)
+    setCopiedLink(false)
+    setCopyError('')
     refetch()
     return () => {
       requestSeqRef.current += 1
@@ -209,6 +310,13 @@ export default function Portfolio() {
       setUploadOpen(false)
       setEditTarget(null)
       setRemoveTarget(null)
+      setGuestPreview(false)
+      orderBusyRef.current = false
+      coverBusyRef.current = false
+      setOrderBusy(false)
+      setCoverBusyKey(null)
+      setProfileInitial(null)
+      setConfirmDiscardProfile(false)
     }
   }, [isOwner])
 
@@ -218,22 +326,53 @@ export default function Portfolio() {
 
   const startEditingProfile = () => {
     const designerData = state.data?.designer || {}
-    setProfileName(user?.name || designerData.name || '')
-    setProfileAvatar(user?.avatar || designerData.avatar || null)
-    setProfileBio(user?.portfolio ?? designerData.portfolio ?? '')
+    const nextName = user?.name || designerData.name || ''
+    const nextBio = user?.portfolio ?? designerData.portfolio ?? ''
+    const nextAvatar = user?.avatar || designerData.avatar || null
     const sourceLinks = Array.isArray(user?.portfolioLinks)
       ? user.portfolioLinks
       : portfolioLinksOf(designerData)
-    setProfileLinks(sourceLinks.slice(0, 8).map((item) => newPortfolioLinkRow(item?.label || '', item?.url || '')))
+    const nextLinks = sourceLinks.slice(0, 8).map((item) => newPortfolioLinkRow(item?.label || '', item?.url || ''))
+    setProfileName(nextName)
+    setProfileAvatar(nextAvatar)
+    setProfileBio(nextBio)
+    setProfileLinks(nextLinks)
+    setProfileInitial({
+      name: nextName,
+      bio: nextBio,
+      avatar: nextAvatar || null,
+      linksKey: linksComparisonKey(nextLinks),
+    })
+    setConfirmDiscardProfile(false)
     setProfileError('')
     setNotice('')
     setWorksError('')
     setEditingProfile(true)
   }
 
-  const cancelEditingProfile = () => {
+  const closeProfileEditor = () => {
     setEditingProfile(false)
     setProfileError('')
+    setProfileInitial(null)
+    setConfirmDiscardProfile(false)
+  }
+
+  const cancelEditingProfile = () => {
+    if (profileBusy) return
+    const initial = profileInitial
+    const dirty = Boolean(
+      editingProfile && initial && (
+        profileName !== initial.name ||
+        profileBio !== initial.bio ||
+        (profileAvatar || null) !== (initial.avatar || null) ||
+        linksComparisonKey(profileLinks) !== initial.linksKey
+      ),
+    )
+    if (dirty) {
+      setConfirmDiscardProfile(true)
+      return
+    }
+    closeProfileEditor()
   }
 
   const pickProfileAvatar = async (event) => {
@@ -331,7 +470,7 @@ export default function Portfolio() {
         }
         return { ...prev, data: { ...prev.data, designer: nextDesigner } }
       })
-      setEditingProfile(false)
+      closeProfileEditor()
       setNotice('Профиль портфолио обновлён')
       refetch({ quiet: true })
     } catch (err) {
@@ -343,7 +482,7 @@ export default function Portfolio() {
 
   const copyPortfolioLink = async () => {
     setCopyError('')
-    const url = window.location.href
+    const url = portfolioPublicUrl(state.data?.designer?.id || userId)
     let copied = false
     try {
       await navigator.clipboard.writeText(url)
@@ -420,25 +559,29 @@ export default function Portfolio() {
     try {
       data = await api.updatePortfolioWork(workId, patch)
     } catch (err) {
-      throw new Error(describeActionError(err, 'Не удалось сохранить подпись к работе'))
+      throw new Error(describeActionError(err, 'Не удалось сохранить изменения работы'))
     }
     const updated = data?.work || null
     const freshWorks = worksFromUser(data?.user)
+    const imageReplaced = Boolean(patch?.imageDataUrl)
     setState((prev) => {
       if (!prev.data) return prev
-      const nextWorks = freshWorks || prev.data.works.map((work) => (
+      const mergeUpdated = (work) => (
         work.id === workId
           ? {
               ...work,
               ...updated,
-              title: updated?.title ?? patch.title,
-              description: updated?.description ?? patch.description,
+              title: updated?.title ?? patch.title ?? work.title,
+              description: updated?.description ?? patch.description ?? work.description,
+              // Если сервер не вернул work при замене изображения, меняем версию для сброса кэша.
+              updatedAt: updated?.updatedAt ?? (imageReplaced && !updated ? new Date().toISOString() : work.updatedAt),
             }
           : work
-      ))
+      )
+      const nextWorks = freshWorks ? freshWorks.map(mergeUpdated) : prev.data.works.map(mergeUpdated)
       return { ...prev, data: { ...prev.data, works: nextWorks } }
     })
-    setNotice('Подпись к работе обновлена')
+    setNotice(imageReplaced ? 'Работа обновлена' : 'Подпись к работе обновлена')
   }
 
   const openRemoveWork = (work) => {
@@ -461,11 +604,16 @@ export default function Portfolio() {
       const freshWorks = worksFromUser(data?.user)
       setState((prev) => {
         if (!prev.data) return prev
+        const prevDesigner = prev.data.designer
+        const nextDesigner = prevDesigner && prevDesigner.coverWorkId === target.id
+          ? { ...prevDesigner, coverWorkId: null }
+          : prevDesigner
         return {
           ...prev,
           data: {
             ...prev.data,
-            works: freshWorks || prev.data.works.filter((work) => work.id !== target.id),
+            designer: nextDesigner,
+            works: (freshWorks || prev.data.works).filter((work) => work.id !== target.id),
           },
         }
       })
@@ -473,7 +621,8 @@ export default function Portfolio() {
       if (lightboxId === target.id) setLightboxId(null)
       if (editTarget?.id === target.id) setEditTarget(null)
       setNotice(`Работа «${target.title || 'Без названия'}» удалена из портфолио`)
-      } catch (err) {
+      refetch({ quiet: true })
+    } catch (err) {
       setRemoveTarget(null)
       setWorksError(describeActionError(err, 'Не удалось удалить работу'))
     } finally {
@@ -481,13 +630,111 @@ export default function Portfolio() {
     }
   }
 
+  const setCoverWork = async (workId) => {
+    const nextCoverId = workId || null
+    if (!isOwner || guestPreview || coverBusyRef.current) return
+    if ((state.data?.designer?.coverWorkId || null) === nextCoverId) return
+    coverBusyRef.current = true
+    setCoverBusyKey(nextCoverId ?? '__clear__')
+    setNotice('')
+    setWorksError('')
+    try {
+      await updateProfile({ portfolioCoverWorkId: nextCoverId })
+      setState((prev) => {
+        if (!prev.data?.designer) return prev
+        return {
+          ...prev,
+          data: {
+            ...prev.data,
+            designer: { ...prev.data.designer, coverWorkId: nextCoverId },
+          },
+        }
+      })
+      const title = (state.data?.works || []).find((item) => item.id === nextCoverId)?.title
+      setNotice(nextCoverId ? `Работа «${shortTitle(title, 40)}» назначена обложкой` : 'Обложка портфолио убрана')
+    } catch (err) {
+      setWorksError(describeActionError(err, 'Не удалось изменить обложку портфолио'))
+    } finally {
+      coverBusyRef.current = false
+      setCoverBusyKey(null)
+    }
+  }
+
+  const moveWork = async (work, direction) => {
+    if (!isOwner || guestPreview || orderBusyRef.current || deleteBusy || coverBusyRef.current) return
+    const currentWorks = state.data?.works || []
+    const currentCoverId = state.data?.designer?.coverWorkId || null
+    const hasCover = Boolean(currentCoverId && currentWorks.some((item) => item.id === currentCoverId))
+    const visibleWorks = hasCover ? currentWorks.filter((item) => item.id !== currentCoverId) : currentWorks
+    const visibleIndex = visibleWorks.findIndex((item) => item.id === work.id)
+    if (visibleIndex < 0) return
+    const targetVisibleIndex = direction < 0 ? visibleIndex - 1 : visibleIndex + 1
+    if (targetVisibleIndex < 0 || targetVisibleIndex >= visibleWorks.length) return
+    const neighbor = visibleWorks[targetVisibleIndex]
+    const posA = currentWorks.findIndex((item) => item.id === work.id)
+    const posB = currentWorks.findIndex((item) => item.id === neighbor.id)
+    if (posA < 0 || posB < 0) return
+    const nextWorks = [...currentWorks]
+    nextWorks[posA] = currentWorks[posB]
+    nextWorks[posB] = currentWorks[posA]
+    const ids = nextWorks.map((item) => item.id)
+    const previousIds = currentWorks.map((item) => item.id)
+
+    orderBusyRef.current = true
+    setOrderBusy(true)
+    setNotice('')
+    setWorksError('')
+    setState((prev) => {
+      if (!prev.data) return prev
+      return { ...prev, data: { ...prev.data, works: orderWorksByIds(prev.data.works, ids) } }
+    })
+
+    try {
+      const data = await api.request('/api/me/portfolio/works/reorder', {
+        method: 'PATCH',
+        body: { ids },
+      })
+      const responseWorks = Array.isArray(data?.works)
+        ? data.works.filter((item) => item && typeof item === 'object')
+        : null
+      const userWorks = worksFromUser(data?.user)
+      setState((prev) => {
+        if (!prev.data) return prev
+        const nextList = responseWorks && responseWorks.length > 0
+          ? responseWorks
+          : (userWorks && userWorks.length > 0 ? userWorks : orderWorksByIds(prev.data.works, ids))
+        return { ...prev, data: { ...prev.data, works: nextList } }
+      })
+    } catch (err) {
+      setState((prev) => {
+        if (!prev.data) return prev
+        return { ...prev, data: { ...prev.data, works: orderWorksByIds(prev.data.works, previousIds) } }
+      })
+      setWorksError(describeActionError(err, 'Не удалось изменить порядок работ'))
+    } finally {
+      orderBusyRef.current = false
+      setOrderBusy(false)
+    }
+  }
+
   const designer = state.data?.designer || null
   const works = state.data?.works || []
+  const maxWorks = Math.max(1, Math.floor(Number(designer?.maxWorks) || MAX_PORTFOLIO_WORKS))
+  const coverId = designer?.coverWorkId || null
+  const coverWork = coverId ? works.find((work) => work.id === coverId) || null : null
+  const regularWorks = coverWork ? works.filter((work) => work.id !== coverWork.id) : works
+  const displayWorks = coverWork ? [coverWork, ...regularWorks] : regularWorks
   const links = portfolioLinksOf(designer)
   const initial = designer?.name?.trim()?.[0] || ''
-  const lightboxWork = lightboxId !== null ? works.find((work) => work.id === lightboxId) || null : null
-  const atWorkLimit = works.length >= MAX_PORTFOLIO_WORKS
+  const lightboxIndex = lightboxId !== null ? displayWorks.findIndex((work) => work.id === lightboxId) : -1
+  const lightboxWork = lightboxIndex >= 0 ? displayWorks[lightboxIndex] : null
+  const viewAsGuest = isOwner && guestPreview
+  const canManage = isOwner && !guestPreview
+  const coverBusy = coverBusyKey !== null
+  const manageBusy = orderBusy || deleteBusy || coverBusy
+  const atWorkLimit = works.length >= maxWorks
   const profileDate = formatProfileDate(designer?.createdAt)
+  const shareUrl = designer ? portfolioPublicUrl(designer.id || userId) : ''
 
   return (
     <div className="brand-bg relative min-h-screen overflow-hidden bg-bg text-text">
@@ -528,6 +775,7 @@ export default function Portfolio() {
           </div>
         </header>
 
+        <main id="main-content">
         {state.loading && (
           <div role="status" aria-live="polite" className="flex min-h-[50vh] flex-col items-center justify-center gap-3 text-muted">
             <Spinner className="h-6 w-6" />
@@ -576,7 +824,34 @@ export default function Portfolio() {
               </div>
             )}
 
-            {isOwner && !editingProfile && (
+            {viewAsGuest && (
+              <section
+                aria-label="Режим просмотра гостя"
+                className="brand-glass relative mt-4 flex flex-col gap-3 rounded-2xl border border-silver/25 p-4 xs:flex-row xs:items-center xs:justify-between md:mt-6 md:p-5"
+              >
+                <div className="flex min-w-0 items-start gap-3">
+                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-silver/30 bg-silver/10 text-silver">
+                    <EyeIcon className="h-5 w-5" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-white">Режим просмотра гостя</div>
+                    <p className="mt-1 max-w-2xl text-[11px] leading-relaxed text-muted md:text-xs">
+                      Так портфолио видят гости: без кнопок управления, с водяным знаком JewelCast на каждом изображении.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGuestPreview(false)}
+                  className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-xl border border-silver/40 bg-silver/10 px-4 text-xs font-semibold text-silver transition hover:border-silver/60 hover:bg-silver/20"
+                >
+                  <EyeOffIcon className="h-4 w-4" />
+                  Выйти
+                </button>
+              </section>
+            )}
+
+            {canManage && !editingProfile && (
               <section
                 aria-label="Управление портфолио"
                 className="brand-glass relative mt-4 rounded-2xl border border-silver/20 p-4 md:mt-6 md:p-5"
@@ -589,7 +864,7 @@ export default function Portfolio() {
                     <div className="min-w-0">
                       <div className="text-sm font-semibold text-white">Это ваше публичное портфолио</div>
                       <p className="mt-1 max-w-2xl text-[11px] leading-relaxed text-muted md:text-xs">
-                        Гости видят галерею работ с водяным знаком JewelCast. Можно загрузить до {MAX_PORTFOLIO_WORKS} рендеров или фотографий — изображение автоматически уменьшается до 1600 px и подписывается.
+                        Гости видят галерею работ с водяным знаком JewelCast. Можно загрузить до {maxWorks} рендеров или фотографий — изображение автоматически уменьшается до 1600 px и подписывается.
                       </p>
                     </div>
                   </div>
@@ -597,6 +872,7 @@ export default function Portfolio() {
                     <button
                       type="button"
                       onClick={copyPortfolioLink}
+                      title={shareUrl || undefined}
                       aria-label={copiedLink ? 'Ссылка на портфолио скопирована' : 'Скопировать ссылку на портфолио'}
                       className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-border px-4 text-xs font-semibold text-silver transition hover:border-silver/50"
                     >
@@ -616,16 +892,31 @@ export default function Portfolio() {
                       type="button"
                       onClick={openUpload}
                       disabled={atWorkLimit}
-                      title={atWorkLimit ? `Достигнут лимит ${MAX_PORTFOLIO_WORKS} работ` : undefined}
+                      title={atWorkLimit ? `Достигнут лимит ${maxWorks} работ` : undefined}
                       className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-silver px-4 text-xs font-semibold text-bg transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <PlusIcon className="h-4 w-4" />
                       Добавить работу
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGuestPreview(true)
+                        setNotice('')
+                        setWorksError('')
+                        setCopyError('')
+                        setProfileError('')
+                      }}
+                      disabled={profileBusy}
+                      className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-border px-4 text-xs font-semibold text-silver transition hover:border-silver/50 disabled:opacity-50"
+                    >
+                      <EyeIcon className="h-4 w-4" />
+                      Как видят гости
+                    </button>
                   </div>
                   {atWorkLimit && (
                     <div className="rounded-lg border border-amber-400/25 bg-amber-400/10 px-3 py-2 text-[11px] leading-relaxed text-amber-200">
-                      Достигнут лимит {MAX_PORTFOLIO_WORKS} работ. Удалите одну из работ, чтобы добавить новую.
+                      Достигнут лимит {maxWorks} работ. Удалите одну из работ, чтобы добавить новую.
                     </div>
                   )}
                   {copyError && (
@@ -638,7 +929,7 @@ export default function Portfolio() {
               </section>
             )}
 
-            {notice && (
+            {notice && !viewAsGuest && (
               <div
                 role="status"
                 className="mt-4 break-words rounded-xl border border-emerald-400/25 bg-emerald-400/10 px-3.5 py-2.5 text-xs leading-relaxed text-emerald-300"
@@ -647,7 +938,7 @@ export default function Portfolio() {
               </div>
             )}
 
-            {isOwner && editingProfile ? (
+            {canManage && editingProfile ? (
               <section
                 aria-labelledby="portfolio-profile-editor-heading"
                 className="brand-glass mt-6 rounded-2xl border border-silver/25 p-4 md:mt-8 md:p-6"
@@ -881,7 +1172,7 @@ export default function Portfolio() {
                     <p className="mt-4 max-w-3xl whitespace-pre-wrap break-words text-sm leading-relaxed text-silver/90 md:text-base">
                       {designer.portfolio}
                     </p>
-                  ) : isOwner ? (
+                  ) : canManage ? (
                     <p className="mt-4 text-xs text-muted md:text-sm">Добавьте описание о себе — гости увидят его здесь.</p>
                   ) : null}
                   {profileDate && (
@@ -914,7 +1205,7 @@ export default function Portfolio() {
                       })}
                     </div>
                   )}
-                  {isOwner && links.length === 0 && (
+                  {canManage && links.length === 0 && (
                     <button
                       type="button"
                       onClick={startEditingProfile}
@@ -933,21 +1224,21 @@ export default function Portfolio() {
                 <div className="min-w-0">
                   <h2 id="portfolio-works-heading" className="text-lg font-bold text-white md:text-xl">Работы</h2>
                   <div className="mt-1 text-xs text-muted">
-                    {isOwner
+                    {canManage
                       ? 'Так портфолио видят гости · водяной знак JewelCast на каждом изображении'
                       : 'Нажмите на работу, чтобы открыть её крупнее'}
                   </div>
                 </div>
                 <div
                   className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-panel/60 px-3 py-1.5 text-xs text-muted"
-                  aria-label={isOwner ? `Загружено ${works.length} из ${MAX_PORTFOLIO_WORKS} работ` : worksLabel(works.length)}
+                  aria-label={canManage ? `Загружено ${works.length} из ${maxWorks} работ` : worksLabel(works.length)}
                 >
                   <EyeIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                  {isOwner ? `${works.length} / ${MAX_PORTFOLIO_WORKS}` : worksLabel(works.length)}
+                  {canManage ? `${works.length} / ${maxWorks}` : worksLabel(works.length)}
                 </div>
               </div>
 
-              {worksError && (
+              {worksError && !viewAsGuest && (
                 <div
                   role="alert"
                   className="mt-4 break-words rounded-xl border border-danger/30 bg-danger/10 px-3.5 py-2.5 text-xs leading-relaxed text-danger"
@@ -957,7 +1248,7 @@ export default function Portfolio() {
               )}
 
               {works.length === 0 ? (
-                isOwner ? (
+                canManage ? (
                   <div className="mt-6 rounded-2xl border border-dashed border-border px-6 py-14 text-center">
                     <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full border border-border bg-panel text-silver">
                       <UploadIcon className="h-6 w-6" />
@@ -988,110 +1279,255 @@ export default function Portfolio() {
                   </div>
                 )
               ) : (
-                <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 md:gap-5 lg:grid-cols-3">
-                  {works.map((work) => {
-                    const title = String(work.title || '').trim()
-                    const description = String(work.description || '').trim()
-                    const workDate = formatWorkDate(work.createdAt)
-                    const imageAlt = title
-                      ? `Работа «${title}»${designer.name ? ` — ${designer.name}` : ''}`
+                <>
+                  {coverWork && (() => {
+                    const coverTitle = String(coverWork.title || '').trim()
+                    const coverDescription = String(coverWork.description || '').trim()
+                    const coverDate = formatWorkDate(coverWork.createdAt)
+                    const coverAlt = coverTitle
+                      ? `Работа «${coverTitle}»${designer.name ? ` — ${designer.name}` : ''}`
                       : designer.name
                         ? `Работа дизайнера ${designer.name}`
                         : 'Работа дизайнера'
-                    const isDeleting = deleteBusy && removeTarget?.id === work.id
+                    const isDeletingCover = deleteBusy && removeTarget?.id === coverWork.id
                     return (
                       <article
-                        key={work.id}
-                        className="brand-card group flex flex-col overflow-hidden rounded-2xl border border-border bg-panel"
+                        className="brand-card mt-5 overflow-hidden rounded-2xl border border-silver/30 bg-panel"
+                        aria-label={`Обложка портфолио: ${coverTitle || 'Без названия'}`}
                       >
-                        <button
-                          type="button"
-                          onClick={() => setLightboxId(work.id)}
-                          aria-label={`Открыть работу «${title || 'Без названия'}» крупнее`}
-                          className="relative block aspect-[4/3] w-full overflow-hidden bg-black/60 text-left"
-                        >
-                          <img
-                            src={work.imageUrl}
-                            alt={imageAlt}
-                            loading="lazy"
-                            decoding="async"
-                            className="h-full w-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
-                          />
-                          <PortfolioWatermark />
-                          <span
-                            aria-hidden="true"
-                            className="pointer-events-none absolute left-2 top-2 inline-flex items-center gap-1 rounded-full border border-white/20 bg-black/65 px-2 py-1 text-[10px] font-medium text-white/90 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+                        <div className="grid md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
+                          <button
+                            type="button"
+                            onClick={() => setLightboxId(coverWork.id)}
+                            aria-label={`Открыть работу «${coverTitle || 'Без названия'}» крупнее`}
+                            className="group relative block aspect-[4/3] w-full overflow-hidden bg-black/70 text-left md:aspect-auto md:min-h-[320px]"
                           >
-                            <EyeIcon className="h-3 w-3" />
-                            Увеличить
-                          </span>
-                        </button>
-                        <div className="flex min-w-0 flex-1 flex-col p-4">
-                          <h3 className="break-words text-sm font-semibold text-white md:text-base">
-                            {title || 'Без названия'}
-                          </h3>
-                          {description ? (
-                            <p className="mt-1.5 whitespace-pre-line break-words text-xs leading-relaxed text-muted md:text-sm">
-                              {description}
-                            </p>
-                          ) : null}
-                          <div className="mt-auto pt-3">
-                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted md:text-[11px]">
-                              {workDate ? <span>{workDate}</span> : null}
-                              {workDate && work.width && work.height ? <span aria-hidden="true">·</span> : null}
-                              {work.width && work.height ? <span>{work.width} × {work.height} px</span> : null}
+                            <img
+                              src={workImageSrc(coverWork)}
+                              alt={coverAlt}
+                              decoding="async"
+                              className="absolute inset-0 h-full w-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
+                            />
+                            <PortfolioWatermark prominent />
+                            <span className="pointer-events-none absolute left-2 top-2 inline-flex items-center gap-1.5 rounded-full border border-[#E2C275]/40 bg-black/70 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#F0D48A]">
+                              <StarIcon className="h-3 w-3" />
+                              Обложка
+                            </span>
+                            <span
+                              aria-hidden="true"
+                              className="pointer-events-none absolute right-2 top-2 inline-flex items-center gap-1 rounded-full border border-white/20 bg-black/70 px-2 py-1 text-[10px] font-medium text-white/90 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+                            >
+                              <EyeIcon className="h-3 w-3" />
+                              Увеличить
+                            </span>
+                          </button>
+                          <div className="flex min-w-0 flex-col p-4 md:p-5">
+                            <div className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-[#E2C275]">
+                              <StarIcon className="h-3.5 w-3.5" />
+                              Обложка портфолио
                             </div>
-                            {isOwner && (
-                              <div className="mt-3 grid grid-cols-2 gap-2 border-t border-border/70 pt-3">
+                            <h3 className="mt-2 break-words text-lg font-bold text-white md:text-xl">
+                              {coverTitle || 'Без названия'}
+                            </h3>
+                            {coverDescription ? (
+                              <p className="mt-2 whitespace-pre-line break-words text-sm leading-relaxed text-muted">
+                                {coverDescription}
+                              </p>
+                            ) : null}
+                            <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted md:text-[11px]">
+                              {coverDate ? <span>{coverDate}</span> : null}
+                              {coverDate && coverWork.width && coverWork.height ? <span aria-hidden="true">·</span> : null}
+                              {coverWork.width && coverWork.height ? <span>{coverWork.width} × {coverWork.height} px</span> : null}
+                            </div>
+                            {canManage && (
+                              <div className="mt-4 space-y-2 border-t border-border/70 pt-4 md:mt-auto">
                                 <button
                                   type="button"
-                                  onClick={() => openEditWork(work)}
-                                  disabled={deleteBusy}
-                                  aria-label={`Редактировать работу «${title || 'Без названия'}»`}
-                                  className="inline-flex h-11 items-center justify-center rounded-lg border border-border px-2 text-xs font-medium text-silver transition hover:border-silver/50 disabled:opacity-40 desktop:h-9 desktop:text-[11px]"
+                                  onClick={() => setCoverWork(null)}
+                                  disabled={manageBusy}
+                                  aria-label="Убрать обложку"
+                                  className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg border border-border px-3 text-xs font-medium text-silver transition hover:border-silver/50 disabled:cursor-not-allowed disabled:opacity-40"
                                 >
-                                  Редактировать
+                                  {coverBusyKey === '__clear__' ? <Spinner className="h-3.5 w-3.5" /> : <StarOffIcon className="h-3.5 w-3.5" />}
+                                  Убрать обложку
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => openRemoveWork(work)}
-                                  disabled={deleteBusy}
-                                  aria-label={`Удалить работу «${title || 'Без названия'}»`}
-                                  className="inline-flex h-11 items-center justify-center gap-1.5 rounded-lg border border-danger/30 px-2 text-xs font-medium text-danger transition hover:bg-danger/10 disabled:opacity-40 desktop:h-9 desktop:text-[11px]"
-                                >
-                                  {isDeleting ? <Spinner className="h-3.5 w-3.5" /> : <TrashIcon className="h-3.5 w-3.5" />}
-                                  Удалить
-                                </button>
+                                <div className="grid grid-cols-2 gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditWork(coverWork)}
+                                    disabled={manageBusy}
+                                    aria-label={`Редактировать работу «${coverTitle || 'Без названия'}»`}
+                                    className="inline-flex h-11 items-center justify-center rounded-lg border border-border px-2 text-xs font-medium text-silver transition hover:border-silver/50 disabled:opacity-40"
+                                  >
+                                    Редактировать
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openRemoveWork(coverWork)}
+                                    disabled={manageBusy}
+                                    aria-label={`Удалить работу «${coverTitle || 'Без названия'}»`}
+                                    className="inline-flex h-11 items-center justify-center gap-1.5 rounded-lg border border-danger/30 px-2 text-xs font-medium text-danger transition hover:bg-danger/10 disabled:opacity-40"
+                                  >
+                                    {isDeletingCover ? <Spinner className="h-3.5 w-3.5" /> : <TrashIcon className="h-3.5 w-3.5" />}
+                                    Удалить
+                                  </button>
+                                </div>
                               </div>
                             )}
                           </div>
                         </div>
                       </article>
                     )
-                  })}
-                </div>
+                  })()}
+
+                  {regularWorks.length > 0 && (
+                    <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 md:gap-5 lg:grid-cols-3">
+                      {regularWorks.map((work, index) => {
+                        const title = String(work.title || '').trim()
+                        const description = String(work.description || '').trim()
+                        const workDate = formatWorkDate(work.createdAt)
+                        const imageAlt = title
+                          ? `Работа «${title}»${designer.name ? ` — ${designer.name}` : ''}`
+                          : designer.name
+                            ? `Работа дизайнера ${designer.name}`
+                            : 'Работа дизайнера'
+                        const isDeleting = deleteBusy && removeTarget?.id === work.id
+                        const moveUpDisabled = !canManage || manageBusy || index === 0
+                        const moveDownDisabled = !canManage || manageBusy || index === regularWorks.length - 1
+                        return (
+                          <article
+                            key={work.id}
+                            className="brand-card group flex flex-col overflow-hidden rounded-2xl border border-border bg-panel"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setLightboxId(work.id)}
+                              aria-label={`Открыть работу «${title || 'Без названия'}» крупнее`}
+                              className="relative block aspect-[4/3] w-full overflow-hidden bg-black/60 text-left"
+                            >
+                              <img
+                                src={workImageSrc(work)}
+                                alt={imageAlt}
+                                loading="lazy"
+                                decoding="async"
+                                className="h-full w-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
+                              />
+                              <PortfolioWatermark />
+                              <span
+                                aria-hidden="true"
+                                className="pointer-events-none absolute left-2 top-2 inline-flex items-center gap-1 rounded-full border border-white/20 bg-black/70 px-2 py-1 text-[10px] font-medium text-white/90 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+                              >
+                                <EyeIcon className="h-3 w-3" />
+                                Увеличить
+                              </span>
+                            </button>
+                            <div className="flex min-w-0 flex-1 flex-col p-4">
+                              <h3 className="break-words text-sm font-semibold text-white md:text-base">
+                                {title || 'Без названия'}
+                              </h3>
+                              {description ? (
+                                <p className="mt-1.5 whitespace-pre-line break-words text-xs leading-relaxed text-muted md:text-sm">
+                                  {description}
+                                </p>
+                              ) : null}
+                              <div className="mt-auto pt-3">
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted md:text-[11px]">
+                                  {workDate ? <span>{workDate}</span> : null}
+                                  {workDate && work.width && work.height ? <span aria-hidden="true">·</span> : null}
+                                  {work.width && work.height ? <span>{work.width} × {work.height} px</span> : null}
+                                </div>
+                                {canManage && (
+                                  <div className="mt-3 space-y-2 border-t border-border/70 pt-3">
+                                    <div className="flex items-stretch gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => moveWork(work, -1)}
+                                        disabled={moveUpDisabled}
+                                        aria-label="Переместить работу выше"
+                                        title="Переместить выше"
+                                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-border text-silver transition hover:border-silver/50 disabled:cursor-not-allowed disabled:opacity-40"
+                                      >
+                                        <ArrowUpIcon className="h-4 w-4" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => moveWork(work, 1)}
+                                        disabled={moveDownDisabled}
+                                        aria-label="Переместить работу ниже"
+                                        title="Переместить ниже"
+                                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-border text-silver transition hover:border-silver/50 disabled:cursor-not-allowed disabled:opacity-40"
+                                      >
+                                        <ArrowDownIcon className="h-4 w-4" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setCoverWork(work.id)}
+                                        disabled={manageBusy}
+                                        className="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-border px-2 text-xs font-medium text-silver transition hover:border-silver/50 disabled:cursor-not-allowed disabled:opacity-40"
+                                      >
+                                        {coverBusyKey === work.id ? <Spinner className="h-3.5 w-3.5" /> : <StarIcon className="h-3.5 w-3.5 shrink-0" />}
+                                        <span className="truncate">Сделать обложкой</span>
+                                      </button>
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => openEditWork(work)}
+                                        disabled={manageBusy}
+                                        aria-label={`Редактировать работу «${title || 'Без названия'}»`}
+                                        className="inline-flex h-11 items-center justify-center rounded-lg border border-border px-2 text-xs font-medium text-silver transition hover:border-silver/50 disabled:opacity-40"
+                                      >
+                                        Редактировать
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => openRemoveWork(work)}
+                                        disabled={manageBusy}
+                                        aria-label={`Удалить работу «${title || 'Без названия'}»`}
+                                        className="inline-flex h-11 items-center justify-center gap-1.5 rounded-lg border border-danger/30 px-2 text-xs font-medium text-danger transition hover:bg-danger/10 disabled:opacity-40"
+                                      >
+                                        {isDeleting ? <Spinner className="h-3.5 w-3.5" /> : <TrashIcon className="h-3.5 w-3.5" />}
+                                        Удалить
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </article>
+                        )
+                      })}
+                    </div>
+                  )}
+                </>
               )}
             </section>
           </>
         )}
+        </main>
       </div>
       <div className="safe-bottom-spacer" aria-hidden="true" />
 
       <PortfolioLightboxModal
         open={Boolean(lightboxWork)}
-        work={lightboxWork}
+        works={displayWorks}
+        index={lightboxIndex >= 0 ? lightboxIndex : 0}
         designerName={designer?.name || ''}
         onClose={() => setLightboxId(null)}
+        onNavigate={(nextIndex) => {
+          const nextWork = displayWorks[nextIndex]
+          if (nextWork) setLightboxId(nextWork.id)
+        }}
       />
 
-      {isOwner && (
+      {canManage && (
         <>
           <PortfolioAddWorkModal
             open={uploadOpen}
             onClose={() => setUploadOpen(false)}
             onUpload={uploadWork}
             count={works.length}
-            limit={MAX_PORTFOLIO_WORKS}
+            limit={maxWorks}
           />
           <PortfolioWorkEditModal
             open={Boolean(editTarget)}
@@ -1102,7 +1538,9 @@ export default function Portfolio() {
           <ConfirmDialog
             open={Boolean(removeTarget)}
             title="Удалить работу из портфолио?"
-            message={removeTarget ? `Работа «${shortTitle(removeTarget.title)}» исчезнет из публичного портфолио. Это действие нельзя отменить.` : ''}
+            message={removeTarget
+              ? `Работа «${shortTitle(removeTarget.title)}» исчезнет из публичного портфолио.${coverWork && coverWork.id === removeTarget.id ? ' Она также перестанет быть обложкой.' : ''} Это действие нельзя отменить.`
+              : ''}
             confirmLabel={deleteBusy ? 'Удаляем…' : 'Удалить работу'}
             cancelLabel="Отмена"
             tone="danger"
@@ -1111,6 +1549,16 @@ export default function Portfolio() {
             onClose={() => {
               if (!deleteBusy) setRemoveTarget(null)
             }}
+          />
+          <ConfirmDialog
+            open={Boolean(confirmDiscardProfile)}
+            title="Закрыть без сохранения?"
+            message="Изменения в профиле портфолио не сохранены. Если закрыть редактор сейчас, они пропадут."
+            confirmLabel="Закрыть без сохранения"
+            cancelLabel="Продолжить редактирование"
+            tone="danger"
+            onConfirm={closeProfileEditor}
+            onClose={() => setConfirmDiscardProfile(false)}
           />
         </>
       )}

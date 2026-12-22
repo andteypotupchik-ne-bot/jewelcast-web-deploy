@@ -10,6 +10,8 @@ import Logo from '../components/ui/Logo'
 import Modal from '../components/ui/Modal'
 import ShareModal from '../components/ShareModal'
 import StonesModal from '../components/StonesModal'
+import RenameModelModal from '../components/RenameModelModal'
+import { pushNotification } from '../notifications'
 import DownloadModal from '../components/viewer/DownloadModal'
 import CommentModal from '../components/viewer/CommentModal'
 import CommentsPanel from '../components/viewer/CommentsPanel'
@@ -21,7 +23,7 @@ import { Badge, Spinner } from '../components/ui/Bits'
 import { downloadSTL, shrinkFactor } from '../utils'
 import {
   ArrowLeftIcon, LinkIcon, DownloadIcon, TrashIcon, MessageIcon, EyeIcon, ChartIcon,
-  CloseIcon, RulerIcon, HomeIcon, CheckIcon, MoreIcon, DiamondIcon,
+  CloseIcon, RulerIcon, HomeIcon, CheckIcon, MoreIcon, DiamondIcon, CopyIcon, CubeIcon, ChevronDownIcon,
 } from '../components/ui/icons'
 
 const TABS = [
@@ -41,6 +43,27 @@ function isShareAlive(model) {
   return true
 }
 
+function buildPreviewLink(token) {
+  if (!token || typeof window === 'undefined') return ''
+  return `${window.location.origin}/#/v/${encodeURIComponent(token)}?preview=1`
+}
+
+function modelTagsOf(model) {
+  if (!Array.isArray(model?.tags)) return []
+  return model.tags.map((tag) => (typeof tag === 'string' ? tag.trim() : '')).filter(Boolean)
+}
+
+function normalizeTag(raw) {
+  return String(raw ?? '').trim().replace(/^#+/, '').replace(/\s+/g, ' ').slice(0, 24)
+}
+
+function lastClientActivity(model) {
+  const raw = model?.lastClientAt || (typeof model?.linkOpened === 'string' ? model.linkOpened : '')
+  if (!raw) return null
+  const time = new Date(raw).getTime()
+  return Number.isFinite(time) ? raw : null
+}
+
 function describeRequestError(error, fallback) {
   const message = typeof error?.message === 'string' ? error.message.trim() : ''
   const status = Number(error?.status)
@@ -48,7 +71,9 @@ function describeRequestError(error, fallback) {
   if (status === 401) return 'Сессия истекла — войдите заново'
   if (status === 403) return hasServerMessage ? message : 'Недостаточно прав для этого действия'
   if (status === 404) return hasServerMessage ? message : 'Модель не найдена'
+  if (status === 409) return hasServerMessage ? message : 'Действие сейчас недоступно — попробуйте позже'
   if (status === 410) return hasServerMessage ? message : 'Модель больше недоступна'
+  if (status === 413) return hasServerMessage ? message : 'Недостаточно места в хранилище'
   if (status === 429) return hasServerMessage ? message : 'Слишком много запросов. Попробуйте позже.'
   if (status >= 500) return hasServerMessage ? message : 'Сервер временно недоступен. Попробуйте позже.'
   if (!status && (error instanceof TypeError || /failed to fetch|networkerror|network request failed|load failed/i.test(message))) {
@@ -90,6 +115,7 @@ export default function ModelWorkspace() {
   const isTouchUi = useMediaQuery('(max-width: 1023px), (pointer: coarse)')
   const streamConnectedRef = useRef(false)
   const loadSeqRef = useRef(0)
+  const analyticsSeqRef = useRef(0)
   const dataRef = useRef(null)
   const moreButtonRef = useRef(null)
   const moreMenuRef = useRef(null)
@@ -123,13 +149,23 @@ export default function ModelWorkspace() {
   const [busyCommentId, setBusyCommentId] = useState('')
   const [toast, setToast] = useState('')
   const [renameOpen, setRenameOpen] = useState(false)
-  const [renameValue, setRenameValue] = useState('')
-  const [renameBusy, setRenameBusy] = useState(false)
-  const [renameError, setRenameError] = useState('')
+  const [partsOpen, setPartsOpen] = useState(false)
+  const [partsDraft, setPartsDraft] = useState([])
+  const [partsBusy, setPartsBusy] = useState(false)
+  const [partsError, setPartsError] = useState('')
+  const [tagsOpen, setTagsOpen] = useState(false)
+  const [duplicating, setDuplicating] = useState(false)
+  const [analyticsDays, setAnalyticsDays] = useState(7)
+  const [analytics, setAnalytics] = useState(null)
+  const [analyticsLoading, setAnalyticsLoading] = useState(false)
+  const [analyticsError, setAnalyticsError] = useState('')
 
   const model = data?.model
   dataRef.current = data
   const parts = model?.parts || []
+  const archiveUrl = !demoReadOnly && model?.id
+    ? `/api/models/${encodeURIComponent(model.id)}/export/archive`
+    : null
   const stonesFileUrl = model?.stones
     ? `/api/models/${model.id}/stones?v=${encodeURIComponent(model.stones.createdAt || model.stones.size || '')}`
     : null
@@ -186,6 +222,9 @@ export default function ModelWorkspace() {
         setPanelOpen(false)
         setMoreOpen(false)
         setRenameOpen(false)
+        setPartsOpen(false)
+        setTagsOpen(false)
+        setDuplicating(false)
         setFatal({
           message: describeRequestError(err, status === 404 ? 'Модель не найдена' : 'Модель недоступна'),
           retryable: false,
@@ -207,12 +246,16 @@ export default function ModelWorkspace() {
 
   useEffect(() => {
     loadSeqRef.current += 1
+    analyticsSeqRef.current += 1
     setData(null)
     setStonesTable([])
     setFatal(null)
     setLoadError('')
     setError('')
     setLoading(true)
+    setAnalytics(null)
+    setAnalyticsError('')
+    setAnalyticsLoading(false)
     setSelectedPart('assembly')
     setSelectedComment(null)
     setCommentToDelete(null)
@@ -224,8 +267,11 @@ export default function ModelWorkspace() {
     setPanelOpen(false)
     setMoreOpen(false)
     setRenameOpen(false)
-    setRenameError('')
-    setRenameBusy(false)
+    setPartsOpen(false)
+    setPartsBusy(false)
+    setPartsError('')
+    setTagsOpen(false)
+    setDuplicating(false)
     setSharing(false)
     load()
     return () => {
@@ -241,6 +287,33 @@ export default function ModelWorkspace() {
     setLoading(true)
     load()
   }
+
+  const analyticsSignature = model
+    ? `${model.id}|${model.counts?.views || 0}|${model.counts?.downloads || 0}|${model.counts?.cards || 0}|${model.counts?.comments || 0}`
+    : ''
+  const loadAnalytics = useCallback(async () => {
+    const modelId = model?.id
+    if (!modelId) return
+    const seq = ++analyticsSeqRef.current
+    setAnalyticsLoading(true)
+    setAnalyticsError('')
+    try {
+      const result = await api.modelAnalytics(modelId, { days: analyticsDays, compare: 1 })
+      if (seq !== analyticsSeqRef.current) return
+      setAnalytics(result)
+    } catch (err) {
+      if (seq !== analyticsSeqRef.current) return
+      setAnalyticsError(describeRequestError(err, 'Не удалось загрузить аналитику'))
+    } finally {
+      if (seq === analyticsSeqRef.current) setAnalyticsLoading(false)
+    }
+  }, [model?.id, analyticsDays])
+  useEffect(() => {
+    if (tab !== 'analytics' || !model?.id) return
+    void loadAnalytics()
+    // analyticsSignature меняется при новых событиях модели — обновляем сводку за период
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, model?.id, analyticsDays, analyticsSignature, loadAnalytics])
 
   useEffect(() => {
     // Резервный опрос нужен только если живой SSE-поток не подключён.
@@ -340,19 +413,58 @@ export default function ModelWorkspace() {
       }
       if (!payload || payload.kind === 'connected') return
       scheduleRefresh()
+      const currentModel = dataRef.current?.model
+      const modelName = currentModel?.name || payload.modelName || 'модель'
+      const modelId = currentModel?.id || payload.modelId || model?.id
+      const token = currentModel?.shareToken || null
+      const notify = (text, id, at, kind) => {
+        if (!user?.id) return
+        pushNotification(user.id, {
+          id,
+          text,
+          at: at || new Date().toISOString(),
+          modelId,
+          token,
+          kind,
+        })
+      }
       if (payload.kind === 'event' && payload.event) {
         const ev = payload.event
         if (ev.meta?.kind === 'designer') return
         const who = ev.visitorLabel || 'Гость'
-        if (ev.type === 'view') setToast(`${who} открыл модель`)
-        else if (ev.type === 'download-model') setToast(`${who} скачал STL`)
-        else if (ev.type === 'download-card') setToast(`${who} скачал техкарту`)
-        else if (ev.type === 'comment') setToast(`${who} оставил правку`)
-        else if (ev.type === 'no-edits') setToast(`${who}: всё готово — ссылка закрыта`)
+        const eventId = ev.id || `${modelId || 'model'}-${ev.type}-${ev.at || ''}`
+        if (ev.type === 'view') {
+          setToast(`${who} открыл модель`)
+          notify(`${who} открыл «${modelName}»`, eventId, ev.at, ev.type)
+        } else if (ev.type === 'download-model') {
+          setToast(`${who} скачал STL`)
+          notify(`${who} скачал STL «${modelName}»`, eventId, ev.at, ev.type)
+        } else if (ev.type === 'download-card') {
+          setToast(`${who} скачал техкарту`)
+          notify(`${who} скачал техкарту «${modelName}»`, eventId, ev.at, ev.type)
+        } else if (ev.type === 'comment') {
+          setToast(`${who} оставил правку`)
+          notify(`${who} оставил правку в «${modelName}»`, eventId, ev.at, ev.type)
+        } else if (ev.type === 'no-edits') {
+          setToast(`${who}: всё готово — ссылка закрыта`)
+          notify(`${who}: всё готово — ссылка закрыта («${modelName}»)`, eventId, ev.at, ev.type)
+        }
       } else if (payload.kind === 'comment-added' && payload.authorType === 'client') {
         setToast('Клиент оставил новую правку')
+        notify(
+          `Клиент оставил новую правку в «${modelName}»`,
+          `comment-added:${payload.commentId || payload.id || payload.at || Date.now()}`,
+          payload.at || payload.comment?.createdAt,
+          'comment-added',
+        )
       } else if (payload.kind === 'comment-updated' && payload.authorType === 'client') {
         setToast('Клиент обновил правку')
+        notify(
+          `Клиент обновил правку в «${modelName}»`,
+          `comment-updated:${payload.commentId || payload.id || payload.at || Date.now()}`,
+          payload.at || payload.comment?.updatedAt,
+          'comment-updated',
+        )
       }
     }
     return () => {
@@ -361,7 +473,7 @@ export default function ModelWorkspace() {
       clearTimeout(refreshTimer)
       source.close()
     }
-  }, [model?.id, load])
+  }, [model?.id, load, user?.id])
 
   useEffect(() => {
     setSelectedPart('assembly')
@@ -659,9 +771,14 @@ export default function ModelWorkspace() {
     setError('')
     try {
       await api.deleteModel(model.id)
+      try {
+        sessionStorage.setItem('jc_notice', 'Модель перемещена в корзину')
+      } catch {
+        // ignore
+      }
       navigate('/library', { replace: true })
     } catch (err) {
-      setDeleteError(describeRequestError(err, 'Не удалось удалить модель'))
+      setDeleteError(describeRequestError(err, 'Не удалось переместить модель в корзину'))
     } finally {
       setDeleting(false)
     }
@@ -670,37 +787,13 @@ export default function ModelWorkspace() {
   const openRename = () => {
     if (!model || demoReadOnly) return
     setError('')
-    setRenameValue(model.name || '')
-    setRenameError('')
     setRenameOpen(true)
   }
 
-  const closeRename = () => {
-    if (renameBusy) return
-    setRenameOpen(false)
-    setRenameError('')
-  }
-
-  const submitRename = async () => {
-    if (!model || renameBusy) return
+  const submitRename = async (nextName) => {
+    if (!model) return
     const targetId = model.id
     const previousName = model.name || ''
-    const nextName = renameValue.trim()
-    if (!nextName) {
-      setRenameError('Введите название модели')
-      return
-    }
-    if (nextName.length > 160) {
-      setRenameError('Название слишком длинное (максимум 160 символов)')
-      return
-    }
-    if (nextName === previousName) {
-      setRenameOpen(false)
-      setRenameError('')
-      return
-    }
-    setRenameBusy(true)
-    setRenameError('')
     setError('')
     setData((prev) => prev?.model && prev.model.id === targetId ? { ...prev, model: { ...prev.model, name: nextName } } : prev)
     try {
@@ -708,27 +801,142 @@ export default function ModelWorkspace() {
       const savedName = result?.model?.name || nextName
       useStore.getState().setModelName?.(savedName)
       setData((prev) => prev?.model && prev.model.id === targetId ? { ...prev, model: { ...prev.model, name: savedName } } : prev)
-      setRenameOpen(false)
       setToast('Название модели сохранено')
     } catch (err) {
       setData((prev) => prev?.model && prev.model.id === targetId ? { ...prev, model: { ...prev.model, name: previousName } } : prev)
-      setRenameError(describeRequestError(err, 'Не удалось переименовать модель'))
+      throw new Error(describeRequestError(err, 'Не удалось переименовать модель'))
+    }
+  }
+
+  const openParts = () => {
+    if (!model || demoReadOnly) return
+    setError('')
+    setPartsError('')
+    setPartsDraft((model.parts || []).map((part) => ({
+      id: part.id,
+      name: part.name || '',
+      fileName: part.fileName || '',
+    })))
+    setPartsOpen(true)
+  }
+
+  const closeParts = () => {
+    if (partsBusy) return
+    setPartsOpen(false)
+    setPartsError('')
+  }
+
+  const updatePartDraft = (index, name) => {
+    setPartsDraft((current) => current.map((part, i) => (i === index ? { ...part, name } : part)))
+  }
+
+  const movePartDraft = (index, delta) => {
+    if (partsBusy) return
+    setPartsDraft((current) => {
+      const target = index + delta
+      if (target < 0 || target >= current.length) return current
+      const next = [...current]
+      const [item] = next.splice(index, 1)
+      next.splice(target, 0, item)
+      return next
+    })
+  }
+
+  const saveParts = async () => {
+    if (!model || partsBusy) return
+    const targetId = model.id
+    const sourceParts = model.parts || []
+    const payload = partsDraft.map((part, index) => ({
+      id: part.id,
+      name: (part.name || '').trim().slice(0, 80) || sourceParts.find((item) => item.id === part.id)?.name || `Деталь ${index + 1}`,
+    }))
+    setPartsBusy(true)
+    setPartsError('')
+    try {
+      const result = await api.updateModel(targetId, { parts: payload })
+      const savedParts = Array.isArray(result?.model?.parts)
+        ? result.model.parts
+        : payload.map((part) => {
+          const existing = sourceParts.find((item) => item.id === part.id) || {}
+          return { ...existing, id: part.id, name: part.name }
+        })
+      setData((prev) => prev?.model && prev.model.id === targetId ? {
+        ...prev,
+        model: {
+          ...prev.model,
+          ...result?.model,
+          parts: savedParts,
+          partsCount: savedParts.length,
+        },
+      } : prev)
+      const activeSavedPart = selectedPart === 'assembly' ? null : savedParts.find((part) => part.id === selectedPart)
+      useStore.getState().setModelName?.(activeSavedPart ? `${model.name} · ${activeSavedPart.name}` : model.name)
+      setPartsOpen(false)
+      setToast('Детали сохранены')
+      // Подтягиваем актуальные данные с сервера; другим вкладкам обновление придёт по SSE
+      load()
+    } catch (err) {
+      setPartsError(describeRequestError(err, 'Не удалось сохранить детали'))
     } finally {
-      setRenameBusy(false)
+      setPartsBusy(false)
+    }
+  }
+
+  const openTags = () => {
+    if (!model || demoReadOnly) return
+    setError('')
+    setTagsOpen(true)
+  }
+
+  const submitTags = async (nextTags) => {
+    if (!model) return
+    const targetId = model.id
+    const result = await api.updateModel(targetId, { tags: nextTags })
+    const savedTags = Array.isArray(result?.model?.tags) ? result.model.tags : nextTags
+    setData((prev) => prev?.model && prev.model.id === targetId ? {
+      ...prev,
+      model: {
+        ...prev.model,
+        ...result?.model,
+        tags: savedTags,
+      },
+    } : prev)
+    setToast('Теги сохранены')
+  }
+
+  const duplicateModel = async () => {
+    if (!model || duplicating || demoReadOnly) return
+    setMoreOpen(false)
+    setError('')
+    setDuplicating(true)
+    try {
+      const result = await api.request(`/api/models/${encodeURIComponent(model.id)}/duplicate`, { method: 'POST' })
+      const created = result?.model || result?.copy || null
+      const newId = created?.id || result?.id || result?.modelId || ''
+      if (!newId) {
+        setToast('Копия создана')
+        navigate('/library')
+        return
+      }
+      navigate(`/model/${encodeURIComponent(newId)}`)
+    } catch (err) {
+      setError(describeRequestError(err, 'Не удалось создать копию модели'))
+    } finally {
+      setDuplicating(false)
     }
   }
 
   if (!model && !fatal) {
     return (
-      <div className="brand-bg viewport-shell flex items-center justify-center bg-bg text-muted">
+      <main id="main-content" className="brand-bg viewport-shell flex items-center justify-center bg-bg text-muted">
         <Spinner className="w-6 h-6" />
-      </div>
+      </main>
     )
   }
 
   if (!model) {
     return (
-      <div className="brand-bg viewport-shell flex flex-col items-center justify-center gap-4 bg-bg px-6 text-center">
+      <main id="main-content" className="brand-bg viewport-shell flex flex-col items-center justify-center gap-4 bg-bg px-6 text-center">
         <Logo />
         <div role="alert" className="text-sm text-danger">{fatal?.message || 'Модель не найдена'}</div>
         <div className="flex flex-wrap items-center justify-center gap-2">
@@ -747,15 +955,17 @@ export default function ModelWorkspace() {
             Вернуться в библиотеку
           </button>
         </div>
-      </div>
+      </main>
     )
   }
 
-  const menuItem = 'w-full min-h-12 px-3 rounded-xl text-sm text-silver hover:bg-panelLight active:bg-panelLight transition-colors flex items-center gap-3 text-left'
+  const menuItem = 'w-full min-h-12 px-3 rounded-xl text-sm text-silver hover:bg-panelLight active:bg-panelLight transition-colors flex items-center gap-3 text-left disabled:opacity-50 disabled:cursor-not-allowed'
   const shareAlive = isShareAlive(model)
   const demoShareBlocked = demoReadOnly && !shareAlive
   const shareDisabled = sharing || demoShareBlocked
   const shareTitle = demoShareBlocked ? 'В демо-режиме нельзя создать новую ссылку' : 'Ссылка клиенту'
+  const previewLink = shareAlive ? buildPreviewLink(model.shareToken) : ''
+  const tags = modelTagsOf(model)
 
   const handleMoreMenuKeyDown = (event) => {
     if (event.key === 'Escape') {
@@ -827,21 +1037,32 @@ export default function ModelWorkspace() {
             <div className="flex items-center gap-1 min-w-0">
               <div className="text-sm font-semibold text-white truncate leading-tight max-[359px]:whitespace-normal max-[359px]:line-clamp-2">{model.name}</div>
               {!demoReadOnly && (
-                <button
-                  type="button"
-                  onClick={openRename}
-                  title="Переименовать модель"
-                  aria-label="Переименовать модель"
-                  className="hidden desktop:flex w-8 h-8 rounded-lg text-muted hover:text-silver hover:bg-panelLight transition items-center justify-center shrink-0"
-                >
-                  <PencilIcon className="w-3.5 h-3.5" />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={openRename}
+                    title="Переименовать модель"
+                    aria-label="Переименовать модель"
+                    className="hidden desktop:flex w-8 h-8 rounded-lg text-muted hover:text-silver hover:bg-panelLight transition items-center justify-center shrink-0"
+                  >
+                    <PencilIcon className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openTags}
+                    title={tags.length ? `Теги: ${tags.map((tag) => `#${tag}`).join(' ')}` : 'Добавить теги модели'}
+                    aria-label="Редактировать теги модели"
+                    className="hidden desktop:flex w-8 h-8 rounded-lg text-muted hover:text-silver hover:bg-panelLight transition items-center justify-center shrink-0 text-sm font-bold"
+                  >
+                    #
+                  </button>
+                </>
               )}
             </div>
             <div className="text-[11px] text-muted truncate leading-tight mt-0.5 max-[319px]:hidden">
               {demoReadOnly
                 ? 'Демо-режим · только просмотр'
-                : `${activePartName ? `Деталь: ${activePartName}` : model.fileName} · ${formatDate(model.createdAt)}`}
+                : `${activePartName ? `Деталь: ${activePartName}` : model.fileName} · ${formatDate(model.createdAt)}${tags.length ? ` · ${tags.map((tag) => `#${tag}`).join(' ')}` : ''}`}
             </div>
           </div>
         </div>
@@ -853,12 +1074,23 @@ export default function ModelWorkspace() {
             <span className="inline-flex items-center gap-1"><DownloadIcon className="w-3.5 h-3.5" />{model.counts.downloads}</span>
             <span className="inline-flex items-center gap-1"><MessageIcon className="w-3.5 h-3.5" />{model.counts.comments}</span>
           </div>
+          {!demoReadOnly && parts.length > 0 && (
+            <button
+              type="button"
+              onClick={openParts}
+              title="Названия и порядок деталей"
+              className="h-11 px-3 rounded-xl border border-border text-silver text-xs font-semibold inline-flex items-center gap-1.5 hover:border-silver/50 transition"
+            >
+              <CubeIcon className="w-4 h-4" />
+              Детали
+            </button>
+          )}
           {!demoReadOnly && (
             <button
               type="button"
               onClick={() => setStonesOpen(true)}
               title="Импортировать камни и таблица размеров"
-              className="h-10 px-3 rounded-xl border border-sky-400/40 text-sky-200 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-sky-400/10 transition"
+              className="h-11 px-3 rounded-xl border border-sky-400/40 text-sky-200 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-sky-400/10 transition"
             >
               <DiamondIcon className="w-4 h-4" />
               Камни
@@ -871,13 +1103,36 @@ export default function ModelWorkspace() {
             title={shareTitle}
             aria-label="Ссылка клиенту"
             aria-busy={sharing || undefined}
-            className="h-10 px-3 rounded-xl bg-silver text-bg text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 transition disabled:opacity-40 disabled:cursor-not-allowed"
+            className="h-11 px-3 rounded-xl bg-silver text-bg text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 transition disabled:opacity-40 disabled:cursor-not-allowed"
           >
             {sharing ? <Spinner className="w-4 h-4" /> : <LinkIcon className="w-4 h-4" />}
             Ссылка клиенту
           </button>
+          {previewLink && (
+            <a
+              href={previewLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Открыть как клиент (предпросмотр)"
+              aria-label="Открыть как клиент (предпросмотр)"
+              className="w-11 h-11 rounded-xl border border-sky-400/40 text-sky-200 hover:bg-sky-400/10 transition flex items-center justify-center"
+            >
+              <EyeIcon className="w-4 h-4" />
+            </a>
+          )}
           {!demoReadOnly && (
             <>
+              <button
+                type="button"
+                onClick={duplicateModel}
+                disabled={duplicating}
+                title="Создать копию модели"
+                aria-label="Создать копию модели"
+                aria-busy={duplicating || undefined}
+                className="w-11 h-11 rounded-xl border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center disabled:opacity-40"
+              >
+                {duplicating ? <Spinner className="w-4 h-4" /> : <CopyIcon className="w-4 h-4" />}
+              </button>
               <button
                 type="button"
                 onClick={() => setDownload({ open: true, kind: 'model' })}
@@ -977,6 +1232,56 @@ export default function ModelWorkspace() {
                   <button
                     type="button"
                     role="menuitem"
+                    onClick={() => { setMoreOpen(false); openTags() }}
+                    className={menuItem}
+                  >
+                    <span className="w-4 text-center text-sm font-bold text-muted shrink-0" aria-hidden="true">#</span>
+                    <span className="flex-1">
+                      Теги
+                      {tags.length > 0 && <span className="block text-[10px] text-muted mt-0.5 truncate">{tags.map((tag) => `#${tag}`).join(' ')}</span>}
+                    </span>
+                  </button>
+                  {parts.length > 0 && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => { setMoreOpen(false); openParts() }}
+                      className={menuItem}
+                    >
+                      <CubeIcon className="w-4 h-4 text-muted shrink-0" />
+                      <span className="flex-1">
+                        Детали
+                        <span className="block text-[10px] text-muted mt-0.5">названия и порядок</span>
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={duplicateModel}
+                    disabled={duplicating}
+                    className={menuItem}
+                  >
+                    {duplicating ? <Spinner className="w-4 h-4 shrink-0" /> : <CopyIcon className="w-4 h-4 text-muted shrink-0" />}
+                    <span className="flex-1">{duplicating ? 'Создаём копию…' : 'Создать копию'}</span>
+                  </button>
+                  {previewLink && (
+                    <a
+                      role="menuitem"
+                      href={previewLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setMoreOpen(false)}
+                      className={menuItem}
+                    >
+                      <EyeIcon className="w-4 h-4 text-sky-200 shrink-0" />
+                      <span className="flex-1">Открыть как клиент</span>
+                    </a>
+                  )}
+                  <div className="my-1.5 h-px bg-border" />
+                  <button
+                    type="button"
+                    role="menuitem"
                     onClick={() => { setMoreOpen(false); setDownload({ open: true, kind: 'model' }) }}
                     className={menuItem}
                   >
@@ -995,6 +1300,21 @@ export default function ModelWorkspace() {
                       <span className="block text-[10px] text-muted mt-0.5">PNG или PDF A4</span>
                     </span>
                   </button>
+                  {archiveUrl && (
+                    <a
+                      role="menuitem"
+                      href={archiveUrl}
+                      download
+                      onClick={() => setMoreOpen(false)}
+                      className={menuItem}
+                    >
+                      <DownloadIcon className="w-4 h-4 text-muted shrink-0" />
+                      <span className="flex-1">
+                        Скачать архив
+                        <span className="block text-[10px] text-muted mt-0.5">STL, детали, камни, правки (ZIP)</span>
+                      </span>
+                    </a>
+                  )}
                   <button
                     type="button"
                     role="menuitem"
@@ -1012,7 +1332,7 @@ export default function ModelWorkspace() {
                     className={`${menuItem} text-danger hover:bg-danger/10`}
                   >
                     <TrashIcon className="w-4 h-4 shrink-0" />
-                    <span className="flex-1">Удалить модель</span>
+                    <span className="flex-1">Переместить в корзину</span>
                   </button>
                 </div>
               </>
@@ -1022,7 +1342,7 @@ export default function ModelWorkspace() {
         </div>
       </header>
 
-      <div className="flex-1 flex min-h-0 relative">
+      <main id="main-content" className="flex-1 flex min-h-0 relative">
         <div className="flex-1 flex flex-col min-w-0 relative">
           <Viewport
             annotations={annotations}
@@ -1060,6 +1380,7 @@ export default function ModelWorkspace() {
                 stats={activeStats}
                 meshCheck={activeMesh}
                 partName={activePartName}
+                archiveUrl={archiveUrl}
                 onDownloadModel={demoReadOnly ? undefined : () => setDownload({ open: true, kind: 'model' })}
                 onDownloadCard={demoReadOnly ? undefined : () => setDownload({ open: true, kind: 'card' })}
                 onImportStones={demoReadOnly ? undefined : () => setStonesOpen(true)}
@@ -1084,12 +1405,23 @@ export default function ModelWorkspace() {
               />
             )}
             {tab === 'analytics' && (
-              <AnalyticsPanel counts={model.counts} events={model.events} visitors={model.visitors} modelName={model.name} />
+              <AnalyticsPanel
+                counts={model.counts}
+                events={model.events}
+                visitors={model.visitors}
+                modelName={model.name}
+                analytics={analytics}
+                loading={analyticsLoading}
+                error={analyticsError}
+                days={analyticsDays}
+                onDaysChange={setAnalyticsDays}
+                onRetry={() => { void loadAnalytics() }}
+              />
             )}
           </div>
         </aside>
         )}
-      </div>
+      </main>
 
       {isTouchUi && panelOpen && (
         <div className="fixed inset-0 z-[70] desktop:hidden">
@@ -1143,6 +1475,7 @@ export default function ModelWorkspace() {
                   stats={activeStats}
                   meshCheck={activeMesh}
                   partName={activePartName}
+                  archiveUrl={archiveUrl}
                   onDownloadModel={demoReadOnly ? undefined : () => setDownload({ open: true, kind: 'model' })}
                   onDownloadCard={demoReadOnly ? undefined : () => setDownload({ open: true, kind: 'card' })}
                   onImportStones={demoReadOnly ? undefined : () => { setPanelOpen(false); setStonesOpen(true) }}
@@ -1167,7 +1500,18 @@ export default function ModelWorkspace() {
                 />
               )}
               {tab === 'analytics' && (
-                <AnalyticsPanel counts={model.counts} events={model.events} visitors={model.visitors} modelName={model.name} />
+                <AnalyticsPanel
+                  counts={model.counts}
+                  events={model.events}
+                  visitors={model.visitors}
+                  modelName={model.name}
+                  analytics={analytics}
+                  loading={analyticsLoading}
+                  error={analyticsError}
+                  days={analyticsDays}
+                  onDaysChange={setAnalyticsDays}
+                  onRetry={() => { void loadAnalytics() }}
+                />
               )}
             </div>
           </div>
@@ -1191,6 +1535,11 @@ export default function ModelWorkspace() {
         shareExpiresAt={model.shareExpiresAt}
         shareHasPassword={model.shareHasPassword}
         shareDownloadsDisabled={model.shareDownloadsDisabled}
+        shareFinishedAt={model.shareFinishedAt}
+        shareRevokedAt={model.shareRevokedAt}
+        shareAlive={shareAlive}
+        counts={model.counts}
+        lastClientAt={lastClientActivity(model)}
         onShareSettings={(settings) => {
           setData((prev) => prev?.model ? {
             ...prev,
@@ -1243,8 +1592,8 @@ export default function ModelWorkspace() {
       <Modal
         open={deleteOpen}
         onClose={closeDelete}
-        title="Удалить модель навсегда?"
-        subtitle={`«${model.name}» будет удалена без возможности восстановления`}
+        title="Переместить модель в корзину?"
+        subtitle={`«${model.name}» перестанет быть доступна в библиотеке и по публичной ссылке`}
         busy={deleting}
         footer={
           <div className="flex gap-2">
@@ -1255,7 +1604,7 @@ export default function ModelWorkspace() {
               className="flex-1 h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
             >
               {deleting && <Spinner className="w-4 h-4" />}
-              Удалить навсегда
+              {deleting ? 'Перемещаем…' : 'Переместить в корзину'}
             </button>
             <button
               type="button"
@@ -1268,11 +1617,19 @@ export default function ModelWorkspace() {
           </div>
         }
       >
-        <p className="text-sm text-muted leading-relaxed">
-          Модель исчезнет из библиотеки, публичная ссылка перестанет работать,
-          а правки, аналитика и файлы будут удалены без возможности восстановления.
-          У клиентов, которые уже скачали модель, копия файла останется.
-        </p>
+        <div className="space-y-2.5 text-sm text-muted leading-relaxed">
+          <p>
+            Модель исчезнет из библиотеки и портфолио, публичная ссылка перестанет работать,
+            а файлы, правки и аналитика станут недоступны клиентам.
+          </p>
+          <p>
+            Восстановить модель можно в корзине в течение срока хранения. После его окончания модель и файлы
+            удаляются автоматически без возможности восстановления.
+          </p>
+          <p className="text-xs text-muted/80">
+            У клиентов, которые уже скачали модель, копия файла останется.
+          </p>
+        </div>
         {deleteError && (
           <div role="alert" className="mt-3 text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
             {deleteError}
@@ -1318,62 +1675,30 @@ export default function ModelWorkspace() {
         )}
       </Modal>
 
-      <Modal
+      <RenameModelModal
         open={renameOpen}
-        onClose={closeRename}
-        title="Переименовать модель"
-        subtitle="Новое название появится в библиотеке, в шапке и у клиента по ссылке"
-        busy={renameBusy}
-        footer={
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={submitRename}
-              disabled={renameBusy}
-              className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
-            >
-              {renameBusy && <Spinner className="w-4 h-4" />}
-              {renameBusy ? 'Сохраняем…' : 'Сохранить'}
-            </button>
-            <button
-              type="button"
-              onClick={closeRename}
-              disabled={renameBusy}
-              className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
-            >
-              Отмена
-            </button>
-          </div>
-        }
-      >
-        <label className="block">
-          <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">Название модели</span>
-          <input
-            value={renameValue}
-            onChange={(event) => {
-              setRenameValue(event.target.value)
-              if (renameError) setRenameError('')
-            }}
-            onKeyDown={(event) => {
-              if (event.key !== 'Enter') return
-              event.preventDefault()
-              submitRename()
-            }}
-            disabled={renameBusy}
-            maxLength={160}
-            autoFocus
-            aria-invalid={Boolean(renameError)}
-            aria-describedby={renameError ? 'rename-model-error' : undefined}
-            placeholder="Например, Кольцо «Волна»"
-            className="w-full h-11 bg-bg border border-border rounded-lg px-3 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition disabled:opacity-50"
-          />
-        </label>
-        {renameError && (
-          <div id="rename-model-error" role="alert" className="mt-3 text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
-            {renameError}
-          </div>
-        )}
-      </Modal>
+        onClose={() => setRenameOpen(false)}
+        currentName={model.name || ''}
+        onSubmit={submitRename}
+      />
+
+      <PartsModal
+        open={partsOpen}
+        parts={partsDraft}
+        busy={partsBusy}
+        error={partsError}
+        onClose={closeParts}
+        onChangeName={updatePartDraft}
+        onMove={movePartDraft}
+        onSave={saveParts}
+      />
+
+      <ModelTagsModal
+        open={tagsOpen}
+        model={model}
+        onClose={() => setTagsOpen(false)}
+        onSave={submitTags}
+      />
 
       {(toast || error || loadError) && (
         <div
@@ -1443,5 +1768,265 @@ function PanelTabs({ tab, setTab, commentsCount = 0 }) {
         )
       })}
     </div>
+  )
+}
+
+function PartsModal({ open, parts, busy, error, onClose, onChangeName, onMove, onSave }) {
+  return (
+    <Modal
+      open={open}
+      onClose={busy ? undefined : onClose}
+      title="Детали модели"
+      subtitle="Переименуйте и упорядочите детали — так они появятся в переключателе и у клиента"
+      busy={busy}
+      footer={
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={onSave}
+            disabled={busy || parts.length === 0}
+            className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+          >
+            {busy && <Spinner className="w-4 h-4" />}
+            {busy ? 'Сохраняем…' : 'Сохранить детали'}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
+          >
+            Отмена
+          </button>
+        </div>
+      }
+    >
+      <div className="space-y-3">
+        {parts.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-border px-4 py-6 text-center text-xs text-muted">
+            У модели нет деталей — она загружена одной сборкой.
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {parts.map((part, index) => (
+              <div key={part.id} className="flex items-center gap-2 rounded-xl border border-border bg-bg px-2.5 py-2">
+                <span className="w-6 h-6 rounded-md bg-panelLight border border-border text-[11px] font-bold text-silver flex items-center justify-center shrink-0">
+                  {index + 1}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <input
+                    value={part.name}
+                    onChange={(event) => onChangeName(index, event.target.value)}
+                    disabled={busy}
+                    maxLength={80}
+                    placeholder={`Деталь ${index + 1}`}
+                    aria-label={`Название детали ${index + 1}`}
+                    className="w-full h-11 bg-panel border border-border rounded-lg px-2.5 text-base desktop:text-xs text-text placeholder:text-muted/50 outline-none focus:border-silver/60 transition disabled:opacity-50"
+                  />
+                  {part.fileName && (
+                    <div className="text-[10px] text-muted mt-1 truncate" title={part.fileName}>{part.fileName}</div>
+                  )}
+                </div>
+                <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onMove(index, -1)}
+                    disabled={busy || index === 0}
+                    title="Поднять выше"
+                    aria-label={`Поднять деталь ${index + 1} выше`}
+                    className="w-11 h-11 rounded-lg text-muted hover:text-silver hover:bg-panelLight transition flex items-center justify-center disabled:opacity-30 disabled:hover:bg-transparent"
+                  >
+                    <ChevronDownIcon className="w-4 h-4 rotate-180" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onMove(index, 1)}
+                    disabled={busy || index === parts.length - 1}
+                    title="Опустить ниже"
+                    aria-label={`Опустить деталь ${index + 1} ниже`}
+                    className="w-11 h-11 rounded-lg text-muted hover:text-silver hover:bg-panelLight transition flex items-center justify-center disabled:opacity-30 disabled:hover:bg-transparent"
+                  >
+                    <ChevronDownIcon className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="text-[11px] text-muted leading-relaxed">
+          Порядок деталей определяет номера кнопок в переключателе «Сборка / 1 / 2…». Пустое название заменится на исходное или «Деталь N».
+        </div>
+        {error && (
+          <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
+            {error}
+          </div>
+        )}
+      </div>
+    </Modal>
+  )
+}
+
+function ModelTagsModal({ open, model, onClose, onSave }) {
+  const [tags, setTags] = useState([])
+  const [input, setInput] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const busyRef = useRef(false)
+
+  useEffect(() => {
+    if (!open) return
+    setTags(modelTagsOf(model))
+    setInput('')
+    setError('')
+    setBusy(false)
+    busyRef.current = false
+    // Сбрасываем черновик только при открытии/смене модели
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, model?.id])
+
+  const addTag = (raw) => {
+    if (busyRef.current) return
+    const tag = normalizeTag(raw)
+    if (!tag) return
+    setError('')
+    if (tags.length >= 8) {
+      setError('Можно добавить не больше 8 тегов')
+      return
+    }
+    if (tags.some((existing) => existing.toLowerCase() === tag.toLowerCase())) {
+      setInput('')
+      return
+    }
+    setTags((current) => [...current, tag])
+    setInput('')
+  }
+
+  const removeTag = (tag) => {
+    if (busyRef.current) return
+    setTags((current) => current.filter((item) => item !== tag))
+    setError('')
+  }
+
+  const close = () => {
+    if (busyRef.current) return
+    setError('')
+    onClose?.()
+  }
+
+  const submit = async () => {
+    if (busyRef.current) return
+    const pending = normalizeTag(input)
+    let nextTags = tags
+    if (pending) {
+      if (tags.length >= 8) {
+        setError('Можно добавить не больше 8 тегов')
+        return
+      }
+      if (!tags.some((existing) => existing.toLowerCase() === pending.toLowerCase())) {
+        nextTags = [...tags, pending]
+      }
+    }
+    const cleaned = nextTags.map(normalizeTag).filter(Boolean)
+    busyRef.current = true
+    setBusy(true)
+    setError('')
+    try {
+      await onSave?.(cleaned)
+      busyRef.current = false
+      setBusy(false)
+      onClose?.()
+    } catch (err) {
+      busyRef.current = false
+      setBusy(false)
+      setError(describeRequestError(err, 'Не удалось сохранить теги'))
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      onClose={close}
+      title="Теги модели"
+      subtitle={model?.name ? `Модель «${model.name}»` : 'До 8 тегов для поиска и фильтрации'}
+      busy={busy}
+      footer={
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={submit}
+            disabled={busy}
+            className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+          >
+            {busy && <Spinner className="w-4 h-4" />}
+            {busy ? 'Сохраняем…' : 'Сохранить теги'}
+          </button>
+          <button
+            type="button"
+            onClick={close}
+            disabled={busy}
+            className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
+          >
+            Отмена
+          </button>
+        </div>
+      }
+    >
+      <div className="space-y-3">
+        <div className="flex flex-wrap gap-1.5 min-h-11">
+          {tags.length === 0 ? (
+            <span className="text-xs text-muted self-center">Тегов пока нет — добавьте первый.</span>
+          ) : tags.map((tag) => (
+            <span key={tag} className="inline-flex items-center gap-0.5 h-11 desktop:h-9 pl-3 pr-0.5 rounded-full border border-border bg-bg text-xs text-silver">
+              #{tag}
+              <button
+                type="button"
+                onClick={() => removeTag(tag)}
+                disabled={busy}
+                aria-label={`Удалить тег ${tag}`}
+                title="Удалить тег"
+                className="w-11 h-11 desktop:w-8 desktop:h-8 rounded-full text-muted hover:text-danger hover:bg-danger/10 transition flex items-center justify-center disabled:opacity-40"
+              >
+                <CloseIcon className="w-3.5 h-3.5" />
+              </button>
+            </span>
+          ))}
+        </div>
+        <div className="flex gap-2">
+          <input
+            value={input}
+            onChange={(event) => {
+              setInput(event.target.value)
+              if (error) setError('')
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' && event.key !== ',') return
+              event.preventDefault()
+              addTag(input)
+            }}
+            disabled={busy || tags.length >= 8}
+            maxLength={25}
+            placeholder={tags.length >= 8 ? 'Достигнут лимит 8 тегов' : 'Например, кольца'}
+            aria-label="Новый тег"
+            className="flex-1 min-w-0 h-11 bg-bg border border-border rounded-lg px-3 text-base desktop:text-sm text-text placeholder:text-muted/50 outline-none focus:border-silver/60 transition disabled:opacity-50"
+          />
+          <button
+            type="button"
+            onClick={() => addTag(input)}
+            disabled={busy || !input.trim() || tags.length >= 8}
+            className="h-11 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40 shrink-0"
+          >
+            Добавить
+          </button>
+        </div>
+        <div className="text-[11px] text-muted leading-relaxed">
+          До 8 тегов, до 24 символов. Теги видны в библиотеке и участвуют в поиске и фильтре по тегам.
+        </div>
+        {error && (
+          <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
+            {error}
+          </div>
+        )}
+      </div>
+    </Modal>
   )
 }

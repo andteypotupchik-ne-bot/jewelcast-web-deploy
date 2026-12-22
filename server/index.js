@@ -4,12 +4,35 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { Transform } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave, isAdminUser, isOwnerUser, isDemoUser, sanitizePortfolioLinks } from './db.js'
+import {
+  db,
+  save,
+  saveSoon,
+  publicUser,
+  hydrateFromPostgres,
+  flushRemoteSave,
+  isAdminUser,
+  isOwnerUser,
+  isDemoUser,
+  sanitizePortfolioLinks,
+  normalizeNotifyPrefs,
+  NOTIFY_PREF_SCHEMA,
+  emptyModelMetrics,
+  metricsFromEvents,
+  METRIC_EVENT_KEY,
+  logNotify,
+  recordSecurityEvent,
+} from './db.js'
 import { initPostgres, isPgReady, pgConfigured, closePool, pingPostgres } from './pg.js'
 import { createAdminRouter } from './admin.js'
 import { createViewerSession, verifyViewerSession, createPreviewMaskStream, viewCookieName } from './viewer.js'
 import { getPreviewToken } from './preview.js'
 import { saveUploadFile, ensureLocalFile, deleteUploadFile, getFileStorageBackend } from './files.js'
+import { createZipStream, sanitizeArchiveFileName } from './archive.js'
+import {
+  collectLinkExpiryNotices,
+  markLinkExpiryNotified,
+} from './reminders.js'
 import { sanitizeVisitorId, sanitizeImageDataUrl, sanitizeHttpUrl, safeThumbnail, sanitizeStonesTable, decodeBase64Strict, looksLikeStl, looksLikeStlPrefix, isValidEmailAddress } from './validation.js'
 import { isS3Configured, headS3File, getS3FileRange, presignS3Put } from './s3.js'
 import {
@@ -22,6 +45,8 @@ import {
   isTelegramConfigured,
   notifyNewComment,
   notifyNoEdits,
+  notifyLinkExpiry,
+  decodeSketchImage,
   sendTelegramMessage,
   sendTestTelegram,
   escapeHtml,
@@ -40,6 +65,12 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(__dirname, '..')
 const DIST = path.join(ROOT, 'dist')
+let APP_VERSION = '0.1.0'
+try {
+  APP_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || '0.1.0'
+} catch {
+  APP_VERSION = '0.1.0'
+}
 const PORT = Number(process.env.PORT || 3001)
 const isProductionLike = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER) || Boolean(process.env.RENDER_EXTERNAL_URL)
 const DEMO_READONLY = process.env.DEMO_READONLY === '1' || (process.env.DEMO_READONLY !== '0' && isProductionLike)
@@ -59,6 +90,12 @@ const MAX_MODELS_PER_USER = Math.floor(envNumber('MAX_MODELS_PER_USER', 100))
 const MAX_PORTFOLIO_WORKS = Math.max(1, Math.floor(envNumber('MAX_PORTFOLIO_WORKS', 12)))
 const MAX_USER_STORAGE_BYTES = Math.floor(envNumber('MAX_USER_STORAGE_MB', 500) * 1024 * 1024)
 const DELETED_MODEL_RETENTION_DAYS = Math.max(1, Math.floor(envNumber('DELETED_MODEL_RETENTION_DAYS', 30)))
+const LINK_EXPIRY_REMINDER_HOURS = Math.max(1, envNumber('LINK_EXPIRY_REMINDER_HOURS', 24))
+const LINK_EXPIRY_CHECK_MIN = Math.max(1, envNumber('LINK_EXPIRY_CHECK_MIN', 15))
+const LINK_EXPIRY_CHECK_SEC = Math.max(1, envNumber('LINK_EXPIRY_CHECK_SEC', LINK_EXPIRY_CHECK_MIN * 60))
+const LINK_EXPIRY_INITIAL_DELAY_SEC = Math.max(0, envNumber('LINK_EXPIRY_INITIAL_DELAY_SEC', 20))
+const LINK_EXPIRY_REMINDER_ENABLED = process.env.LINK_EXPIRY_REMINDER_ENABLED === '1'
+  || (process.env.LINK_EXPIRY_REMINDER_ENABLED !== '0' && process.env.NODE_ENV !== 'test')
 const MAX_MODEL_SKETCH_BYTES = Math.floor(envNumber('MAX_MODEL_SKETCH_MB', 25) * 1024 * 1024)
 const MAX_SKETCH_LENGTH = 600_000
 const MAX_AVATAR_LENGTH = 600_000
@@ -699,6 +736,13 @@ async function checkPublicAccess(req, res, model) {
     req.publicAccess = 'preview'
     return true
   }
+  if (String(req.headers['x-jc-owner-preview'] || '') === '1') {
+    const ownerViewer = currentUser(req)
+    if (ownerViewer && model && !model.deletedAt && ownerViewer.id === model.ownerId) {
+      req.publicAccess = 'ownerPreview'
+      return true
+    }
+  }
   const owner = model?.ownerId ? db.users.find((user) => user.id === model.ownerId) : null
   if (owner?.blocked) {
     res.status(404).json({ error: 'not_found', message: 'Ссылка недействительна или модель удалена' })
@@ -721,9 +765,13 @@ async function checkPublicAccess(req, res, model) {
       })
       return false
     }
+    if (isShareToken && model && !model.deletedAt && !model.shareRevokedAt && isLinkExpired(model)) {
+      res.status(404).json({ error: 'link_expired', message: 'Срок действия ссылки истёк' })
+      return false
+    }
     res.status(404).json({
       error: 'not_found',
-      message: isShareToken && isLinkExpired(model) ? 'Срок действия ссылки истёк' : 'Ссылка недействительна или модель удалена',
+      message: 'Ссылка недействительна или модель удалена',
     })
     return false
   }
@@ -774,6 +822,17 @@ function parseCookies(header = '') {
   return out
 }
 
+function requestSessionMeta(options = {}) {
+  const req = options.req
+  const rawUa = options.userAgent !== undefined ? options.userAgent : (req?.headers?.['user-agent'] || '')
+  const rawIp = options.ip !== undefined ? options.ip : (req?.ip || req?.socket?.remoteAddress || '')
+  return {
+    userAgent: String(rawUa || '').slice(0, 300),
+    ip: String(rawIp || '').slice(0, 100),
+    lastSeenAt: new Date().toISOString(),
+  }
+}
+
 function createSession(userId, options = {}) {
   const token = crypto.randomBytes(32).toString('hex')
   pruneSessions()
@@ -787,7 +846,14 @@ function createSession(userId, options = {}) {
     }
   }
   const user = db.users.find((item) => item.id === userId)
-  const session = { userId, createdAt: new Date().toISOString() }
+  const meta = requestSessionMeta(options)
+  const session = {
+    userId,
+    createdAt: new Date().toISOString(),
+    lastSeenAt: meta.lastSeenAt,
+    ip: meta.ip,
+    userAgent: meta.userAgent,
+  }
   if (user && isAdminUser(user)) session.adminSession = true
   if (options.twoFactor) session.twoFactorAt = new Date().toISOString()
   db.sessions[sessionKey(token)] = session
@@ -809,6 +875,22 @@ function currentSession(req) {
     closeUserAuthStreams(session.userId, token)
     return null
   }
+  const now = Date.now()
+  let touched = false
+  const lastSeenMs = session.lastSeenAt ? new Date(session.lastSeenAt).getTime() : NaN
+  if (!Number.isFinite(lastSeenMs) || now - lastSeenMs > 60_000) {
+    session.lastSeenAt = new Date(now).toISOString()
+    touched = true
+  }
+  if (!session.ip && req.ip) {
+    session.ip = String(req.ip).slice(0, 100)
+    touched = true
+  }
+  if (!session.userAgent && req.headers['user-agent']) {
+    session.userAgent = String(req.headers['user-agent']).slice(0, 300)
+    touched = true
+  }
+  if (touched) saveSoon()
   const admin = Boolean(user && isAdminUser(user))
   if (admin && session.adminSession !== true) {
     session.adminSession = true
@@ -931,6 +1013,9 @@ function revokeUserPendingSecrets(user) {
   delete user.twoFactorEmailPendingExpiresAt
   delete user.twoFactorEmailDisableHash
   delete user.twoFactorEmailDisableExpiresAt
+  delete user.emailChangePendingEmail
+  delete user.emailChangePendingHash
+  delete user.emailChangePendingExpiresAt
   for (const [key, challenge] of twoFactorChallenges) {
     if (challenge?.userId === user.id) twoFactorChallenges.delete(key)
   }
@@ -1177,7 +1262,115 @@ function parsePortfolioLinksInput(raw) {
   return { links }
 }
 
+function parseNotifyPrefsPatch(input, current) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { error: 'bad_notify_prefs', message: 'Некорректные настройки уведомлений' }
+  }
+  const next = normalizeNotifyPrefs(current)
+  let explicitEmailComments = null
+  for (const [channel, keys] of Object.entries(NOTIFY_PREF_SCHEMA)) {
+    if (!Object.prototype.hasOwnProperty.call(input, channel)) continue
+    const channelValue = input[channel]
+    if (!channelValue || typeof channelValue !== 'object' || Array.isArray(channelValue)) {
+      return { error: 'bad_notify_prefs', message: 'Некорректные настройки уведомлений' }
+    }
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(channelValue, key)) continue
+      if (typeof channelValue[key] !== 'boolean') {
+        return { error: 'bad_notify_prefs', message: 'Настройки уведомлений должны быть true или false' }
+      }
+      next[channel][key] = channelValue[key]
+      if (channel === 'email' && key === 'comments') explicitEmailComments = channelValue[key]
+    }
+  }
+  return { prefs: next, explicitEmailComments }
+}
+
+function parseTagsInput(value) {
+  if (!Array.isArray(value) || value.length > 8) {
+    return { error: 'bad_tags', message: 'Теги должны быть списком до 8 строк' }
+  }
+  const tags = []
+  const seen = new Set()
+  for (const raw of value) {
+    if (typeof raw !== 'string') {
+      return { error: 'bad_tags', message: 'Теги должны быть строками' }
+    }
+    let clean = ''
+    for (const ch of raw) {
+      const code = ch.codePointAt(0)
+      if (code < 32 || code === 127) continue
+      clean += ch
+    }
+    clean = clean.trim().slice(0, 24)
+    if (!clean) continue
+    const key = clean.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    tags.push(clean)
+  }
+  return { tags }
+}
+
+function parsePartsPatchInput(value, existingParts) {
+  if (!Array.isArray(value)) {
+    return { error: 'bad_parts', message: 'Некорректный список деталей' }
+  }
+  const current = Array.isArray(existingParts) ? existingParts : []
+  if (value.length !== current.length) {
+    return { error: 'bad_parts', message: 'Список деталей должен содержать все существующие детали' }
+  }
+  const byId = new Map(current.map((part) => [part.id, part]))
+  const seen = new Set()
+  const ordered = []
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { error: 'bad_parts', message: 'Некорректная деталь в списке' }
+    }
+    const id = typeof item.id === 'string' ? item.id : ''
+    if (!id || !byId.has(id) || seen.has(id)) {
+      return { error: 'bad_parts', message: 'Список деталей должен быть точным перебором существующих деталей' }
+    }
+    seen.add(id)
+    const original = byId.get(id)
+    const rawName = typeof item.name === 'string' ? item.name : ''
+    let name = ''
+    for (const ch of rawName) {
+      const code = ch.codePointAt(0)
+      if (code < 32 || code === 127) continue
+      name += ch
+    }
+    name = name.trim().slice(0, 160)
+    ordered.push({ part: original, name: name || original.name })
+  }
+  if (seen.size !== current.length) {
+    return { error: 'bad_parts', message: 'Список деталей должен содержать все существующие детали' }
+  }
+  return { ordered }
+}
+
+function classifyDevice(userAgent) {
+  const ua = String(userAgent || '')
+  if (/bot|crawler|spider|slurp|bingpreview|headless/i.test(ua)) return 'bot'
+  if (/iPad|Tablet/i.test(ua) || (/Android/i.test(ua) && !/Mobile/i.test(ua))) return 'tablet'
+  if (/Mobi|iPhone|iPod|Android.*Mobile|Windows Phone/i.test(ua)) return 'mobile'
+  if (!ua) return 'other'
+  return 'desktop'
+}
+
+function modelTagsForOutput(model) {
+  if (!Array.isArray(model?.tags)) return []
+  return model.tags.filter((tag) => typeof tag === 'string').map((tag) => tag.trim()).filter(Boolean).slice(0, 8)
+}
+
 function publicModel(model, user) {
+  let lastClientAt = null
+  let linkOpened = false
+  for (const event of model.events || []) {
+    if (!event?.visitorId) continue
+    if (event.type === 'view') linkOpened = true
+    if (event.at && (!lastClientAt || String(event.at) > lastClientAt)) lastClientAt = String(event.at)
+  }
   return {
     id: model.id,
     name: model.name,
@@ -1186,6 +1379,7 @@ function publicModel(model, user) {
     stats: model.stats,
     meshCheck: model.meshCheck,
     thumbnail: safeThumbnail(model.thumbnail),
+    tags: modelTagsForOutput(model),
     createdAt: model.createdAt,
     updatedAt: model.updatedAt,
     shareToken: model.shareToken || null,
@@ -1197,6 +1391,8 @@ function publicModel(model, user) {
     shareAlive: isLinkAlive(model),
     commentsCount: (model.comments || []).filter((comment) => !comment.hidden).length,
     counts: modelCounts(model),
+    lastClientAt,
+    linkOpened,
     smoothing: model.smoothing !== false,
     stones: model.stones
       ? {
@@ -1356,14 +1552,18 @@ function modelStoredFiles(model) {
 
 function userStorageUsage(userId) {
   const active = db.models.filter((model) => model.ownerId === userId && !model.deletedAt)
-  const usedBytes = active.reduce(
-    (sum, model) => sum
-      + (Number(model.size) || 0)
-      + (model.parts || []).reduce((partSum, part) => partSum + (Number(part.size) || 0), 0)
-      + (Number(model.stones?.size) || 0),
-    0,
-  )
-  return { activeCount: active.length, usedBytes }
+  const user = db.users.find((item) => item.id === userId)
+  let models = 0
+  let parts = 0
+  let stones = 0
+  for (const model of active) {
+    models += Number(model.size) || 0
+    parts += (model.parts || []).reduce((sum, part) => sum + (Number(part.size) || 0), 0)
+    stones += Number(model.stones?.size) || 0
+  }
+  const portfolio = (user?.portfolioWorks || []).reduce((sum, work) => sum + (Number(work?.size) || 0), 0)
+  const breakdown = { models, parts, stones, portfolio }
+  return { activeCount: active.length, usedBytes: models + parts + stones + portfolio, breakdown }
 }
 
 function isValidDirectKey(userId, key) {
@@ -1439,15 +1639,153 @@ function ensureSketchQuota(model, sketch) {
   return modelSketchBytes(model) + sketch.length <= MAX_MODEL_SKETCH_BYTES
 }
 
+function modelMetricsSnapshot(model) {
+  if (model?.metrics && model.metricsVersion === 1 && typeof model.metrics === 'object') {
+    const base = emptyModelMetrics()
+    for (const key of Object.keys(base)) {
+      const value = Number(model.metrics[key])
+      base[key] = Number.isFinite(value) && value >= 0 ? value : 0
+    }
+    return base
+  }
+  return metricsFromEvents(model?.events || [])
+}
+
+function ensureModelMetrics(model) {
+  if (!model.metrics || model.metricsVersion !== 1 || typeof model.metrics !== 'object') {
+    model.metrics = modelMetricsSnapshot(model)
+    model.metricsVersion = 1
+  }
+  const base = emptyModelMetrics()
+  for (const key of Object.keys(base)) {
+    const value = Number(model.metrics[key])
+    model.metrics[key] = Number.isFinite(value) && value >= 0 ? value : 0
+  }
+  return model.metrics
+}
+
+function modelStorageBytes(model) {
+  return (Number(model?.size) || 0)
+    + (model?.parts || []).reduce((sum, part) => sum + (Number(part.size) || 0), 0)
+    + (Number(model?.stones?.size) || 0)
+}
+
 function modelCounts(model) {
   const events = model.events || []
+  const metrics = modelMetricsSnapshot(model)
+  const visibleComments = (model.comments || []).filter((comment) => !comment.hidden).length
+  let comments = metrics.comments
+  if (model.metricsVersion !== 1) {
+    const commentEvents = events.filter((event) => event.type === 'comment').length
+    comments = commentEvents > 0 ? commentEvents : visibleComments
+  }
   return {
-    views: events.filter((e) => e.type === 'view').length,
-    downloads: events.filter((e) => e.type === 'download-model').length,
-    cards: events.filter((e) => e.type === 'download-card').length,
-    comments: (model.comments || []).filter((comment) => !comment.hidden).length,
+    views: metrics.views,
+    downloads: metrics.downloadsModel,
+    cards: metrics.downloadsCard,
+    comments,
     visitors: Object.keys(model.visitors || {}).length,
   }
+}
+
+const ANALYTICS_DAYS_ALLOWED = [7, 30, 90]
+const ANALYTICS_DAY_MS = 24 * 60 * 60 * 1000
+
+function parseAnalyticsDays(value) {
+  const requested = Number(value)
+  return ANALYTICS_DAYS_ALLOWED.includes(requested) ? requested : 7
+}
+
+function parseAnalyticsCompare(value) {
+  return value === '1' || value === 'true' || value === 1 || value === true
+}
+
+function emptyPeriodAnalyticsTotals() {
+  return { views: 0, downloadsModel: 0, downloadsCard: 0, comments: 0, measures: 0, deletes: 0, noEdits: 0, events: 0 }
+}
+
+function addEventToPeriodTotals(target, type) {
+  target.events += 1
+  if (type === 'view') target.views += 1
+  else if (type === 'download-model') target.downloadsModel += 1
+  else if (type === 'download-card') target.downloadsCard += 1
+  else if (type === 'comment') target.comments += 1
+  else if (type === 'measure') target.measures += 1
+  else if (type === 'delete') target.deletes += 1
+  else if (type === 'no-edits') target.noEdits += 1
+}
+
+function buildAnalyticsForModels(models, days, compare) {
+  const today = new Date()
+  const todayStart = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())
+  const startMs = todayStart - (days - 1) * ANALYTICS_DAY_MS
+  const endMs = todayStart + ANALYTICS_DAY_MS - 1
+  const previousStartMs = startMs - days * ANALYTICS_DAY_MS
+  const previousEndMs = startMs - 1
+  const buckets = new Map()
+  const series = []
+  for (let index = 0; index < days; index++) {
+    const key = new Date(startMs + index * ANALYTICS_DAY_MS).toISOString().slice(0, 10)
+    const row = { date: key, views: 0, downloads: 0, comments: 0, events: 0 }
+    buckets.set(key, row)
+    series.push(row)
+  }
+  const totals = emptyPeriodAnalyticsTotals()
+  const previous = compare ? emptyPeriodAnalyticsTotals() : null
+  for (const model of models || []) {
+    for (const event of model.events || []) {
+      const time = new Date(event?.at || 0).getTime()
+      if (!Number.isFinite(time)) continue
+      const type = String(event.type || '')
+      if (time >= startMs && time <= endMs) {
+        addEventToPeriodTotals(totals, type)
+        const row = buckets.get(new Date(time).toISOString().slice(0, 10))
+        if (row) {
+          row.events += 1
+          if (type === 'view') row.views += 1
+          else if (type === 'download-model' || type === 'download-card') row.downloads += 1
+          else if (type === 'comment') row.comments += 1
+        }
+      } else if (previous && time >= previousStartMs && time <= previousEndMs) {
+        addEventToPeriodTotals(previous, type)
+      }
+    }
+  }
+  return {
+    days,
+    range: {
+      from: new Date(startMs).toISOString().slice(0, 10),
+      to: new Date(todayStart).toISOString().slice(0, 10),
+    },
+    totals,
+    previous,
+    series,
+  }
+}
+
+function lifetimeAnalyticsFor(models) {
+  const lifetime = {
+    views: 0,
+    downloadsModel: 0,
+    downloadsCard: 0,
+    comments: 0,
+    measures: 0,
+    deletes: 0,
+    noEdits: 0,
+    visitors: 0,
+  }
+  for (const model of models || []) {
+    const metrics = modelMetricsSnapshot(model)
+    lifetime.views += metrics.views
+    lifetime.downloadsModel += metrics.downloadsModel
+    lifetime.downloadsCard += metrics.downloadsCard
+    lifetime.comments += metrics.comments
+    lifetime.measures += metrics.measures
+    lifetime.deletes += metrics.deletes
+    lifetime.noEdits += metrics.noEdits
+    lifetime.visitors += Object.keys(model.visitors || {}).length
+  }
+  return lifetime
 }
 
 function ensureVisitor(model, rawVisitorId, userAgent, referrer = '') {
@@ -1474,6 +1812,8 @@ function ensureVisitor(model, rawVisitorId, userAgent, referrer = '') {
 
 function addEvent(model, visitorId, type, extra = {}) {
   const events = model.events || (model.events = [])
+  const metricKey = METRIC_EVENT_KEY[type]
+  const metrics = metricKey ? ensureModelMetrics(model) : null
   const event = {
     id: crypto.randomUUID(),
     visitorId: visitorId || null,
@@ -1483,6 +1823,7 @@ function addEvent(model, visitorId, type, extra = {}) {
   }
   events.push(event)
   if (events.length > 2000) events.splice(0, events.length - 2000)
+  if (metrics && metricKey) metrics[metricKey] = (Number(metrics[metricKey]) || 0) + 1
   const visitorLabel = model.visitors?.[event.visitorId]?.label || (event.visitorId ? 'Гость' : 'Дизайнер')
   const eventMeta = event.kind || event.shrinkPct ? { kind: event.kind || null, shrinkPct: event.shrinkPct ?? null } : null
   // Публичным зрителям не отдаём visitorId: это фактически секрет гостя (по нему можно удалять его правки)
@@ -1504,16 +1845,42 @@ function addEvent(model, visitorId, type, extra = {}) {
   )
 }
 
+function portfolioWorkSortValue(work) {
+  const order = Number(work?.order)
+  if (Number.isFinite(order)) return order
+  const created = new Date(work?.createdAt || 0).getTime()
+  return Number.isFinite(created) ? created : 0
+}
+
+function sortedPortfolioWorks(user) {
+  const works = Array.isArray(user?.portfolioWorks) ? user.portfolioWorks : []
+  return works.slice().sort((a, b) => (
+    portfolioWorkSortValue(b) - portfolioWorkSortValue(a)
+    || (new Date(b?.createdAt || 0).getTime() || 0) - (new Date(a?.createdAt || 0).getTime() || 0)
+  ))
+}
+
+function portfolioCoverWorkIdFor(user) {
+  const id = user?.portfolioCoverWorkId
+  if (typeof id !== 'string' || !id) return null
+  return (Array.isArray(user.portfolioWorks) ? user.portfolioWorks : []).some((work) => work?.id === id) ? id : null
+}
+
 function portfolioWorksFor(user) {
   if (!user || !Array.isArray(user.portfolioWorks)) return []
-  return user.portfolioWorks.map((work) => ({
+  return sortedPortfolioWorks(user).map((work) => ({
     id: work.id,
     title: String(work.title || '').slice(0, 80),
     description: String(work.description || '').slice(0, 400),
     imageUrl: `/api/portfolio/${encodeURIComponent(user.id)}/works/${encodeURIComponent(work.id)}/image`,
     width: Number.isFinite(Number(work.width)) ? Number(work.width) : null,
     height: Number.isFinite(Number(work.height)) ? Number(work.height) : null,
+    mime: work.mime || null,
+    ext: work.ext || null,
+    size: Number.isFinite(Number(work.size)) ? Number(work.size) : null,
+    order: typeof work.order === 'number' && Number.isFinite(work.order) ? work.order : null,
     createdAt: work.createdAt || null,
+    updatedAt: work.updatedAt || work.createdAt || null,
   }))
 }
 
@@ -1567,6 +1934,19 @@ function findModelByToken(token) {
   const preview = getPreviewToken(token)
   if (!preview) return null
   return db.models.find((m) => m.id === preview.modelId) || null
+}
+
+function findModelForPublicRequest(req, token) {
+  const direct = findModelByToken(token)
+  if (direct) return direct
+  if (String(req.headers['x-jc-owner-preview'] || '') === '1') {
+    const owner = currentUser(req)
+    if (owner) {
+      const byId = db.models.find((m) => m.id === token && m.ownerId === owner.id)
+      if (byId) return byId
+    }
+  }
+  return null
 }
 
 function isLinkAlive(model) {
@@ -1750,9 +2130,139 @@ async function sendNewCommentEmail(user, model, comment, visitorLabel) {
         linkLabel: 'Открыть правку',
       }),
     })
+    logNotify({ userId: user.id, modelId: model.id, channel: 'email', event: 'comment.created', status: 'sent' })
   } catch (error) {
+    logNotify({ userId: user?.id, modelId: model?.id, channel: 'email', event: 'comment.created', status: 'failed', detail: error.message })
     console.error('Не удалось отправить письмо о новой правке:', error.message)
   }
+}
+
+async function sendNoEditsEmail(user, model, visitorLabel) {
+  const modelName = String(model?.name || 'Модель').slice(0, 120)
+  const who = String(visitorLabel || 'Клиент').slice(0, 120)
+  try {
+    const base = getAppUrl()
+    if (!/^https?:\/\//i.test(base)) throw new Error('APP_URL не настроен')
+    const link = `${base}/#/model/${encodeURIComponent(model.id)}`
+    await sendEmail({
+      to: user.email,
+      subject: `JewelCast — клиент нажал «Всё готово» в «${modelName}»`,
+      text: `Здравствуйте, ${user.name}!\n\nКлиент ${who} отметил, что правки в модели «${modelName}» не нужны. Ссылка закрыта и больше не открывается.\n\nОткрыть модель: ${link}`,
+      html: buildEmailHtml({
+        title: 'Клиент нажал «Всё готово»',
+        paragraphs: [
+          `Здравствуйте, ${user.name}!`,
+          `Клиент ${who} отметил, что правки в модели «${modelName}» не нужны. Ссылка закрыта и больше не открывается.`,
+          'Для новых правок создайте новую ссылку в кабинете.',
+        ],
+        link,
+        linkLabel: 'Открыть модель',
+      }),
+    })
+    logNotify({ userId: user.id, modelId: model.id, channel: 'email', event: 'no-edits', status: 'sent' })
+  } catch (error) {
+    logNotify({ userId: user?.id, modelId: model?.id, channel: 'email', event: 'no-edits', status: 'failed', detail: error.message })
+    console.error('Не удалось отправить письмо «Всё готово»:', error.message)
+  }
+}
+
+async function sendLinkExpiryEmail(user, model, notice) {
+  const modelName = String(model?.name || 'Модель').slice(0, 120)
+  const expiring = notice?.kind !== 'expired'
+  const event = expiring ? 'link.expiring' : 'link.expired'
+  try {
+    const base = getAppUrl()
+    if (!/^https?:\/\//i.test(base)) throw new Error('APP_URL не настроен')
+    const link = `${base}/#/model/${encodeURIComponent(model.id)}`
+    const expiresAt = new Date(model.shareExpiresAt)
+    const expiresText = Number.isFinite(expiresAt.getTime())
+      ? `${expiresAt.toISOString().slice(0, 16).replace('T', ' ')} UTC`
+      : String(model.shareExpiresAt || '')
+    const hoursLeft = Math.max(1, Math.ceil(Number(notice?.hoursLeft) || 1))
+    const subject = expiring
+      ? `JewelCast — ссылка на «${modelName}» скоро истекает`
+      : `JewelCast — срок ссылки на «${modelName}» истёк`
+    const intro = expiring
+      ? `Ссылка для клиента на модель «${modelName}» действует ещё примерно ${hoursLeft} ч. (до ${expiresText}). После этого клиент не сможет открыть модель по этой ссылке.`
+      : `Срок действия ссылки для клиента на модель «${modelName}» истёк (${expiresText}). Клиенты больше не могут открыть модель по этой ссылке.`
+    const advice = 'Если клиенту ещё нужны просмотр или правки, создайте новую ссылку в кабинете. Отключить такие письма можно в профиле.'
+    await sendEmail({
+      to: user.email,
+      subject,
+      text: `Здравствуйте, ${user.name}!\n\n${intro}\n\n${advice}\n\nОткрыть модель: ${link}`,
+      html: buildEmailHtml({
+        title: expiring ? 'Ссылка скоро истекает' : 'Срок ссылки истёк',
+        paragraphs: [`Здравствуйте, ${user.name}!`, intro, advice],
+        link,
+        linkLabel: 'Открыть модель',
+      }),
+    })
+    logNotify({ userId: user.id, modelId: model.id, channel: 'email', event, status: 'sent' })
+    return true
+  } catch (error) {
+    logNotify({ userId: user?.id, modelId: model?.id, channel: 'email', event, status: 'failed', detail: error.message })
+    console.error('Не удалось отправить письмо об истечении ссылки:', error.message)
+    return false
+  }
+}
+
+async function processLinkExpiryNotices({ now = Date.now() } = {}) {
+  const notices = collectLinkExpiryNotices(db.models, {
+    now,
+    reminderHours: LINK_EXPIRY_REMINDER_HOURS,
+  })
+  if (notices.length === 0) return { checked: 0, sent: 0 }
+  let sent = 0
+  let changed = false
+  for (const notice of notices) {
+    const model = notice.model
+    const owner = db.users.find((item) => item.id === model.ownerId)
+    if (!owner || owner.blocked) continue
+    const prefs = normalizeNotifyPrefs(owner.notifyPrefs)
+    const delivered = []
+    try {
+      const channels = await notifyLinkExpiry({
+        model,
+        owner,
+        kind: notice.kind,
+        hoursLeft: notice.hoursLeft,
+        hoursAgo: notice.hoursAgo,
+      })
+      delivered.push(...channels)
+    } catch (error) {
+      console.error('Уведомление об истечении ссылки не отправлено:', error.message)
+    }
+    if (prefs.email.linkExpiry !== false && owner.emailVerified && owner.email && canDeliverEmail()) {
+      const emailed = await sendLinkExpiryEmail(owner, model, notice)
+      if (emailed) delivered.push('email')
+    }
+    if (delivered.length > 0) {
+      markLinkExpiryNotified(model, notice)
+      changed = true
+      sent += 1
+    }
+  }
+  if (changed) save()
+  return { checked: notices.length, sent }
+}
+
+async function sendEmailChangeCodeEmail({ email, name, code }) {
+  const minutes = Math.max(1, Math.round(TWO_FACTOR_SETUP_TTL_MS / 60000))
+  const text = `Здравствуйте, ${name}!\n\nВы меняете email аккаунта JewelCast на ${email}.\n\nКод подтверждения: ${code}\nКод: ${code}\n\nКод действует ${minutes} мин. Если это были не вы, смените пароль и проигнорируйте письмо.`
+  await sendEmail({
+    to: email,
+    subject: 'JewelCast — подтверждение нового email',
+    text,
+    html: buildEmailHtml({
+      title: 'Подтвердите новый email',
+      paragraphs: [
+        `Здравствуйте, ${name}!`,
+        `Вы меняете email аккаунта JewelCast на ${email}.`,
+        `Код подтверждения: ${code}`,
+        `Код действует ${minutes} мин. Если это были не вы, смените пароль и проигнорируйте письмо.`,
+      ],
+    }),
+  })
 }
 
 /* -------------------------------- auth --------------------------------- */
@@ -1809,6 +2319,10 @@ app.post('/api/auth/register', async (req, res) => {
     avatar: null,
     portfolio: '',
     portfolioLink: '',
+    portfolioWorks: [],
+    portfolioCoverWorkId: null,
+    notifyPrefs: normalizeNotifyPrefs(),
+    securityLog: [],
     salt,
     passwordHash: hash,
     emailVerified: false,
@@ -1818,7 +2332,7 @@ app.post('/api/auth/register', async (req, res) => {
     createdAt: new Date().toISOString(),
   }
   db.users.push(user)
-  const token = createSession(user.id)
+  const token = createSession(user.id, { req })
   setSessionCookie(res, token)
   save()
   if (canDeliverEmail()) {
@@ -1865,6 +2379,10 @@ app.post('/api/auth/register/verify', (req, res) => {
     avatar: null,
     portfolio: '',
     portfolioLink: '',
+    portfolioWorks: [],
+    portfolioCoverWorkId: null,
+    notifyPrefs: normalizeNotifyPrefs(),
+    securityLog: [],
     salt: pending.salt,
     passwordHash: pending.passwordHash,
     emailVerified: true,
@@ -1874,10 +2392,37 @@ app.post('/api/auth/register/verify', (req, res) => {
     createdAt: new Date().toISOString(),
   }
   db.users.push(user)
-  const token = createSession(user.id, { twoFactor: true })
+  recordSecurityEvent(user, 'email_verified', 'registration')
+  const token = createSession(user.id, { twoFactor: true, req })
   setSessionCookie(res, token)
   save()
   res.json({ user: publicUser(user) })
+})
+
+app.post('/api/auth/register/resend', async (req, res) => {
+  if (!checkRateLimit(`register-resend-ip:${req.ip}`, 40, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  const rawToken = String(req.body?.pendingToken || '').trim()
+  const key = /^[a-f0-9]{64}$/.test(rawToken) ? hashToken(rawToken) : ''
+  const pending = key ? pendingRegistrations.get(key) : null
+  if (!pending || pending.expiresAt <= Date.now()) {
+    if (key && pending) pendingRegistrations.delete(key)
+    return res.status(401).json({ error: 'challenge_expired', message: 'Код истёк — зарегистрируйтесь заново' })
+  }
+  if (!checkRateLimit(`register-resend:${key}`, 5, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто запрашиваете код. Попробуйте позже.' })
+  }
+  const code = generateEmailOtp()
+  try {
+    await sendRegistrationCodeEmail({ email: pending.email, name: pending.name, code })
+  } catch (error) {
+    console.error('Не удалось отправить повторный код регистрации:', error.message)
+    return res.status(503).json({ error: 'email_send_failed', message: 'Не удалось отправить код на email. Попробуйте позже.' })
+  }
+  pending.codeHash = hashToken(`register-2fa:${rawToken}:${code}`)
+  pending.expiresAt = Date.now() + PENDING_REGISTRATION_TTL_MS
+  res.json({ ok: true, expiresIn: Math.floor(PENDING_REGISTRATION_TTL_MS / 1000) })
 })
 
 app.post('/api/auth/login', async (req, res) => {
@@ -1898,7 +2443,7 @@ app.post('/api/auth/login', async (req, res) => {
     return res.status(401).json({ error: 'bad_credentials', message: 'Неверный email или пароль' })
   }
   if (user.blocked) {
-    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором' })
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором', reason: user.blockedReason || '' })
   }
   const factorMethod = twoFactorMethod(user)
   if (factorMethod) {
@@ -1923,8 +2468,9 @@ app.post('/api/auth/login', async (req, res) => {
       expiresIn: Math.floor(TWO_FACTOR_CHALLENGE_TTL_MS / 1000),
     })
   }
-  const token = createSession(user.id)
+  const token = createSession(user.id, { req })
   setSessionCookie(res, token)
+  recordSecurityEvent(user, 'login', 'password')
   save()
   res.json({ user: publicUser(user) })
 })
@@ -1947,7 +2493,7 @@ app.post('/api/auth/2fa', async (req, res) => {
   }
   if (user.blocked) {
     twoFactorChallenges.delete(key)
-    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором' })
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором', reason: user.blockedReason || '' })
   }
   const userRateKey = `twofactor-user:${user.id}`
   if (isRateLimited(userRateKey, 20, 10 * 60 * 1000)) {
@@ -1978,10 +2524,12 @@ app.post('/api/auth/2fa', async (req, res) => {
   twoFactorChallenges.delete(key)
   if (result.kind === 'recovery') {
     user.twoFactorRecoveryHashes = (user.twoFactorRecoveryHashes || []).filter((hash) => hash !== result.recoveryHash)
+    recordSecurityEvent(user, 'recovery_code', 'login')
   } else if (result.kind === 'totp' && Number.isFinite(result.step)) {
     user.twoFactorLastUsedStep = result.step
   }
-  const token = createSession(user.id, { twoFactor: true })
+  recordSecurityEvent(user, 'login_2fa', result.kind === 'recovery' ? 'recovery' : (result.kind === 'email' ? 'email' : 'totp'))
+  const token = createSession(user.id, { twoFactor: true, req })
   setSessionCookie(res, token)
   save()
   res.json({
@@ -1989,6 +2537,48 @@ app.post('/api/auth/2fa', async (req, res) => {
     recoveryCodeUsed: result.kind === 'recovery',
     recoveryCodesLeft: Array.isArray(user.twoFactorRecoveryHashes) ? user.twoFactorRecoveryHashes.length : 0,
   })
+})
+
+app.post('/api/auth/2fa/resend', async (req, res) => {
+  if (!checkRateLimit(`twofactor-resend-ip:${req.ip}`, 40, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  const rawToken = String(req.body?.challengeToken || '').trim()
+  const key = /^[a-f0-9]{64}$/.test(rawToken) ? hashToken(rawToken) : ''
+  const challenge = key ? twoFactorChallenges.get(key) : null
+  if (!challenge || challenge.expiresAt <= Date.now()) {
+    if (key && challenge) twoFactorChallenges.delete(key)
+    return res.status(401).json({ error: 'challenge_expired', message: 'Сессия входа истекла. Войдите заново.' })
+  }
+  if (challenge.method !== 'email') {
+    return res.status(400).json({ error: 'resend_unavailable', message: 'Повторная отправка кода доступна только для входа по коду на email' })
+  }
+  const user = db.users.find((item) => item.id === challenge.userId)
+  if (!user || !twoFactorEnabled(user) || twoFactorMethod(user) !== 'email') {
+    twoFactorChallenges.delete(key)
+    return res.status(401).json({ error: 'challenge_expired', message: 'Сессия входа истекла. Войдите заново.' })
+  }
+  if (user.blocked) {
+    twoFactorChallenges.delete(key)
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором', reason: user.blockedReason || '' })
+  }
+  if (!checkRateLimit(`twofactor-resend:${key}`, 5, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто запрашиваете код. Попробуйте позже.' })
+  }
+  const emailCode = generateEmailOtp()
+  const previousHash = challenge.emailCodeHash
+  const previousExpiresAt = challenge.expiresAt
+  challenge.emailCodeHash = hashToken(`email-2fa:${rawToken}:${emailCode}`)
+  challenge.expiresAt = Date.now() + TWO_FACTOR_CHALLENGE_TTL_MS
+  try {
+    await sendTwoFactorCodeEmail(user, emailCode, 'login')
+  } catch (error) {
+    challenge.emailCodeHash = previousHash
+    challenge.expiresAt = previousExpiresAt
+    console.error('Не удалось повторно отправить код 2FA на email:', error.message)
+    return res.status(503).json({ error: 'email_send_failed', message: 'Не удалось отправить код на email. Попробуйте позже.' })
+  }
+  res.json({ ok: true, expiresIn: Math.floor(TWO_FACTOR_CHALLENGE_TTL_MS / 1000) })
 })
 
 app.post('/api/auth/logout', (req, res) => {
@@ -2066,7 +2656,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
     return res.status(400).json({ error: 'bad_token', message: 'Ссылка устарела или недействительна. Запросите новую.' })
   }
   if (user.blocked) {
-    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором' })
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором', reason: user.blockedReason || '' })
   }
   const { salt, hash } = await hashPassword(password)
   // Токен мог быть использован параллельным запросом, пока считался хеш
@@ -2075,7 +2665,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
     return res.status(400).json({ error: 'bad_token', message: 'Ссылка устарела или недействительна. Запросите новую.' })
   }
   if (user.blocked) {
-    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором' })
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором', reason: user.blockedReason || '' })
   }
   user.salt = salt
   user.passwordHash = hash
@@ -2087,6 +2677,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
   }
   closeUserAuthStreams(user.id)
   revokeUserPendingSecrets(user)
+  recordSecurityEvent(user, 'password_reset', 'email token')
   // Если включена 2FA, сброс пароля не должен создавать сессию в обход второго фактора:
   // пользователь войдёт заново с новым паролем и подтверждением 2FA.
   if (twoFactorEnabled(user)) {
@@ -2094,7 +2685,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
     res.json({ ok: true, requiresLogin: true })
     return
   }
-  const token = createSession(user.id)
+  const token = createSession(user.id, { req })
   setSessionCookie(res, token)
   save()
   res.json({ ok: true, user: publicUser(user) })
@@ -2110,11 +2701,12 @@ app.post('/api/auth/verify-email', (req, res) => {
     return res.status(400).json({ error: 'bad_token', message: 'Ссылка подтверждения устарела или недействительна' })
   }
   if (user.blocked) {
-    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором' })
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором', reason: user.blockedReason || '' })
   }
   user.emailVerified = true
   delete user.verifyTokenHash
   delete user.verifyTokenExpiresAt
+  recordSecurityEvent(user, 'email_verified', 'email token')
   // Если подтверждённый email совпал с ADMIN_EMAILS, пользователь становится владельцем:
   // его существующие сессии сразу получают короткий админский TTL, а старые SSE-потоки
   // закрываем, чтобы они переподключились с новым сроком.
@@ -2173,12 +2765,40 @@ app.patch('/api/me', requireUser, (req, res) => {
     nextPortfolioLink = clean || ''
     nextPortfolioLinks = nextPortfolioLink ? sanitizePortfolioLinks([{ label: 'Портфолио', url: nextPortfolioLink }]) : []
   }
-  if (typeof body.notifyEmail === 'boolean') req.user.notifyEmail = body.notifyEmail
+  let nextNotifyPrefs = normalizeNotifyPrefs(req.user.notifyPrefs)
+  let nextNotifyEmail = req.user.notifyEmail !== false
+  if (Object.prototype.hasOwnProperty.call(body, 'notifyPrefs')) {
+    const parsed = parseNotifyPrefsPatch(body.notifyPrefs, req.user.notifyPrefs)
+    if (parsed.error) return res.status(400).json({ error: parsed.error, message: parsed.message })
+    nextNotifyPrefs = parsed.prefs
+    if (typeof parsed.explicitEmailComments === 'boolean') {
+      nextNotifyEmail = parsed.explicitEmailComments
+    }
+  }
+  if (typeof body.notifyEmail === 'boolean') {
+    nextNotifyEmail = body.notifyEmail
+    nextNotifyPrefs.email.comments = body.notifyEmail
+  }
+  let nextPortfolioCoverWorkId = portfolioCoverWorkIdFor(req.user)
+  if (Object.prototype.hasOwnProperty.call(body, 'portfolioCoverWorkId')) {
+    const rawCover = body.portfolioCoverWorkId
+    if (rawCover === null || rawCover === '') {
+      nextPortfolioCoverWorkId = null
+    } else if (typeof rawCover === 'string'
+      && (Array.isArray(req.user.portfolioWorks) ? req.user.portfolioWorks : []).some((work) => work?.id === rawCover)) {
+      nextPortfolioCoverWorkId = rawCover
+    } else {
+      return res.status(400).json({ error: 'bad_cover', message: 'Укажите существующую работу портфолио' })
+    }
+  }
   req.user.name = nextName
   req.user.avatar = nextAvatar
   req.user.portfolio = nextPortfolio
   req.user.portfolioLink = nextPortfolioLink
   req.user.portfolioLinks = nextPortfolioLinks
+  req.user.notifyEmail = nextNotifyEmail
+  req.user.notifyPrefs = nextNotifyPrefs
+  req.user.portfolioCoverWorkId = nextPortfolioCoverWorkId
   for (const model of db.models) {
     if (model.ownerId === req.user.id) model.ownerName = nextName
   }
@@ -2213,8 +2833,9 @@ app.post('/api/me/password', requireUser, async (req, res) => {
   // Старые сессии завершены — закрываем и их открытые приватные SSE-подписки
   const keepTwoFactor = Boolean(req.session?.twoFactorAt)
   closeUserAuthStreams(req.user.id)
-  const token = createSession(req.user.id, { twoFactor: keepTwoFactor })
+  const token = createSession(req.user.id, { twoFactor: keepTwoFactor, req })
   setSessionCookie(res, token)
+  recordSecurityEvent(req.user, 'password_change', 'sessions rotated')
   save()
   res.json({ ok: true })
 })
@@ -2304,7 +2925,8 @@ app.post('/api/me/2fa/enable', requireUser, (req, res) => {
   delete req.user.twoFactorEmailDisableHash
   delete req.user.twoFactorEmailDisableExpiresAt
   // Ротируем сессию: старая cookie (возможно украденная до включения 2FA) становится недействительной
-  rotateUserSession(res, req.user.id, { twoFactor: true })
+  rotateUserSession(res, req.user.id, { twoFactor: true, req })
+  recordSecurityEvent(req.user, '2fa_enabled', 'totp')
   save()
   res.json({ ok: true, method: 'totp', recoveryCodes, user: publicUser(req.user) })
 })
@@ -2374,7 +2996,8 @@ app.post('/api/me/2fa/email/enable', requireUser, (req, res) => {
   delete req.user.twoFactorEmailPendingExpiresAt
   delete req.user.twoFactorEmailDisableHash
   delete req.user.twoFactorEmailDisableExpiresAt
-  rotateUserSession(res, req.user.id, { twoFactor: true })
+  rotateUserSession(res, req.user.id, { twoFactor: true, req })
+  recordSecurityEvent(req.user, '2fa_enabled', 'email')
   save()
   res.json({ ok: true, method: 'email', user: publicUser(req.user) })
 })
@@ -2466,9 +3089,339 @@ app.post('/api/me/2fa/disable', requireUser, async (req, res) => {
   delete req.user.twoFactorEmailDisableHash
   delete req.user.twoFactorEmailDisableExpiresAt
   revokeUserPendingSecrets(req.user)
-  rotateUserSession(res, req.user.id)
+  rotateUserSession(res, req.user.id, { req })
+  recordSecurityEvent(req.user, '2fa_disabled', method || '2fa')
   save()
   res.json({ ok: true, user: publicUser(req.user) })
+})
+
+app.post('/api/me/2fa/recovery-codes/regenerate', requireUser, async (req, res) => {
+  if (!checkRateLimit(`2fa-recovery-regenerate:${req.user.id}`, 5, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  const password = String(req.body?.password || '')
+  if (!password || password.length > 200 || !(await checkPassword(password, req.user))) {
+    return res.status(400).json({ error: 'bad_password', message: 'Неверный пароль' })
+  }
+  if (!twoFactorEnabled(req.user)) {
+    return res.status(400).json({ error: 'not_enabled', message: 'Двухфакторная аутентификация не включена' })
+  }
+  const method = twoFactorMethod(req.user)
+  if (method === 'email') {
+    const pendingHash = req.user.twoFactorEmailDisableHash
+    const pendingExpires = new Date(req.user.twoFactorEmailDisableExpiresAt || 0).getTime()
+    if (!pendingHash || !Number.isFinite(pendingExpires) || pendingExpires <= Date.now()) {
+      return res.status(400).json({ error: 'email_disable_code_required', message: 'Запросите код подтверждения на email' })
+    }
+    const cleanCode = String(req.body?.code || '').replace(/\s+/g, '')
+    if (!cleanCode) {
+      return res.status(400).json({ error: 'email_disable_code_required', message: 'Введите код подтверждения из письма' })
+    }
+    if (!/^\d{6}$/.test(cleanCode)
+      || !safeSecretEqual(pendingHash, hashToken(`email-2fa-disable:${req.user.id}:${cleanCode}`))) {
+      return res.status(400).json({ error: 'bad_two_factor_code', message: 'Неверный код из письма' })
+    }
+    delete req.user.twoFactorEmailDisableHash
+    delete req.user.twoFactorEmailDisableExpiresAt
+  } else {
+    const result = verifyUserTwoFactor(req.user, req.body?.code)
+    if (!result.ok) {
+      return res.status(400).json({
+        error: 'bad_two_factor_code',
+        message: result.replay ? 'Этот код уже использован — дождитесь следующего' : 'Неверный код подтверждения',
+      })
+    }
+    if (result.kind === 'totp' && Number.isFinite(result.step)) {
+      req.user.twoFactorLastUsedStep = result.step
+    } else if (result.kind === 'recovery' && result.recoveryHash) {
+      req.user.twoFactorRecoveryHashes = (req.user.twoFactorRecoveryHashes || []).filter((hash) => hash !== result.recoveryHash)
+      recordSecurityEvent(req.user, 'recovery_code', 'recovery codes regenerate')
+    }
+  }
+  const recoveryCodes = generateRecoveryCodes(10)
+  req.user.twoFactorRecoveryHashes = hashRecoveryCodes(recoveryCodes)
+  recordSecurityEvent(req.user, 'recovery_regenerated', '10 codes')
+  save()
+  res.json({ ok: true, recoveryCodes })
+})
+
+app.get('/api/me/sessions', requireUser, (req, res) => {
+  const now = Date.now()
+  const sessions = []
+  for (const [key, session] of Object.entries(db.sessions || {})) {
+    if (session?.userId !== req.user.id) continue
+    const expiresAt = sessionExpiresAt(session, req.user)
+    if (expiresAt && expiresAt <= now) continue
+    const current = key === req.session?.token
+    sessions.push({
+      id: key.slice(0, 12),
+      createdAt: session.createdAt || null,
+      lastSeenAt: session.lastSeenAt || session.createdAt || null,
+      ip: session.ip || null,
+      userAgent: session.userAgent || '',
+      device: classifyDevice(session.userAgent),
+      current,
+      twoFactor: Boolean(session.twoFactorAt),
+      admin: Boolean(session.adminSession),
+    })
+  }
+  sessions.sort((a, b) => (
+    Number(b.current) - Number(a.current)
+    || (new Date(b.lastSeenAt || 0).getTime() || 0) - (new Date(a.lastSeenAt || 0).getTime() || 0)
+  ))
+  res.json({ sessions })
+})
+
+app.delete('/api/me/sessions/:id', requireUser, (req, res) => {
+  const id = String(req.params.id || '')
+  if (!/^[a-f0-9]{12}$/.test(id)) {
+    return res.status(404).json({ error: 'not_found', message: 'Сессия не найдена' })
+  }
+  const entry = Object.entries(db.sessions || {}).find(([key, session]) => (
+    session?.userId === req.user.id && key.slice(0, 12) === id
+  ))
+  if (!entry) return res.status(404).json({ error: 'not_found', message: 'Сессия не найдена' })
+  const [key] = entry
+  if (key === req.session?.token) {
+    return res.status(400).json({ error: 'cannot_revoke_current', message: 'Нельзя завершить текущую сессию' })
+  }
+  delete db.sessions[key]
+  closeUserAuthStreams(req.user.id, key)
+  recordSecurityEvent(req.user, 'sessions_revoked', 'one session')
+  save()
+  res.json({ ok: true })
+})
+
+app.post('/api/me/sessions/revoke-others', requireUser, (req, res) => {
+  const currentKey = req.session?.token || ''
+  let revoked = 0
+  for (const [key, session] of Object.entries(db.sessions || {})) {
+    if (session?.userId !== req.user.id || key === currentKey) continue
+    delete db.sessions[key]
+    closeUserAuthStreams(req.user.id, key)
+    revoked += 1
+  }
+  recordSecurityEvent(req.user, 'sessions_revoked', `other sessions: ${revoked}`)
+  save()
+  res.json({ ok: true, revoked })
+})
+
+app.get('/api/me/security', requireUser, (req, res) => {
+  const rawLimit = Number(req.query.limit)
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(50, Math.floor(rawLimit)) : 50
+  const entries = Array.isArray(req.user.securityLog) ? req.user.securityLog.slice(-limit).reverse() : []
+  res.json({ entries })
+})
+
+app.post('/api/me/email/change/setup', requireUser, async (req, res) => {
+  if (isDemoUser(req.user)) {
+    return res.status(403).json({ error: 'demo_readonly', message: 'Демо-аккаунт доступен только для просмотра' })
+  }
+  if (isOwnerUser(req.user)) {
+    return res.status(403).json({ error: 'owner_protected', message: 'Email владельца сервиса нельзя изменить из профиля' })
+  }
+  if (!checkRateLimit(`email-change-setup:${req.user.id}`, 5, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
+  }
+  const newEmail = normalizeEmail(req.body?.email).slice(0, 254)
+  if (!isValidEmailAddress(newEmail)) {
+    return res.status(400).json({ error: 'bad_email', message: 'Укажите корректный email' })
+  }
+  if (db.users.some((u) => u.email === newEmail)) {
+    return res.status(409).json({ error: 'email_taken', message: 'Такой email уже зарегистрирован' })
+  }
+  const password = String(req.body?.password || '')
+  if (!password || password.length > 200 || !(await checkPassword(password, req.user))) {
+    return res.status(400).json({ error: 'bad_password', message: 'Неверный пароль' })
+  }
+  if (!canDeliverEmail()) {
+    return res.status(503).json({ error: 'email_not_configured', message: 'Отправка писем пока не настроена на сервере' })
+  }
+  const code = generateEmailOtp()
+  const expiresAt = new Date(Date.now() + TWO_FACTOR_SETUP_TTL_MS).toISOString()
+  req.user.emailChangePendingEmail = newEmail
+  req.user.emailChangePendingHash = hashToken(`email-change:${req.user.id}:${newEmail}:${code}`)
+  req.user.emailChangePendingExpiresAt = expiresAt
+  save()
+  try {
+    await sendEmailChangeCodeEmail({ email: newEmail, name: req.user.name, code })
+  } catch (error) {
+    delete req.user.emailChangePendingEmail
+    delete req.user.emailChangePendingHash
+    delete req.user.emailChangePendingExpiresAt
+    save()
+    console.error('Не удалось отправить код смены email:', error.message)
+    return res.status(502).json({ error: 'email_send_failed', message: 'Не удалось отправить код на новый email. Попробуйте позже.' })
+  }
+  res.json({ ok: true, email: newEmail, expiresIn: Math.floor(TWO_FACTOR_SETUP_TTL_MS / 1000) })
+})
+
+app.post('/api/me/email/change/confirm', requireUser, (req, res) => {
+  if (!checkRateLimit(`email-change-confirm:${req.user.id}`, 10, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
+  }
+  const pendingEmail = req.user.emailChangePendingEmail
+  const pendingHash = req.user.emailChangePendingHash
+  const pendingExpires = new Date(req.user.emailChangePendingExpiresAt || 0).getTime()
+  if (!pendingEmail || !pendingHash || !Number.isFinite(pendingExpires) || pendingExpires <= Date.now()) {
+    if (pendingEmail || pendingHash || req.user.emailChangePendingExpiresAt) {
+      delete req.user.emailChangePendingEmail
+      delete req.user.emailChangePendingHash
+      delete req.user.emailChangePendingExpiresAt
+      save()
+    }
+    return res.status(400).json({ error: 'email_change_required', message: 'Код подтверждения истёк — запросите новый' })
+  }
+  const code = String(req.body?.code || '').replace(/\s+/g, '')
+  if (!/^\d{6}$/.test(code)) {
+    return res.status(400).json({ error: 'bad_code', message: 'Введите код из письма' })
+  }
+  const expectedHash = hashToken(`email-change:${req.user.id}:${pendingEmail}:${code}`)
+  if (!safeSecretEqual(pendingHash, expectedHash)) {
+    return res.status(400).json({ error: 'bad_code', message: 'Неверный код из письма' })
+  }
+  if (db.users.some((u) => u.email === pendingEmail && u.id !== req.user.id)) {
+    delete req.user.emailChangePendingEmail
+    delete req.user.emailChangePendingHash
+    delete req.user.emailChangePendingExpiresAt
+    save()
+    return res.status(409).json({ error: 'email_taken', message: 'Такой email уже зарегистрирован' })
+  }
+  const oldEmail = req.user.email
+  req.user.email = pendingEmail
+  req.user.emailVerified = true
+  delete req.user.emailChangePendingEmail
+  delete req.user.emailChangePendingHash
+  delete req.user.emailChangePendingExpiresAt
+  delete req.user.resetTokenHash
+  delete req.user.resetTokenExpiresAt
+  delete req.user.verifyTokenHash
+  delete req.user.verifyTokenExpiresAt
+  recordSecurityEvent(req.user, 'email_changed', `${oldEmail} -> ${pendingEmail}`)
+  save()
+  res.json({ ok: true, user: publicUser(req.user) })
+})
+
+app.get('/api/me/notify-log', requireUser, (req, res) => {
+  const rawLimit = Number(req.query.limit)
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 50
+  const entries = (Array.isArray(db.notifyLog) ? db.notifyLog : [])
+    .filter((entry) => entry?.userId === req.user.id)
+    .slice(-limit)
+    .reverse()
+  res.json({ entries })
+})
+
+app.post('/api/me/notifications/test', requireUser, async (req, res) => {
+  if (!checkRateLimit(`notify-test:${req.user.id}`, 5, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
+  }
+  const prefs = normalizeNotifyPrefs(req.user.notifyPrefs)
+  const channels = { telegram: false, email: false }
+  const log = (channel, status, detail = '') => logNotify({
+    userId: req.user.id,
+    channel,
+    event: 'test',
+    status,
+    detail,
+  })
+  let attempted = 0
+  let failed = false
+  if (isTelegramConfigured() && req.user.telegramChatId) {
+    attempted += 1
+    try {
+      await sendTestTelegram(req.user)
+      channels.telegram = true
+      log('telegram', 'sent')
+    } catch (error) {
+      failed = true
+      log('telegram', 'failed', error.message)
+      console.error('Telegram test failed:', error.message)
+    }
+  }
+  const emailPrefsEnabled = prefs.email.comments !== false
+    || prefs.email.noEdits !== false
+    || prefs.email.linkExpiry !== false
+  if (canDeliverEmail() && req.user.email && emailPrefsEnabled) {
+    attempted += 1
+    try {
+      await sendEmail({
+        to: req.user.email,
+        subject: 'JewelCast — проверка уведомлений',
+        text: 'Здравствуйте! Это тестовое письмо JewelCast. Уведомления по email настроены и работают.',
+        html: buildEmailHtml({
+          title: 'Проверка уведомлений',
+          paragraphs: ['Здравствуйте!', 'Это тестовое письмо JewelCast. Уведомления по email настроены и работают.'],
+        }),
+      })
+      channels.email = true
+      log('email', 'sent')
+    } catch (error) {
+      failed = true
+      log('email', 'failed', error.message)
+      console.error('Email test failed:', error.message)
+    }
+  }
+  if (failed) {
+    return res.status(502).json({ error: 'notification_failed', message: 'Не удалось отправить тестовое уведомление', channels })
+  }
+  if (attempted === 0) {
+    return res.status(503).json({ error: 'notifications_unavailable', message: 'Нет доступных каналов: подключите Telegram или настройте email' })
+  }
+  res.json({ ok: true, channels, message: 'Тестовое уведомление отправлено' })
+})
+
+app.get('/api/me/storage', requireUser, (req, res) => {
+  const usage = userStorageUsage(req.user.id)
+  const pending = pendingUploadStats(req.user.id)
+  res.json({
+    usedBytes: usage.usedBytes,
+    limitBytes: MAX_USER_STORAGE_BYTES,
+    maxBytes: MAX_USER_STORAGE_BYTES,
+    activeCount: usage.activeCount,
+    maxModels: MAX_MODELS_PER_USER,
+    breakdown: {
+      ...usage.breakdown,
+      pendingUploads: pending.bytes,
+    },
+  })
+})
+
+app.get('/api/me/analytics', requireUser, (req, res) => {
+  if (!checkRateLimit(`me-analytics:${req.user.id}`, 120, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
+  const models = db.models.filter((model) => model.ownerId === req.user.id && !model.deletedAt)
+  const days = parseAnalyticsDays(req.query.days)
+  const compare = parseAnalyticsCompare(req.query.compare)
+  const base = buildAnalyticsForModels(models, days, compare)
+  const topModels = models
+    .map((model) => {
+      const metrics = modelMetricsSnapshot(model)
+      return {
+        id: model.id,
+        name: model.name,
+        views: metrics.views,
+        downloads: metrics.downloadsModel + metrics.downloadsCard,
+        comments: metrics.comments,
+      }
+    })
+    .sort((a, b) => (
+      b.views - a.views
+      || b.downloads - a.downloads
+      || b.comments - a.comments
+    ))
+    .slice(0, 10)
+  const payload = {
+    days: base.days,
+    range: base.range,
+    lifetime: lifetimeAnalyticsFor(models),
+    totals: base.totals,
+    series: base.series,
+    topModels,
+  }
+  if (compare) payload.previous = base.previous
+  res.json(payload)
 })
 
 app.get('/api/me/export', requireUser, (req, res) => {
@@ -2489,6 +3442,8 @@ app.get('/api/me/export', requireUser, (req, res) => {
       stats: model.stats,
       meshCheck: model.meshCheck,
       smoothing: model.smoothing !== false,
+      tags: modelTagsForOutput(model),
+      metrics: modelMetricsSnapshot(model),
       stones: model.stones
         ? { fileName: model.stones.fileName, size: model.stones.size, createdAt: model.stones.createdAt }
         : null,
@@ -2696,6 +3651,21 @@ app.post('/api/telegram/webhook', async (req, res) => {
 /* ------------------------------- models -------------------------------- */
 
 app.get('/api/models', requireUser, (req, res) => {
+  if (req.query.trash === '1' || req.query.trash === 'true') {
+    const retentionMs = DELETED_MODEL_RETENTION_DAYS * 24 * 60 * 60 * 1000
+    const models = db.models
+      .filter((m) => m.ownerId === req.user.id && m.deletedAt)
+      .sort((a, b) => (new Date(b.deletedAt || 0).getTime() || 0) - (new Date(a.deletedAt || 0).getTime() || 0))
+      .map((model) => {
+        const deletedMs = new Date(model.deletedAt || 0).getTime()
+        return {
+          ...publicModel(model, req.user),
+          deletedAt: model.deletedAt || null,
+          restoreUntil: Number.isFinite(deletedMs) ? new Date(deletedMs + retentionMs).toISOString() : null,
+        }
+      })
+    return res.json({ models })
+  }
   const models = db.models
     .filter((m) => m.ownerId === req.user.id && !m.deletedAt)
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
@@ -2709,7 +3679,17 @@ app.get('/api/models', requireUser, (req, res) => {
     },
     { views: 0, downloads: 0, comments: 0 },
   )
-  res.json({ models: models.map((m) => publicModel(m, req.user)), totals })
+  const usage = userStorageUsage(req.user.id)
+  res.json({
+    models: models.map((m) => publicModel(m, req.user)),
+    totals,
+    usage: {
+      activeCount: usage.activeCount,
+      maxModels: MAX_MODELS_PER_USER,
+      usedBytes: usage.usedBytes,
+      maxBytes: MAX_USER_STORAGE_BYTES,
+    },
+  })
 })
 
 app.post('/api/uploads/presign', requireUser, async (req, res) => {
@@ -2776,13 +3756,7 @@ async function createModel(req, res) {
   if (activeModels.length >= MAX_MODELS_PER_USER) {
     return res.status(409).json({ error: 'too_many_models', message: `Достигнут лимит моделей (макс. ${MAX_MODELS_PER_USER})` })
   }
-  const usedBytes = activeModels.reduce(
-    (sum, m) => sum
-      + (Number(m.size) || 0)
-      + (m.parts || []).reduce((partSum, p) => partSum + (Number(p.size) || 0), 0)
-      + (Number(m.stones?.size) || 0),
-    0,
-  )
+  const usedBytes = userStorageUsage(req.user.id).usedBytes
   const cleanName = String(name || fileName || 'Без названия').trim().slice(0, 160) || 'Без названия'
   const cleanFileName = String(fileName || 'model.stl').replace(/[\\/:*?"<>|]/g, '_').slice(0, 200)
   const partInputs = Array.isArray(parts) ? parts : []
@@ -2919,7 +3893,7 @@ async function createModel(req, res) {
   const accountOwner = db.users.find((u) => u.id === req.user.id)
   if (!accountOwner || accountOwner.blocked) {
     await cleanupDirectUploads()
-    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт недоступен' })
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт недоступен', reason: accountOwner?.blockedReason || '' })
   }
 
   const id = crypto.randomUUID()
@@ -2975,6 +3949,9 @@ async function createModel(req, res) {
       stones: null,
       stonesTable: [],
       thumbnail: sanitizeImageDataUrl(thumbnail, MAX_THUMBNAIL_LENGTH),
+      tags: [],
+      metrics: emptyModelMetrics(),
+      metricsVersion: 1,
       shareToken: null,
       shareRevokedAt: null,
       shareExpiresAt: null,
@@ -3008,10 +3985,10 @@ async function createModel(req, res) {
     console.error('Не удалось сохранить модель:', error.message)
     if (!res.headersSent) {
       const blocked = error.message === 'account_unavailable'
-      res.status(blocked ? 403 : 500).json({
-        error: blocked ? 'account_blocked' : 'server_error',
-        message: blocked ? 'Аккаунт недоступен' : 'Не удалось сохранить модель',
-      })
+      const blockedUser = db.users.find((u) => u.id === req.user?.id)
+      res.status(blocked ? 403 : 500).json(blocked
+        ? { error: 'account_blocked', message: 'Аккаунт недоступен', reason: blockedUser?.blockedReason || '' }
+        : { error: 'server_error', message: 'Не удалось сохранить модель' })
     }
   }
 }
@@ -3039,26 +4016,66 @@ app.get('/api/models/:id', requireUser, (req, res) => {
       visitors,
       events,
       counts: modelCounts(model),
+      metrics: modelMetricsSnapshot(model),
     },
   })
+})
+
+app.get('/api/models/:id/analytics', requireUser, (req, res) => {
+  if (!checkRateLimit(`model-analytics:${req.user.id}`, 180, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+  const days = parseAnalyticsDays(req.query.days)
+  const compare = parseAnalyticsCompare(req.query.compare)
+  const base = buildAnalyticsForModels([model], days, compare)
+  const payload = {
+    days: base.days,
+    range: base.range,
+    lifetime: lifetimeAnalyticsFor([model]),
+    totals: base.totals,
+    series: base.series,
+  }
+  if (compare) payload.previous = base.previous
+  res.json(payload)
 })
 
 app.patch('/api/models/:id', requireUser, (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
   const body = req.body || {}
-  let nextStonesTable = null
   const hasStonesTable = Object.prototype.hasOwnProperty.call(body, 'stonesTable')
+  let nextStonesTable = null
   if (hasStonesTable) {
     if (body.stonesTable !== null && !Array.isArray(body.stonesTable)) {
       return res.status(400).json({ error: 'bad_stones_table', message: 'Таблица камней должна быть списком строк' })
     }
     nextStonesTable = sanitizeStonesTable(body.stonesTable || [])
   }
+  let nextTags = null
+  if (Object.prototype.hasOwnProperty.call(body, 'tags')) {
+    const parsedTags = parseTagsInput(body.tags)
+    if (parsedTags.error) return res.status(400).json({ error: parsedTags.error, message: parsedTags.message })
+    nextTags = parsedTags.tags
+  }
+  let nextParts = null
+  if (Object.prototype.hasOwnProperty.call(body, 'parts')) {
+    const parsedParts = parsePartsPatchInput(body.parts, model.parts || [])
+    if (parsedParts.error) return res.status(400).json({ error: parsedParts.error, message: parsedParts.message })
+    nextParts = parsedParts.ordered
+  }
   const name = String(body.name || '').trim()
   if (name) model.name = name.slice(0, 160)
   if (typeof body.smoothing === 'boolean') model.smoothing = body.smoothing
   if (hasStonesTable) model.stonesTable = nextStonesTable
+  if (nextTags) model.tags = nextTags
+  if (nextParts) {
+    model.parts = nextParts.map(({ part, name: partName }) => {
+      part.name = partName
+      return part
+    })
+  }
   model.updatedAt = new Date().toISOString()
   save()
   broadcastModel(model, { kind: 'model-updated' })
@@ -3086,16 +4103,161 @@ app.delete('/api/models/:id', requireUser, async (req, res) => {
   }
   model.deletedAt = new Date().toISOString()
   model.shareRevokedAt = model.shareRevokedAt || model.deletedAt
-  const storedFiles = modelStoredFiles(model)
+  model.updatedAt = model.deletedAt
+  // Файлы сохраняем на время корзины (DELETED_MODEL_RETENTION_DAYS), чтобы работало
+  // восстановление; окончательно их удаляет purgeExpiredDeletedModels().
   save()
   broadcastModel(model, { kind: 'model-deleted' })
   closeModelStreams(model.id)
   closeStreamSet(ownerModelStreams, model.id)
-  const results = await Promise.allSettled(storedFiles.map((storedName) => deleteUploadFile(storedName)))
-  for (const result of results) {
-    if (result.status === 'rejected') console.error('Не удалось удалить файл модели:', result.reason?.message || result.reason)
+  const restoreUntil = new Date(
+    new Date(model.deletedAt).getTime() + DELETED_MODEL_RETENTION_DAYS * 24 * 60 * 60 * 1000,
+  ).toISOString()
+  res.json({ ok: true, deletedAt: model.deletedAt, restoreUntil })
+})
+
+app.post('/api/models/:id/restore', requireUser, (req, res) => {
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id)
+  if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+  if (!model.deletedAt) return res.status(400).json({ error: 'not_deleted', message: 'Модель не находится в корзине' })
+  const deletedMs = new Date(model.deletedAt).getTime()
+  const retentionMs = DELETED_MODEL_RETENTION_DAYS * 24 * 60 * 60 * 1000
+  if (!Number.isFinite(deletedMs) || Date.now() - deletedMs > retentionMs) {
+    return res.status(400).json({ error: 'restore_expired', message: 'Срок хранения удалённой модели истёк' })
   }
-  res.json({ ok: true })
+  const usage = userStorageUsage(req.user.id)
+  if (usage.activeCount >= MAX_MODELS_PER_USER) {
+    return res.status(409).json({ error: 'too_many_models', message: `Достигнут лимит моделей (макс. ${MAX_MODELS_PER_USER})` })
+  }
+  if (usage.usedBytes + modelStorageBytes(model) > MAX_USER_STORAGE_BYTES) {
+    return res.status(409).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище. Удалите старые модели.' })
+  }
+  model.deletedAt = null
+  model.updatedAt = new Date().toISOString()
+  save()
+  broadcastModel(model, { kind: 'model-updated' })
+  res.json({ ok: true, model: publicModel(model, req.user) })
+})
+
+app.post('/api/models/:id/duplicate', requireUser, async (req, res) => {
+  if (DEMO_READONLY && isDemoUser(req.user)) {
+    return res.status(403).json({ error: 'demo_readonly', message: 'Демо-аккаунт доступен только для просмотра.' })
+  }
+  const source = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!source) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+  if (uploadLocks.has(req.user.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения текущей загрузки модели' })
+  }
+  uploadLocks.add(req.user.id)
+  const copiedUploads = []
+  let inserted = null
+  try {
+    const activeModels = db.models.filter((m) => m.ownerId === req.user.id && !m.deletedAt)
+    if (activeModels.length >= MAX_MODELS_PER_USER) {
+      return res.status(409).json({ error: 'too_many_models', message: `Достигнут лимит моделей (макс. ${MAX_MODELS_PER_USER})` })
+    }
+    const usage = userStorageUsage(req.user.id)
+    if (usage.usedBytes + modelStorageBytes(source) > MAX_USER_STORAGE_BYTES) {
+      const limitMb = Math.round(MAX_USER_STORAGE_BYTES / (1024 * 1024))
+      return res.status(413).json({
+        error: 'storage_quota',
+        message: `Недостаточно места в хранилище (лимит ${limitMb} МБ на аккаунт). Удалите старые модели.`,
+      })
+    }
+    const newId = crypto.randomUUID()
+    const copyFile = async (sourceName, targetName) => {
+      const localFile = await ensureLocalFile(sourceName)
+      if (!localFile) throw new Error('file_missing')
+      const buffer = await fs.promises.readFile(localFile)
+      await saveUploadFile(targetName, buffer)
+      copiedUploads.push(targetName)
+    }
+    const mainStoredName = `${newId}.stl`
+    await copyFile(source.storedName, mainStoredName)
+
+    const parts = []
+    for (const part of source.parts || []) {
+      const newPartId = crypto.randomUUID()
+      const partStoredName = `${newId}-part-${newPartId}.stl`
+      await copyFile(part.storedName, partStoredName)
+      parts.push({
+        id: newPartId,
+        name: String(part.name || '').trim().slice(0, 160) || part.fileName || `Деталь`,
+        fileName: String(part.fileName || 'part.stl').slice(0, 200),
+        storedName: partStoredName,
+        size: Number(part.size) || 0,
+        stats: sanitizeStats(part.stats),
+        meshCheck: sanitizeMeshCheck(part.meshCheck),
+      })
+    }
+
+    let stones = null
+    if (source.stones?.storedName) {
+      const stonesStoredName = `${newId}-stones-${crypto.randomUUID()}.stl`
+      await copyFile(source.stones.storedName, stonesStoredName)
+      stones = {
+        storedName: stonesStoredName,
+        fileName: String(source.stones.fileName || 'stones.stl').slice(0, 200),
+        size: Number(source.stones.size) || 0,
+        createdAt: new Date().toISOString(),
+      }
+    }
+
+    const liveOwner = db.users.find((u) => u.id === req.user.id && !u.blocked)
+    if (!liveOwner) {
+      return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт недоступен', reason: req.user.blockedReason || '' })
+    }
+
+    const now = new Date().toISOString()
+    const copy = {
+      id: newId,
+      ownerId: liveOwner.id,
+      ownerName: liveOwner.name,
+      name: source.name,
+      fileName: source.fileName,
+      storedName: mainStoredName,
+      size: Number(source.size) || 0,
+      stats: sanitizeStats(source.stats),
+      meshCheck: sanitizeMeshCheck(source.meshCheck),
+      smoothing: source.smoothing !== false,
+      parts,
+      stones,
+      stonesTable: sanitizeStonesTable(source.stonesTable),
+      thumbnail: safeThumbnail(source.thumbnail),
+      tags: modelTagsForOutput(source),
+      metrics: emptyModelMetrics(),
+      metricsVersion: 1,
+      shareToken: null,
+      shareRevokedAt: null,
+      shareFinishedAt: null,
+      shareExpiresAt: null,
+      sharePasswordSalt: null,
+      sharePasswordHash: null,
+      shareDownloadsDisabled: true,
+      createdAt: now,
+      updatedAt: now,
+      comments: [],
+      events: [],
+      visitors: {},
+      deletedFor: {},
+      deletedAt: null,
+    }
+    db.models.push(copy)
+    inserted = copy
+    save()
+    res.json({ ok: true, model: publicModel(copy, liveOwner) })
+  } catch (error) {
+    if (inserted) db.models = db.models.filter((item) => item !== inserted)
+    await Promise.allSettled(copiedUploads.map((name) => deleteUploadFile(name)))
+    if (error?.message === 'file_missing') {
+      if (!res.headersSent) res.status(404).json({ error: 'file_missing', message: 'Файл модели недоступен для копирования' })
+      return
+    }
+    console.error('Не удалось скопировать модель:', error.message)
+    if (!res.headersSent) res.status(500).json({ error: 'server_error', message: 'Не удалось создать копию модели' })
+  } finally {
+    uploadLocks.delete(req.user.id)
+  }
 })
 
 app.get('/api/models/:id/model', requireUser, async (req, res) => {
@@ -3111,6 +4273,184 @@ app.get('/api/models/:id/model', requireUser, async (req, res) => {
   res.setHeader('Content-Type', 'model/stl')
   res.setHeader('Content-Disposition', contentDisposition(resolved.fileName, true))
   res.sendFile(localFile)
+})
+
+app.get('/api/models/:id/export/archive', requireUser, async (req, res) => {
+  if (DEMO_READONLY && isDemoUser(req.user)) {
+    return res.status(403).json({ error: 'demo_readonly', message: 'В демо-режиме архив модели из кабинета недоступен.' })
+  }
+  if (!checkRateLimit(`model-archive:${req.user.id}`, 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
+  }
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+
+  const usedNames = new Set()
+  const uniqueEntryName = (prefix, fileName, fallback) => {
+    const safe = sanitizeArchiveFileName(fileName, fallback)
+    const dot = safe.lastIndexOf('.')
+    const base = dot > 0 ? safe.slice(0, dot) : safe
+    const ext = dot > 0 ? safe.slice(dot) : ''
+    let candidate = `${prefix}/${safe}`
+    let counter = 2
+    while (usedNames.has(candidate.toLowerCase())) {
+      candidate = `${prefix}/${base}-${counter}${ext}`
+      counter += 1
+    }
+    usedNames.add(candidate.toLowerCase())
+    return candidate
+  }
+  const sourceFiles = []
+  const addSourceFile = async (prefix, storedName, fileName, fallback) => {
+    const localPath = await ensureLocalFile(storedName)
+    if (!localPath) {
+      const error = new Error('file_missing')
+      error.code = 'file_missing'
+      throw error
+    }
+    const entryName = uniqueEntryName(prefix, fileName, fallback)
+    sourceFiles.push({ entryName, localPath })
+    return entryName
+  }
+
+  const parts = []
+  let mainEntryName = ''
+  let stonesEntry = null
+  try {
+    mainEntryName = await addSourceFile('files', model.storedName, model.fileName, 'model.stl')
+    for (let index = 0; index < (model.parts || []).length; index += 1) {
+      const part = model.parts[index] || {}
+      const archivePath = await addSourceFile('parts', part.storedName, part.fileName, `part-${index + 1}.stl`)
+      parts.push({
+        id: part.id,
+        name: part.name,
+        fileName: part.fileName,
+        size: part.size,
+        stats: part.stats || null,
+        meshCheck: part.meshCheck || null,
+        archivePath,
+      })
+    }
+    if (model.stones?.storedName) {
+      const archivePath = await addSourceFile('stones', model.stones.storedName, model.stones.fileName, 'stones.stl')
+      stonesEntry = {
+        fileName: model.stones.fileName,
+        size: model.stones.size,
+        createdAt: model.stones.createdAt || null,
+        archivePath,
+      }
+    }
+  } catch (error) {
+    if (error?.code === 'file_missing') {
+      return res.status(404).json({ error: 'file_missing', message: 'Файл модели не найден в хранилище — архив не собран' })
+    }
+    throw error
+  }
+
+  const comments = []
+  const commentFiles = []
+  for (let index = 0; index < (model.comments || []).length; index += 1) {
+    const comment = model.comments[index] || {}
+    const sketch = decodeSketchImage(comment.sketch)
+    let sketchFile = null
+    if (sketch?.buffer?.length) {
+      const safeId = /^[A-Za-z0-9_-]{1,80}$/.test(String(comment.id || '')) ? comment.id : `comment-${index + 1}`
+      sketchFile = `comments/${safeId}.${sketch.ext}`
+      if (usedNames.has(sketchFile.toLowerCase())) sketchFile = `comments/${safeId}-${index + 1}.${sketch.ext}`
+      usedNames.add(sketchFile.toLowerCase())
+      commentFiles.push({ entryName: sketchFile, buffer: sketch.buffer })
+    }
+    comments.push({
+      id: comment.id || null,
+      authorType: comment.authorType || 'client',
+      authorName: comment.authorName || '',
+      partId: comment.partId || 'assembly',
+      text: comment.text || '',
+      point: comment.point || null,
+      sketchFile,
+      resolved: Boolean(comment.resolved),
+      hidden: Boolean(comment.hidden),
+      reply: comment.reply || null,
+      repliedAt: comment.repliedAt || null,
+      createdAt: comment.createdAt || null,
+    })
+  }
+
+  const exportedAt = new Date().toISOString()
+  const archivePayload = {
+    format: 'jewelcast-model-archive',
+    version: 1,
+    exportedAt,
+    app: { name: 'JewelCast', version: APP_VERSION },
+    model: {
+      id: model.id,
+      name: model.name,
+      fileName: model.fileName,
+      archivePath: mainEntryName,
+      size: model.size,
+      tags: modelTagsForOutput(model),
+      smoothing: model.smoothing !== false,
+      stats: model.stats || null,
+      meshCheck: model.meshCheck || null,
+      parts,
+      stones: stonesEntry,
+      stonesTable: sanitizeStonesTable(model.stonesTable),
+      counts: modelCounts(model),
+      metrics: modelMetricsSnapshot(model),
+      share: {
+        hasLink: Boolean(model.shareToken),
+        alive: isLinkAlive(model),
+        expiresAt: model.shareExpiresAt || null,
+        hasPassword: Boolean(model.sharePasswordHash),
+        downloadsDisabled: Boolean(model.shareDownloadsDisabled),
+        finishedAt: model.shareFinishedAt || null,
+        revokedAt: model.shareRevokedAt || null,
+      },
+      comments,
+      createdAt: model.createdAt,
+      updatedAt: model.updatedAt,
+    },
+  }
+  const readme = [
+    'JewelCast — архив модели',
+    `Модель: «${String(model.name || 'Модель')}»`,
+    `Экспортировано: ${exportedAt}`,
+    '',
+    'Состав архива:',
+    '- model.json — параметры модели, детали, камни, таблица камней, правки и статистика;',
+    '- files/ — исходный STL модели;',
+    '- parts/ — исходные STL деталей (если есть);',
+    '- stones/ — исходный STL камней (если загружен);',
+    '- comments/ — рисунки к правкам (если есть).',
+    '',
+    'Файлы STL в архиве — исходные: без водяных знаков и без компенсации усадки.',
+    'Публичная ссылка в архив не входит: токен ссылки и пароль не выгружаются.',
+    '',
+  ].join('\n')
+  const zipFileName = `JewelCast_${sanitizeArchiveFileName(String(model.name || model.fileName || 'model').replace(/\.stl$/i, ''), 'model').slice(0, 80)}.zip`
+
+  res.status(200)
+  res.setHeader('Content-Type', 'application/zip')
+  res.setHeader('Content-Disposition', contentDisposition(zipFileName, false))
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  const zip = createZipStream(res)
+  try {
+    const stamp = new Date()
+    await zip.addBuffer('README.txt', Buffer.from(readme, 'utf8'), stamp)
+    await zip.addBuffer('model.json', Buffer.from(JSON.stringify(archivePayload, null, 2), 'utf8'), stamp)
+    for (const file of sourceFiles) {
+      await zip.addFile(file.entryName, file.localPath, stamp)
+    }
+    for (const file of commentFiles) {
+      await zip.addBuffer(file.entryName, file.buffer, stamp)
+    }
+    await zip.finish()
+    res.end()
+  } catch (error) {
+    console.error('Не удалось сформировать архив модели:', error.message)
+    if (!res.destroyed) res.destroy()
+  }
 })
 
 app.get('/api/models/:id/stones', requireUser, async (req, res) => {
@@ -3490,7 +4830,7 @@ app.use('/api/public', (req, res, next) => {
 
 app.get('/api/public/:token/stream', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
-  const model = findModelByToken(req.params.token)
+  const model = findModelForPublicRequest(req, req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (req.publicAccess === 'portfolio') {
     return res.status(403).json({ error: 'portfolio_view_readonly', message: 'Портфолио доступно только для просмотра' })
@@ -3506,6 +4846,7 @@ app.get('/api/public/:token/stream', async (req, res) => {
   if (previewToken && !previewSession) {
     return res.status(403).json({ error: 'admin_preview_forbidden', message: 'Предпросмотр доступен только администратору' })
   }
+  const ownerPreviewSession = req.publicAccess === 'ownerPreview' ? currentSession(req) : null
   const streamVisitorId = sanitizeVisitorId(req.headers['x-visitor-id'] || req.query.vid || '')
   if (req.publicAccess === 'share' && streamVisitorId
     && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, streamVisitorId)) {
@@ -3523,6 +4864,12 @@ app.get('/api/public/:token/stream', async (req, res) => {
     const sessionExpiry = sessionExpiresAt(previewSession)
     const expiries = [previewExpiry, sessionExpiry].filter((value) => Number.isFinite(value) && value > 0)
     streamOptions.expiresAt = expiries.length ? Math.min(...expiries) : previewExpiry
+  }
+  if (ownerPreviewSession) {
+    streamOptions.userId = ownerPreviewSession.userId
+    streamOptions.sessionToken = ownerPreviewSession.token
+    const sessionExpiry = sessionExpiresAt(ownerPreviewSession)
+    if (Number.isFinite(sessionExpiry) && sessionExpiry > 0) streamOptions.expiresAt = sessionExpiry
   }
   if (!attachStream(modelStreams, model.id, req, res, streamOptions)) {
     return res.status(429).json({ error: 'too_many_streams', message: 'Слишком много открытых подключений. Попробуйте позже.' })
@@ -3606,8 +4953,10 @@ function createPreviewAsciiStampStream(watermark) {
 async function streamProtectedPreview(res, localFile, viewerToken, watermark = '') {
   let isBinary = false
   let isAscii = false
+  let fileSize = null
   try {
     const stat = await fs.promises.stat(localFile)
+    fileSize = stat.size
     if (stat.size >= 15) {
       const handle = await fs.promises.open(localFile, 'r')
       try {
@@ -3634,6 +4983,9 @@ async function streamProtectedPreview(res, localFile, viewerToken, watermark = '
   res.setHeader('Content-Type', 'application/octet-stream')
   res.setHeader('X-JewelCast-Encoding', 'jc1')
   res.setHeader('Cache-Control', 'no-store')
+  if (isBinary && Number.isFinite(fileSize)) {
+    res.setHeader('Content-Length', String(fileSize))
+  }
   const source = fs.createReadStream(localFile)
   const mask = createPreviewMaskStream(viewerToken)
   source.on('error', () => {
@@ -3788,13 +5140,14 @@ function requireViewerSession(req, res, model, visitorId, kind = 'model') {
 
 app.get('/api/public/:token', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
-  const model = findModelByToken(req.params.token)
+  const model = findModelForPublicRequest(req, req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (!checkRateLimit(`public-meta:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
   const preview = req.publicAccess === 'preview'
   const portfolioView = req.publicAccess === 'portfolio'
+  const ownerPreview = req.publicAccess === 'ownerPreview'
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
@@ -3803,7 +5156,7 @@ app.get('/api/public/:token', async (req, res) => {
     || !checkRateLimit(`public-meta-model:${model.id}`, 3000, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
-  if (preview || portfolioView) {
+  if (preview || portfolioView || ownerPreview) {
     const cookieSecret = crypto.randomBytes(16).toString('hex')
     const userAgent = req.headers['user-agent'] || ''
     const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId, userAgent, kind: 'model', cookieSecret })
@@ -3815,6 +5168,7 @@ app.get('/api/public/:token', async (req, res) => {
       stonesToken,
       adminPreview: preview || undefined,
       portfolioView: portfolioView || undefined,
+      ownerPreview: ownerPreview || undefined,
       model: {
         name: model.name,
         fileName: model.fileName,
@@ -3902,17 +5256,18 @@ app.get('/api/public/:token', async (req, res) => {
 
 app.get('/api/public/:token/model', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
-  const model = findModelByToken(req.params.token)
+  const model = findModelForPublicRequest(req, req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (!checkRateLimit(`public-file:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много скачиваний. Попробуйте позже.' })
   }
   const previewView = req.publicAccess === 'preview'
   const portfolioView = req.publicAccess === 'portfolio'
+  const ownerPreview = req.publicAccess === 'ownerPreview'
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
-  if (!previewView && !portfolioView && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
+  if (!previewView && !portfolioView && !ownerPreview && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
     return res.status(410).json({ error: 'deleted_for_visitor' })
   }
   if (!checkRateLimit(`public-file-visitor:${model.id}:${visitorId}`, 120, 10 * 60 * 1000)
@@ -3942,13 +5297,15 @@ app.get('/api/public/:token/model', async (req, res) => {
     const downloadId = crypto.randomBytes(6).toString('hex')
     const rawShrink = Number(req.query.shrinkPct)
     const shrinkPct = Number.isFinite(rawShrink) && rawShrink >= 0 && rawShrink <= 25 ? rawShrink : null
-    ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
-    addEvent(model, visitorId, 'download-model', {
-      kind: 'public-download',
-      downloadId,
-      ...(shrinkPct !== null ? { shrinkPct } : {}),
-    })
-    saveSoon()
+    if (!ownerPreview) {
+      ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
+      addEvent(model, visitorId, 'download-model', {
+        kind: 'public-download',
+        downloadId,
+        ...(shrinkPct !== null ? { shrinkPct } : {}),
+      })
+      saveSoon()
+    }
     res.setHeader('X-JewelCast-Download-Id', downloadId)
     await streamPublicStl(res, localFile, resolved.fileName, publicStlWatermark(visitorId, req.params.token, downloadId))
     return
@@ -3956,13 +5313,13 @@ app.get('/api/public/:token/model', async (req, res) => {
   const partTag = req.query.part && req.query.part !== 'assembly'
     ? `part:${String(req.query.part).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 12)}`
     : 'model'
-  const previewMark = `JewelCast preview | visitor:${visitorId.slice(0, 16)} | link:${req.params.token.slice(0, 8)} | ${partTag}`
+  const previewMark = `JewelCast preview | visitor:${visitorId.slice(0, 16)} | link:${req.params.token.slice(0, 8)}${ownerPreview ? ' | owner-preview' : ''} | ${partTag}`
   await streamProtectedPreview(res, localFile, viewerToken, previewMark)
 })
 
 app.get('/api/public/:token/stones', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
-  const model = findModelByToken(req.params.token)
+  const model = findModelForPublicRequest(req, req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (!checkRateLimit(`public-stones:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
@@ -3972,10 +5329,11 @@ app.get('/api/public/:token/stones', async (req, res) => {
   }
   const previewView = req.publicAccess === 'preview'
   const portfolioView = req.publicAccess === 'portfolio'
+  const ownerPreview = req.publicAccess === 'ownerPreview'
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
-  if (!previewView && !portfolioView && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
+  if (!previewView && !portfolioView && !ownerPreview && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
     return res.status(410).json({ error: 'deleted_for_visitor' })
   }
   if (!checkRateLimit(`public-stones-visitor:${model.id}:${visitorId}`, 120, 10 * 60 * 1000)) {
@@ -3985,14 +5343,15 @@ app.get('/api/public/:token/stones', async (req, res) => {
   if (!viewerToken) return
   const localFile = await ensureLocalFile(model.stones.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл камней не найден' })
-  const previewMark = `JewelCast preview | visitor:${visitorId.slice(0, 16)} | link:${req.params.token.slice(0, 8)} | stones`
+  const previewMark = `JewelCast preview | visitor:${visitorId.slice(0, 16)} | link:${req.params.token.slice(0, 8)}${ownerPreview ? ' | owner-preview' : ''} | stones`
   await streamProtectedPreview(res, localFile, viewerToken, previewMark)
 })
 
 app.post('/api/public/:token/events', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
-  const model = findModelByToken(req.params.token)
+  const model = findModelForPublicRequest(req, req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
+  if (req.publicAccess === 'ownerPreview') return res.status(403).json({ error: 'owner_preview_readonly', message: 'В предпросмотре изменения не сохраняются' })
   if (req.publicAccess === 'preview') return res.status(403).json({ error: 'admin_preview_readonly', message: 'Предпросмотр доступен только для просмотра' })
   if (req.publicAccess === 'portfolio') return res.status(403).json({ error: 'portfolio_view_readonly', message: 'Портфолио доступно только для просмотра' })
   if (!checkRateLimit(`public-events:${model.id}:${req.ip}`, 400, 10 * 60 * 1000)) {
@@ -4040,9 +5399,13 @@ app.post('/api/public/:token/events', async (req, res) => {
     closeModelStreams(model.id)
     const owner = db.users.find((item) => item.id === model.ownerId)
     if (owner && !owner.blocked) {
+      const ownerPrefs = normalizeNotifyPrefs(owner.notifyPrefs)
       void notifyNoEdits({ model, owner, visitorLabel: visitor?.label }).catch((error) => {
         console.error('No-edits notification failed:', error.message)
       })
+      if (owner.emailVerified && owner.email && canDeliverEmail() && ownerPrefs.email.noEdits !== false) {
+        void sendNoEditsEmail(owner, model, visitor?.label)
+      }
     }
     save()
     res.json({ ok: true, linkClosed: true })
@@ -4054,8 +5417,9 @@ app.post('/api/public/:token/events', async (req, res) => {
 
 app.post('/api/public/:token/comments', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
-  const model = findModelByToken(req.params.token)
+  const model = findModelForPublicRequest(req, req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
+  if (req.publicAccess === 'ownerPreview') return res.status(403).json({ error: 'owner_preview_readonly', message: 'В предпросмотре изменения не сохраняются' })
   if (req.publicAccess === 'preview') return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя оставлять правки' })
   if (req.publicAccess === 'portfolio') return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя оставлять правки' })
   if (!checkRateLimit(`public-comment:${req.ip}:${model.id}`, 60, 10 * 60 * 1000)
@@ -4106,10 +5470,11 @@ app.post('/api/public/:token/comments', async (req, res) => {
   broadcastModel(model, { kind: 'comment-added', commentId: comment.id, authorType: 'client' })
   const owner = db.users.find((item) => item.id === model.ownerId)
   if (owner && !owner.blocked) {
+    const ownerPrefs = normalizeNotifyPrefs(owner.notifyPrefs)
     void notifyNewComment({ model, comment, owner, visitorLabel: visitor?.label }).catch((error) => {
       console.error('Comment notification failed:', error.message)
     })
-    if (owner.notifyEmail !== false && owner.emailVerified && canDeliverEmail()) {
+    if (owner.notifyEmail !== false && ownerPrefs.email.comments !== false && owner.emailVerified && canDeliverEmail()) {
       void sendNewCommentEmail(owner, model, comment, visitor?.label)
     }
   }
@@ -4118,8 +5483,9 @@ app.post('/api/public/:token/comments', async (req, res) => {
 
 app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
-  const model = findModelByToken(req.params.token)
+  const model = findModelForPublicRequest(req, req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
+  if (req.publicAccess === 'ownerPreview') return res.status(403).json({ error: 'owner_preview_readonly', message: 'В предпросмотре изменения не сохраняются' })
   if (req.publicAccess === 'preview') return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя изменять правки' })
   if (req.publicAccess === 'portfolio') return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя изменять правки' })
   if (!checkRateLimit(`public-comment-delete:${req.ip}`, 120, 10 * 60 * 1000)) {
@@ -4142,8 +5508,9 @@ app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
 
 app.post('/api/public/:token/delete', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
-  const model = findModelByToken(req.params.token)
+  const model = findModelForPublicRequest(req, req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
+  if (req.publicAccess === 'ownerPreview') return res.status(403).json({ error: 'owner_preview_readonly', message: 'В предпросмотре изменения не сохраняются' })
   if (req.publicAccess === 'preview') return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя удалять модель' })
   if (req.publicAccess === 'portfolio') return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя удалять модель' })
   if (!checkRateLimit(`public-delete:${req.ip}`, 60, 10 * 60 * 1000)) {
@@ -4187,7 +5554,7 @@ app.get('/api/portfolio/:userId', (req, res) => {
   const user = db.users.find((item) => item.id === req.params.userId)
   if (!user || user.blocked) return res.status(404).json({ error: 'not_found', message: 'Дизайнер не найден' })
   const pub = publicUser(user)
-  const works = portfolioWorksFor(user).sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
+  const works = portfolioWorksFor(user)
   res.json({
     designer: {
       id: pub.id,
@@ -4196,6 +5563,8 @@ app.get('/api/portfolio/:userId', (req, res) => {
       portfolio: pub.portfolio,
       portfolioLink: pub.portfolioLink,
       portfolioLinks: pub.portfolioLinks,
+      coverWorkId: portfolioCoverWorkIdFor(user),
+      maxWorks: MAX_PORTFOLIO_WORKS,
       createdAt: pub.createdAt,
     },
     works,
@@ -4233,6 +5602,13 @@ app.post('/api/me/portfolio/works', requireUser, async (req, res) => {
       await deleteUploadFile(storedName).catch(() => {})
       return res.status(404).json({ error: 'not_found', message: 'Аккаунт уже удалён' })
     }
+    const maxExistingOrder = works.reduce((max, item) => {
+      const value = Number(item?.order)
+      return Number.isFinite(value) && value > max ? value : max
+    }, 0)
+    let order = Date.now()
+    if (order <= maxExistingOrder) order = maxExistingOrder + 1
+    const now = new Date().toISOString()
     const work = {
       id,
       title,
@@ -4243,7 +5619,9 @@ app.post('/api/me/portfolio/works', requireUser, async (req, res) => {
       size: parsed.buffer.length,
       width,
       height,
-      createdAt: new Date().toISOString(),
+      order,
+      createdAt: now,
+      updatedAt: now,
     }
     works.push(work)
     save()
@@ -4265,19 +5643,92 @@ app.post('/api/me/portfolio/works', requireUser, async (req, res) => {
   }
 })
 
-app.patch('/api/me/portfolio/works/:workId', requireUser, (req, res) => {
+app.patch('/api/me/portfolio/works/reorder', requireUser, (req, res) => {
+  const works = ensurePortfolioWorks(req.user)
+  const ids = req.body?.ids
+  if (!Array.isArray(ids) || ids.length !== works.length || ids.some((id) => typeof id !== 'string')) {
+    return res.status(400).json({ error: 'bad_order', message: 'Передайте точный список работ в нужном порядке' })
+  }
+  const byId = new Map(works.map((work) => [work.id, work]))
+  const seen = new Set()
+  for (const id of ids) {
+    if (!byId.has(id) || seen.has(id)) {
+      return res.status(400).json({ error: 'bad_order', message: 'Передайте точный список работ в нужном порядке' })
+    }
+    seen.add(id)
+  }
+  ids.forEach((id, index) => {
+    byId.get(id).order = (ids.length - index) * 1000
+  })
+  save()
+  res.json({ ok: true, works: portfolioWorksFor(req.user) })
+})
+
+app.patch('/api/me/portfolio/works/:workId', requireUser, async (req, res) => {
   const works = ensurePortfolioWorks(req.user)
   const work = works.find((item) => item.id === req.params.workId)
   if (!work) return res.status(404).json({ error: 'not_found', message: 'Работа не найдена' })
   const body = req.body || {}
-  if (typeof body.title === 'string') work.title = body.title.trim().slice(0, 80) || 'Работа'
-  if (typeof body.description === 'string') work.description = body.description.trim().slice(0, 400)
-  save()
-  res.json({
-    ok: true,
-    work: portfolioWorksFor(req.user).find((item) => item.id === work.id),
-    user: publicUser(req.user),
-  })
+  const hasImage = Object.prototype.hasOwnProperty.call(body, 'imageDataUrl') && body.imageDataUrl !== undefined
+  if (!hasImage) {
+    if (typeof body.title === 'string') work.title = body.title.trim().slice(0, 80) || 'Работа'
+    if (typeof body.description === 'string') work.description = body.description.trim().slice(0, 400)
+    save()
+    return res.json({
+      ok: true,
+      work: portfolioWorksFor(req.user).find((item) => item.id === work.id),
+      user: publicUser(req.user),
+    })
+  }
+  const parsed = parsePortfolioImage(body.imageDataUrl)
+  if (!parsed) {
+    return res.status(400).json({ error: 'bad_image', message: 'Загрузите изображение JPEG, PNG или WebP до 2 МБ' })
+  }
+  if (portfolioUploadLocks.has(req.user.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения другой загрузки' })
+  }
+  portfolioUploadLocks.add(req.user.id)
+  const newStoredName = `portfolio-${req.user.id}-${work.id}-${crypto.randomBytes(4).toString('hex')}.${parsed.ext}`
+  let stored = false
+  try {
+    await saveUploadFile(newStoredName, parsed.buffer)
+    stored = true
+    if (!db.users.includes(req.user)) {
+      await deleteUploadFile(newStoredName).catch(() => {})
+      return res.status(404).json({ error: 'not_found', message: 'Аккаунт уже удалён' })
+    }
+    const oldStoredName = work.storedName
+    if (typeof body.title === 'string') work.title = body.title.trim().slice(0, 80) || 'Работа'
+    if (typeof body.description === 'string') work.description = body.description.trim().slice(0, 400)
+    work.storedName = newStoredName
+    work.mime = parsed.mime
+    work.ext = parsed.ext
+    work.size = parsed.buffer.length
+    work.width = portfolioDimension(body.width)
+    work.height = portfolioDimension(body.height)
+    work.updatedAt = new Date().toISOString()
+    save()
+    if (oldStoredName && oldStoredName !== newStoredName) {
+      try {
+        await deleteUploadFile(oldStoredName)
+      } catch (error) {
+        console.error('Не удалось удалить старый файл работы портфолио:', error.message)
+      }
+    }
+    res.json({
+      ok: true,
+      work: portfolioWorksFor(req.user).find((item) => item.id === work.id),
+      user: publicUser(req.user),
+    })
+  } catch (error) {
+    if (stored) await deleteUploadFile(newStoredName).catch(() => {})
+    console.error('Не удалось заменить изображение работы портфолио:', error.message)
+    if (!res.headersSent) {
+      res.status(502).json({ error: 'storage_unavailable', message: 'Не удалось сохранить изображение. Попробуйте позже.' })
+    }
+  } finally {
+    portfolioUploadLocks.delete(req.user.id)
+  }
 })
 
 app.delete('/api/me/portfolio/works/:workId', requireUser, async (req, res) => {
@@ -4285,6 +5736,9 @@ app.delete('/api/me/portfolio/works/:workId', requireUser, async (req, res) => {
   const index = works.findIndex((item) => item.id === req.params.workId)
   if (index < 0) return res.status(404).json({ error: 'not_found', message: 'Работа не найдена' })
   const [work] = works.splice(index, 1)
+  if (req.user.portfolioCoverWorkId && req.user.portfolioCoverWorkId === work?.id) {
+    req.user.portfolioCoverWorkId = null
+  }
   save()
   if (work?.storedName) {
     try {
@@ -4377,6 +5831,238 @@ app.use('/api/admin', (req, res, next) => {
   next()
 })
 
+function countExpiredDeletedModels() {
+  const cutoff = Date.now() - DELETED_MODEL_RETENTION_DAYS * 24 * 60 * 60 * 1000
+  let count = 0
+  for (const model of db.models || []) {
+    if (!model?.deletedAt) continue
+    const deletedMs = new Date(model.deletedAt).getTime()
+    if (Number.isFinite(deletedMs) && deletedMs < cutoff) count += 1
+  }
+  return count
+}
+
+function pendingUploadsSummary() {
+  const now = Date.now()
+  let count = 0
+  let bytes = 0
+  for (const item of pendingUploads.values()) {
+    if (!item) continue
+    if (!(now - item.createdAt <= DIRECT_UPLOAD_TTL_MS)) continue
+    count += 1
+    bytes += Number(item.size) || 0
+  }
+  return { count, bytes }
+}
+
+async function purgeExpiredPendingUploads() {
+  const now = Date.now()
+  const keys = new Set()
+  for (const [key, item] of pendingUploads) {
+    if (!item || !(now - item.createdAt <= DIRECT_UPLOAD_TTL_MS)) keys.add(key)
+  }
+  const state = persistedPendingUploads()
+  for (const [key, item] of Object.entries(state)) {
+    const createdAt = Number(item?.createdAt)
+    if (!Number.isFinite(createdAt) || !(now - createdAt <= DIRECT_UPLOAD_TTL_MS)) keys.add(key)
+  }
+  for (const key of keys) await discardPendingUpload(key)
+  return keys.size
+}
+
+function adminDiagnostics() {
+  const activeModels = (db.models || []).filter((model) => !model.deletedAt)
+  const modelsBytes = activeModels.reduce((sum, model) => sum + modelStorageBytes(model), 0)
+  const portfolioWorksBytes = (db.users || []).reduce(
+    (sum, user) => sum + (Array.isArray(user.portfolioWorks) ? user.portfolioWorks : [])
+      .reduce((workSum, work) => workSum + (Number(work?.size) || 0), 0),
+    0,
+  )
+  return {
+    version: APP_VERSION,
+    commit: process.env.GIT_SHA || '',
+    uptimeSec: Math.floor(process.uptime()),
+    db: { configured: pgConfigured, ok: pgConfigured ? isPgReady() : true },
+    files: { backend: getFileStorageBackend(), s3Configured: isS3Configured() },
+    pendingUploads: pendingUploadsSummary(),
+    deletedDue: countExpiredDeletedModels(),
+    storage: {
+      modelsBytes,
+      portfolioWorks: portfolioWorksBytes,
+      totalBytes: modelsBytes + portfolioWorksBytes,
+    },
+    integrations: {
+      emailConfigured: canDeliverEmail(),
+      emailProvider: process.env.RESEND_API_KEY ? 'resend' : (process.env.SMTP_HOST ? 'smtp' : 'none'),
+      telegramConfigured: isTelegramConfigured(),
+      admin2faRequired: ADMIN_2FA_REQUIRED,
+      registration2faRequired: REGISTRATION_2FA_REQUIRED,
+      demoReadonly: DEMO_READONLY,
+    },
+  }
+}
+
+async function runMaintenance(action) {
+  const name = String(action || '').trim().toLowerCase()
+  if (name !== 'purge') {
+    return { ok: false, error: 'bad_action', message: 'Неизвестное действие обслуживания' }
+  }
+  const purgedModels = await purgeExpiredDeletedModels()
+  const purgedPendingUploads = await purgeExpiredPendingUploads()
+  try {
+    await flushRemoteSave()
+  } catch (error) {
+    console.error('Не удалось сохранить обслуживание в Postgres:', error.message)
+  }
+  return {
+    ok: true,
+    action: 'purge',
+    purgedModels,
+    purgedPendingUploads,
+    deletedDue: countExpiredDeletedModels(),
+    pendingUploads: pendingUploadsSummary().count,
+  }
+}
+
+async function sendAdminTestEmail(user) {
+  if (!canDeliverEmail()) throw new Error('email_not_configured')
+  const email = normalizeEmail(user?.email)
+  if (!isValidEmailAddress(email)) throw new Error('bad_email')
+  await sendEmail({
+    to: email,
+    subject: 'JewelCast — тестовое письмо администратора',
+    text: 'Здравствуйте! Это тестовое письмо из административной панели JewelCast. Доставка почты настроена и работает.',
+    html: buildEmailHtml({
+      title: 'Проверка почты',
+      paragraphs: ['Здравствуйте!', 'Это тестовое письмо из административной панели JewelCast. Доставка почты настроена и работает.'],
+    }),
+  })
+  return { ok: true, to: email }
+}
+
+function publicAppBase(req) {
+  const appUrl = getAppUrl()
+  if (/^https?:\/\//i.test(appUrl)) return appUrl.replace(/\/+$/, '')
+  return `https://${req.get('host') || 'localhost'}`
+}
+
+function renderShareHtml({ title, description, pageUrl, imageUrl, noscriptHref }) {
+  const safeTitle = escapeAttr(title)
+  const safeDescription = escapeAttr(description)
+  const safeUrl = escapeAttr(pageUrl)
+  const safeImage = escapeAttr(imageUrl)
+  return `<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(title)}</title>
+<meta name="description" content="${safeDescription}">
+<meta property="og:site_name" content="JewelCast">
+<meta property="og:type" content="website">
+<meta property="og:url" content="${safeUrl}">
+<meta property="og:title" content="${safeTitle}">
+<meta property="og:description" content="${safeDescription}">
+<meta property="og:image" content="${safeImage}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="${safeTitle}">
+<meta name="twitter:description" content="${safeDescription}">
+<meta name="twitter:image" content="${safeImage}">
+</head>
+<body>
+<script src="/share-redirect.js"></script>
+<noscript><a href="${escapeAttr(noscriptHref)}">Открыть JewelCast</a></noscript>
+</body>
+</html>`
+}
+
+app.get('/share-redirect.js', (req, res) => {
+  const script = `(function () {
+  try {
+    var path = String(location.pathname || '');
+    var match = /^\\/(v|p)\\/([^/]+)\\/?$/.exec(path);
+    if (!match) return;
+    var target = '/#/' + match[1] + '/' + match[2];
+    if (location.search) target += location.search;
+    if (location.hash) target += location.hash;
+    if (typeof location.replace === 'function') location.replace(target);
+    else location.href = target;
+  } catch (error) {}
+})();\n`
+  res.setHeader('Content-Type', 'application/javascript')
+  res.setHeader('Cache-Control', 'public, max-age=300')
+  res.end(script)
+})
+
+app.get('/v/:token', (req, res) => {
+  const token = String(req.params.token || '')
+  const base = publicAppBase(req)
+  const encodedToken = encodeURIComponent(token)
+  let title = 'JewelCast — 3D-просмотр украшения'
+  let description = 'Откройте 3D-модель украшения в JewelCast: просмотр в браузере и правки от клиента.'
+  let found = null
+  const model = (db.models || []).find((item) => item.shareToken && item.shareToken === token)
+  if (model) {
+    const owner = (db.users || []).find((user) => user.id === model.ownerId)
+    const active = !model.deletedAt
+      && !model.shareRevokedAt
+      && !model.shareFinishedAt
+      && !isLinkExpired(model)
+      && !model.sharePasswordHash
+      && !model.sharePasswordSalt
+      && owner
+      && !owner.blocked
+    if (active) found = model
+  }
+  if (found) {
+    const modelName = String(found.name || 'Модель').slice(0, 160)
+    title = `Просмотр модели «${modelName}» — JewelCast`
+    description = `3D-просмотр ювелирной модели «${modelName}» в JewelCast. Вращайте модель и оставляйте правки прямо в браузере.`
+  }
+  const html = renderShareHtml({
+    title,
+    description,
+    pageUrl: `${base}/v/${encodedToken}`,
+    imageUrl: `${base}/og-cover.png`,
+    noscriptHref: `/#/v/${encodedToken}`,
+  })
+  res.setHeader('Content-Type', 'text/html; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow')
+  res.send(html)
+})
+
+app.get('/p/:userId', (req, res) => {
+  const userId = String(req.params.userId || '')
+  const base = publicAppBase(req)
+  const encodedUserId = encodeURIComponent(userId)
+  let title = 'JewelCast — портфолио ювелирного дизайнера'
+  let description = 'Портфолио ювелирного дизайнера в JewelCast: работы, стиль и контакты мастера.'
+  let imageUrl = `${base}/og-cover.png`
+  const user = (db.users || []).find((item) => item.id === userId)
+  if (user && !user.blocked) {
+    const name = String(user.name || 'Дизайнер').slice(0, 80)
+    title = `Портфолио ${name} — JewelCast`
+    const bio = String(user.portfolio || '').trim()
+    description = bio ? bio.slice(0, 180) : `Портфолио ювелирного дизайнера ${name} в JewelCast.`
+    const firstWork = sortedPortfolioWorks(user).find((work) => work?.id && work?.storedName)
+    if (firstWork) {
+      imageUrl = `${base}/api/portfolio/${encodeURIComponent(user.id)}/works/${encodeURIComponent(firstWork.id)}/image`
+    }
+  }
+  const html = renderShareHtml({
+    title,
+    description,
+    pageUrl: `${base}/p/${encodedUserId}`,
+    imageUrl,
+    noscriptHref: `/#/p/${encodedUserId}`,
+  })
+  res.setHeader('Content-Type', 'text/html; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow')
+  res.send(html)
+})
+
 app.use('/api/admin', requireAdmin, createAdminRouter({
   metrics,
   streamCounts: adminStreamCounts,
@@ -4386,6 +6072,10 @@ app.use('/api/admin', requireAdmin, createAdminRouter({
   checkRateLimit,
   revokeUserSecrets: (user) => revokeUserPendingSecrets(user),
   isModelUploadBusy: (model) => uploadLocks.has(model.ownerId) || stonesLocks.has(model.id) || activeLargeUploads.has(model.ownerId),
+  getDiagnostics: adminDiagnostics,
+  runMaintenance,
+  sendAdminTestEmail,
+  adminSessionExpiresAt: (req) => sessionExpiresAt(req.session, req.user),
 }))
 
 app.use('/api', (req, res) => {
@@ -4472,6 +6162,28 @@ const purgeTimer = setInterval(() => {
 }, 6 * 60 * 60 * 1000)
 purgeTimer.unref?.()
 
+let linkExpiryInterval = null
+let linkExpiryInitialTimer = null
+let linkExpiryRunning = false
+function runLinkExpiryCheck() {
+  if (linkExpiryRunning || shuttingDown) return
+  linkExpiryRunning = true
+  processLinkExpiryNotices()
+    .then((result) => {
+      if (result.sent > 0) console.log(`Напоминания об истечении ссылок: отправлено ${result.sent}`)
+    })
+    .catch((error) => console.error('Напоминания об истечении ссылок не выполнены:', error.message))
+    .finally(() => { linkExpiryRunning = false })
+}
+function scheduleLinkExpiryChecks() {
+  if (!LINK_EXPIRY_REMINDER_ENABLED) return
+  linkExpiryInitialTimer = setTimeout(runLinkExpiryCheck, LINK_EXPIRY_INITIAL_DELAY_SEC * 1000)
+  linkExpiryInitialTimer.unref?.()
+  linkExpiryInterval = setInterval(runLinkExpiryCheck, LINK_EXPIRY_CHECK_SEC * 1000)
+  linkExpiryInterval.unref?.()
+}
+scheduleLinkExpiryChecks()
+
 const server = app.listen(PORT, HOST, () => {
   console.log(
     `JewelCast API: http://${HOST}:${PORT} (db: ${pgConfigured ? 'postgres' : 'local'}, files: ${getFileStorageBackend()})`,
@@ -4495,6 +6207,8 @@ async function shutdown(signal) {
   const forceExit = setTimeout(() => process.exit(0), 8000)
   forceExit.unref()
   clearInterval(purgeTimer)
+  if (linkExpiryInitialTimer) clearTimeout(linkExpiryInitialTimer)
+  if (linkExpiryInterval) clearInterval(linkExpiryInterval)
   for (const map of [modelStreams, ownerModelStreams, userStreams]) {
     for (const key of Array.from(map.keys())) closeStreamSet(map, key)
   }

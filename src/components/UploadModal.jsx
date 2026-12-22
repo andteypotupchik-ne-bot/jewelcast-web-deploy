@@ -1,17 +1,50 @@
 import { useEffect, useRef, useState } from 'react'
 import Modal from './ui/Modal'
 import { Spinner } from './ui/Bits'
-import { api } from '../api'
+import { api, formatBytes } from '../api'
 import {
   prepareModelUpload,
   fileToBase64,
+  uploadFileWithProgress,
+  isAbortError,
   MAX_MODEL_TOTAL_BYTES,
   MAX_MODEL_PARTS,
 } from '../upload'
-import { UploadIcon, PlusIcon, TrashIcon } from './ui/icons'
+import { UploadIcon, PlusIcon, TrashIcon, ChevronDownIcon } from './ui/icons'
 
 function isStlFile(file) {
   return typeof file?.name === 'string' && file.name.toLowerCase().endsWith('.stl')
+}
+
+function fileIdentity(file) {
+  return `${file?.name || ''}:${file?.size || 0}:${file?.lastModified || 0}`
+}
+
+function resolvePartName(part, index) {
+  const raw = typeof part?.name === 'string' ? part.name.trim() : ''
+  if (raw) return raw.slice(0, 80)
+  const base = typeof part?.fileName === 'string'
+    ? part.fileName.replace(/\.stl$/i, '').replace(/[_-]+/g, ' ').trim()
+    : ''
+  return base.slice(0, 80) || `Деталь ${index + 1}`
+}
+
+function normalizeUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const source = raw.usage && typeof raw.usage === 'object' ? raw.usage : raw
+  const usedBytes = Number(source.usedBytes)
+  const maxBytes = Number(source.maxBytes ?? source.limitBytes)
+  const activeCount = Number(source.activeCount)
+  const maxModels = Number(source.maxModels)
+  const hasBytes = Number.isFinite(usedBytes) && Number.isFinite(maxBytes) && maxBytes > 0
+  const hasModels = Number.isFinite(activeCount) && Number.isFinite(maxModels) && maxModels > 0
+  if (!hasBytes && !hasModels) return null
+  return {
+    usedBytes: hasBytes ? usedBytes : null,
+    maxBytes: hasBytes ? maxBytes : null,
+    activeCount: hasModels ? activeCount : null,
+    maxModels: hasModels ? maxModels : null,
+  }
 }
 
 function describeRequestError(error, fallback) {
@@ -19,6 +52,8 @@ function describeRequestError(error, fallback) {
   const status = Number(error?.status)
   const hasServerMessage = message && message !== 'Что-то пошло не так' && message !== 'Ошибка запроса'
   if (status === 403) return hasServerMessage ? message : 'Недостаточно прав для этого действия'
+  if (status === 409) return hasServerMessage ? message : 'Действие сейчас недоступно — попробуйте позже'
+  if (status === 413) return hasServerMessage ? message : 'Недостаточно места в хранилище'
   if (status === 429) return hasServerMessage ? message : 'Слишком много запросов. Попробуйте позже.'
   if (status === 401) return hasServerMessage ? message : 'Сессия истекла — войдите заново'
   if (!status && (error instanceof TypeError || /failed to fetch|networkerror|network request failed|load failed/i.test(message))) {
@@ -27,17 +62,20 @@ function describeRequestError(error, fallback) {
   return message || fallback
 }
 
-export default function UploadModal({ open, onClose, onUploaded }) {
+export default function UploadModal({ open, onClose, onUploaded, usage = null }) {
   const [prepared, setPrepared] = useState(null)
   const [parts, setParts] = useState([])
   const [busy, setBusy] = useState(false)
   const [partsBusy, setPartsBusy] = useState(false)
   const [phase, setPhase] = useState('')
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [dragging, setDragging] = useState(false)
   const [directUpload, setDirectUpload] = useState(null)
   const [configError, setConfigError] = useState('')
   const [configAttempt, setConfigAttempt] = useState(0)
+  const [storage, setStorage] = useState(null)
+  const [progress, setProgress] = useState(null)
   const mainInputRef = useRef(null)
   const partsInputRef = useRef(null)
   const aliveRef = useRef(true)
@@ -48,30 +86,47 @@ export default function UploadModal({ open, onClose, onUploaded }) {
   const pickSeqRef = useRef(0)
   const partsSeqRef = useRef(0)
   const uploadSeqRef = useRef(0)
+  const abortRef = useRef(null)
+  const directKeysRef = useRef(new Map())
 
   useEffect(() => {
     aliveRef.current = true
     return () => {
       aliveRef.current = false
+      try {
+        abortRef.current?.abort?.()
+      } catch {
+        // ignore
+      }
     }
   }, [])
 
   useEffect(() => {
     openRef.current = open
     if (!open) {
+      try {
+        abortRef.current?.abort?.()
+      } catch {
+        // ignore
+      }
+      abortRef.current = null
       pickSeqRef.current += 1
       partsSeqRef.current += 1
       uploadSeqRef.current += 1
       pickLockRef.current = false
       partsLockRef.current = false
       uploadLockRef.current = false
+      directKeysRef.current.clear()
       setPrepared(null)
       setParts([])
       setBusy(false)
       setPartsBusy(false)
       setPhase('')
       setError('')
+      setNotice('')
       setDragging(false)
+      setProgress(null)
+      setStorage(null)
     }
   }, [open])
 
@@ -95,22 +150,119 @@ export default function UploadModal({ open, onClose, onUploaded }) {
     }
   }, [open, configAttempt])
 
-  const pickAssembly = async (file) => {
-    if (!file || pickLockRef.current || partsLockRef.current || uploadLockRef.current) return
+  useEffect(() => {
+    if (!open) return undefined
+    let alive = true
+    setStorage(null)
+    api.request('/api/me/storage')
+      .then((data) => {
+        if (alive) setStorage(normalizeUsage(data))
+      })
+      .catch(() => {
+        // Эндпоинт может быть недоступен — лимиты покажем из prop usage, если он передан
+        if (alive) setStorage(null)
+      })
+    return () => {
+      alive = false
+    }
+  }, [open])
+
+  const storageUsage = normalizeUsage(storage)
+  const propUsage = normalizeUsage(usage)
+  const quota = storageUsage || propUsage ? {
+    usedBytes: storageUsage?.usedBytes ?? propUsage?.usedBytes ?? null,
+    maxBytes: storageUsage?.maxBytes ?? propUsage?.maxBytes ?? null,
+    activeCount: propUsage?.activeCount ?? storageUsage?.activeCount ?? null,
+    maxModels: propUsage?.maxModels ?? storageUsage?.maxModels ?? null,
+  } : null
+  const selectedBytes = (prepared?.file?.size || 0)
+    + parts.reduce((sum, part) => sum + (part.file?.size || 0), 0)
+  const freeBytes = quota && quota.maxBytes != null && quota.usedBytes != null
+    ? Math.max(0, quota.maxBytes - quota.usedBytes)
+    : null
+  const overQuota = Boolean(prepared && freeBytes != null && selectedBytes > freeBytes)
+
+  const pickInitial = async (files) => {
+    if (pickLockRef.current || partsLockRef.current || uploadLockRef.current) return
+    const all = Array.from(files || [])
+    if (!all.length) return
+    const stl = all.filter(isStlFile)
+    const rejected = all.filter((file) => !isStlFile(file))
+    if (!stl.length) {
+      setError('Поддерживаются только STL-файлы')
+      return
+    }
+    const [assemblyFile, ...restFiles] = stl
     const seq = ++pickSeqRef.current
     pickLockRef.current = true
+    const controller = new AbortController()
+    abortRef.current = controller
+    const signal = controller.signal
+    let addedParts = []
     setError('')
+    setNotice('')
     setBusy(true)
     setPhase('Читаем сборку и считаем объём…')
     try {
-      const data = await prepareModelUpload(file, { withThumbnail: true })
+      const data = await prepareModelUpload(assemblyFile, { withThumbnail: true, signal })
       if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
       setPrepared(data)
+      let nextError = rejected.length
+        ? `Пропущены не-STL файлы: ${rejected.map((file) => file?.name || 'файл').join(', ')}`
+        : ''
+      if (restFiles.length) {
+        setPhase(`Читаем детали (${restFiles.length})…`)
+        const added = []
+        addedParts = added
+        const failed = []
+        let totalBytes = data.file?.size || 0
+        for (const file of restFiles) {
+          if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
+          if (added.length >= MAX_MODEL_PARTS) {
+            failed.push(`${file.name || 'файл'}: максимум ${MAX_MODEL_PARTS} деталей`)
+            continue
+          }
+          if (totalBytes + (file.size || 0) > MAX_MODEL_TOTAL_BYTES) {
+            failed.push(`${file.name || 'файл'}: суммарный размер больше 200 МБ`)
+            continue
+          }
+          try {
+            const partData = await prepareModelUpload(file, { withThumbnail: false, signal })
+            added.push({
+              name: partData.name,
+              fileName: partData.fileName,
+              file: partData.file,
+              stats: partData.stats,
+              meshCheck: partData.meshCheck,
+            })
+            totalBytes += file.size || 0
+          } catch (err) {
+            if (isAbortError(err)) throw err
+            failed.push(`${file.name || 'файл'}: ${err?.message || 'не удалось прочитать'}`)
+          }
+        }
+        addedParts = added
+        if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
+        if (added.length) setParts(added)
+        if (failed.length) {
+          const failureText = failed.length === 1
+            ? `Не удалось добавить деталь ${failed[0]}`
+            : `Не удалось добавить детали: ${failed.join('; ')}`
+          nextError = [nextError, failureText].filter(Boolean).join('. ')
+        }
+      }
+      if (nextError) setError(nextError)
     } catch (err) {
       if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
-      setError(describeRequestError(err, 'Не удалось прочитать STL'))
-      setPrepared(null)
+      if (isAbortError(err) || signal.aborted) {
+        if (addedParts.length) setParts(addedParts)
+        setNotice('Чтение файла отменено — можно выбрать файлы заново')
+      } else {
+        setError(describeRequestError(err, 'Не удалось прочитать STL'))
+        setPrepared(null)
+      }
     } finally {
+      if (abortRef.current === controller) abortRef.current = null
       if (seq === pickSeqRef.current) {
         pickLockRef.current = false
         if (aliveRef.current && openRef.current) {
@@ -126,6 +278,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
     const all = Array.from(files || [])
     if (!all.length) return
     const list = all.filter(isStlFile)
+    const rejected = all.filter((file) => !isStlFile(file))
     if (!list.length) {
       setError('Поддерживаются только STL-файлы')
       return
@@ -143,17 +296,19 @@ export default function UploadModal({ open, onClose, onUploaded }) {
     }
     const seq = ++partsSeqRef.current
     partsLockRef.current = true
+    const controller = new AbortController()
+    abortRef.current = controller
+    const signal = controller.signal
     setPartsBusy(true)
+    setNotice('')
     setError('')
     const added = []
-    const failed = all
-      .filter((file) => !isStlFile(file))
-      .map((file) => `${file?.name || 'файл'}: поддерживаются только STL-файлы`)
+    const failed = rejected.map((file) => `${file?.name || 'файл'}: поддерживаются только STL-файлы`)
     try {
       for (const file of list) {
         if (!aliveRef.current || !openRef.current || seq !== partsSeqRef.current) return
         try {
-          const data = await prepareModelUpload(file, { withThumbnail: false })
+          const data = await prepareModelUpload(file, { withThumbnail: false, signal })
           added.push({
             name: data.name,
             fileName: data.fileName,
@@ -162,6 +317,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
             meshCheck: data.meshCheck,
           })
         } catch (err) {
+          if (isAbortError(err)) throw err
           failed.push(`${file.name || 'файл'}: ${err?.message || 'не удалось прочитать'}`)
         }
       }
@@ -172,12 +328,53 @@ export default function UploadModal({ open, onClose, onUploaded }) {
           ? `Не удалось добавить деталь ${failed[0]}`
           : `Не удалось добавить детали: ${failed.join('; ')}`)
       }
+    } catch (err) {
+      if (!aliveRef.current || !openRef.current || seq !== partsSeqRef.current) return
+      if (isAbortError(err) || signal.aborted) {
+        if (added.length) setParts((current) => [...current, ...added])
+        setNotice('Добавление деталей отменено')
+      } else {
+        setError(describeRequestError(err, 'Не удалось добавить детали'))
+      }
     } finally {
+      if (abortRef.current === controller) abortRef.current = null
       if (seq === partsSeqRef.current) {
         partsLockRef.current = false
         if (aliveRef.current && openRef.current) setPartsBusy(false)
       }
     }
+  }
+
+  const updatePartName = (index, name) => {
+    setParts((current) => current.map((part, i) => (i === index ? { ...part, name } : part)))
+  }
+
+  const movePart = (index, delta) => {
+    if (busy || partsBusy) return
+    setParts((current) => {
+      const target = index + delta
+      if (target < 0 || target >= current.length) return current
+      const next = [...current]
+      const [item] = next.splice(index, 1)
+      next.splice(target, 0, item)
+      return next
+    })
+  }
+
+  const removePart = (index) => {
+    if (busy || partsBusy) return
+    setParts((current) => current.filter((_, i) => i !== index))
+  }
+
+  const cancelActive = () => {
+    const controller = abortRef.current
+    if (!controller) return
+    try {
+      controller.abort()
+    } catch {
+      // ignore
+    }
+    setPhase((current) => current || 'Отменяем…')
   }
 
   const upload = async () => {
@@ -187,95 +384,266 @@ export default function UploadModal({ open, onClose, onUploaded }) {
       return
     }
     const selected = prepared
-    const selectedParts = parts
+    const selectedParts = parts.map((part, index) => ({ ...part, name: resolvePartName(part, index) }))
     const totalBytes = (selected.file?.size || 0)
       + selectedParts.reduce((sum, part) => sum + (part.file?.size || 0), 0)
     if (totalBytes > MAX_MODEL_TOTAL_BYTES) {
       setError('Суммарный размер сборки и деталей больше 200 МБ')
       return
     }
+    if (overQuota) {
+      setError('Недостаточно места в хранилище: выбранные файлы не помещаются в оставшийся лимит')
+      return
+    }
     const seq = ++uploadSeqRef.current
     uploadLockRef.current = true
+    const controller = new AbortController()
+    abortRef.current = controller
+    const signal = controller.signal
     const stillCurrent = () => aliveRef.current && openRef.current && seq === uploadSeqRef.current
+    const cleanName = (selected.name || '').trim().slice(0, 160) || 'Без названия'
+    const percentOf = (loaded) => (totalBytes > 0 ? Math.min(100, Math.round((Math.min(totalBytes, loaded) / totalBytes) * 100)) : 0)
     setBusy(true)
-    setPhase(selectedParts.length ? 'Загружаем сборку и детали…' : 'Загружаем модель в библиотеку…')
+    setNotice('')
     setError('')
+    setPhase(selectedParts.length ? 'Загружаем сборку и детали…' : 'Загружаем модель в библиотеку…')
+    setProgress({
+      loaded: 0,
+      total: totalBytes,
+      percent: 0,
+      fileName: '',
+      fileLoaded: 0,
+      fileTotal: 0,
+      filePercent: 0,
+    })
     try {
-      let payload
       if (directUpload) {
-        const uploadDirectFile = async (file, fileName) => {
-          if (stillCurrent()) setPhase(`Загружаем ${fileName} в хранилище…`)
-          const presigned = await api.presignUpload({ fileName, size: file.size })
-          const response = await fetch(presigned.uploadUrl, {
-            method: presigned.method || 'PUT',
-            headers: presigned.headers || { 'Content-Type': 'model/stl' },
-            body: file,
-          })
-          if (!response.ok) throw new Error(`Не удалось загрузить ${fileName} в хранилище (${response.status})`)
-          return presigned.key
-        }
-        const directKey = await uploadDirectFile(selected.file, selected.fileName)
-        if (!stillCurrent()) return
-        const directParts = []
-        for (const part of selectedParts) {
+        let retriedAfterExpired = false
+        while (true) {
+          let completedBytes = 0
+          const uploadDirectFile = async (file, fileName) => {
+            const identity = fileIdentity(file)
+            const cachedKey = directKeysRef.current.get(identity)
+            if (cachedKey) {
+              completedBytes += file.size || 0
+              if (stillCurrent()) {
+                setProgress({
+                  loaded: Math.min(totalBytes, completedBytes),
+                  total: totalBytes,
+                  percent: percentOf(completedBytes),
+                  fileName,
+                  fileLoaded: file.size || 0,
+                  fileTotal: file.size || 0,
+                  filePercent: 100,
+                })
+              }
+              return cachedKey
+            }
+            if (stillCurrent()) setPhase(`Загружаем ${fileName} в хранилище…`)
+            const presigned = await api.request('/api/uploads/presign', {
+              method: 'POST',
+              body: { fileName, size: file.size },
+              signal,
+            })
+            if (!presigned?.uploadUrl || !presigned?.key) {
+              throw new Error('Сервер не вернул адрес для загрузки файла')
+            }
+            if (stillCurrent()) {
+              setProgress({
+                loaded: Math.min(totalBytes, completedBytes),
+                total: totalBytes,
+                percent: percentOf(completedBytes),
+                fileName,
+                fileLoaded: 0,
+                fileTotal: file.size || 0,
+                filePercent: 0,
+              })
+            }
+            const baseCompleted = completedBytes
+            await uploadFileWithProgress(
+              presigned.uploadUrl,
+              file,
+              presigned.headers || { 'Content-Type': 'model/stl' },
+              {
+                signal,
+                onProgress: ({ loaded, total, percent }) => {
+                  if (!stillCurrent()) return
+                  const overallLoaded = Math.min(totalBytes, baseCompleted + loaded)
+                  setProgress({
+                    loaded: overallLoaded,
+                    total: totalBytes,
+                    percent: percentOf(overallLoaded),
+                    fileName,
+                    fileLoaded: loaded,
+                    fileTotal: total || file.size || 0,
+                    filePercent: percent,
+                  })
+                },
+              },
+            )
+            directKeysRef.current.set(identity, presigned.key)
+            completedBytes = baseCompleted + (file.size || 0)
+            if (stillCurrent()) {
+              setProgress({
+                loaded: Math.min(totalBytes, completedBytes),
+                total: totalBytes,
+                percent: percentOf(completedBytes),
+                fileName,
+                fileLoaded: file.size || 0,
+                fileTotal: file.size || 0,
+                filePercent: 100,
+              })
+            }
+            return presigned.key
+          }
+
+          const directKey = await uploadDirectFile(selected.file, selected.fileName)
           if (!stillCurrent()) return
-          const storedKey = await uploadDirectFile(part.file, part.fileName)
-          directParts.push({
-            name: part.name,
-            fileName: part.fileName,
-            storedKey,
-            stats: part.stats,
-            meshCheck: part.meshCheck,
-          })
-        }
-        payload = {
-          name: selected.name,
-          fileName: selected.fileName,
-          directKey,
-          thumbnail: selected.thumbnail,
-          stats: selected.stats,
-          meshCheck: selected.meshCheck,
-          parts: directParts,
+          const directParts = []
+          for (const part of selectedParts) {
+            if (!stillCurrent()) return
+            const storedKey = await uploadDirectFile(part.file, part.fileName)
+            directParts.push({
+              name: part.name,
+              fileName: part.fileName,
+              storedKey,
+              stats: part.stats,
+              meshCheck: part.meshCheck,
+            })
+          }
+          const payload = {
+            name: cleanName,
+            fileName: selected.fileName,
+            directKey,
+            thumbnail: selected.thumbnail,
+            stats: selected.stats,
+            meshCheck: selected.meshCheck,
+            parts: directParts,
+          }
+          if (stillCurrent()) setPhase('Сохраняем модель в библиотеке…')
+          try {
+            const data = await api.request('/api/models', { method: 'POST', body: payload, signal })
+            if (aliveRef.current && data?.model) onUploaded?.(data.model)
+            if (stillCurrent()) onClose?.()
+            return
+          } catch (err) {
+            if (isAbortError(err) || signal.aborted) throw err
+            const code = err?.data?.error || err?.error
+            if (code === 'upload_not_found') {
+              // Ключи прямой загрузки истекли по TTL — сбрасываем и один раз грузим файлы заново
+              directKeysRef.current.clear()
+              if (!retriedAfterExpired) {
+                retriedAfterExpired = true
+                if (stillCurrent()) setNotice('Временная загрузка устарела — загружаем файлы заново…')
+                continue
+              }
+            }
+            throw err
+          }
         }
       } else {
         if (stillCurrent()) setPhase('Кодируем файлы…')
+        let completedBytes = 0
         const partsPayload = []
         for (const part of selectedParts) {
           if (!stillCurrent()) return
+          const fileSize = part.file?.size || 0
+          setProgress({
+            loaded: completedBytes,
+            total: totalBytes,
+            percent: percentOf(completedBytes),
+            fileName: part.fileName,
+            fileLoaded: 0,
+            fileTotal: fileSize,
+            filePercent: 0,
+          })
+          const dataBase64 = await fileToBase64(part.file, { signal })
+          completedBytes += fileSize
+          if (!stillCurrent()) return
+          setProgress({
+            loaded: Math.min(totalBytes, completedBytes),
+            total: totalBytes,
+            percent: percentOf(completedBytes),
+            fileName: part.fileName,
+            fileLoaded: fileSize,
+            fileTotal: fileSize,
+            filePercent: 100,
+          })
           partsPayload.push({
             name: part.name,
             fileName: part.fileName,
-            dataBase64: await fileToBase64(part.file),
+            dataBase64,
             stats: part.stats,
             meshCheck: part.meshCheck,
           })
         }
         if (!stillCurrent()) return
-        payload = {
-          name: selected.name,
+        setPhase('Кодируем сборку…')
+        const mainSize = selected.file?.size || 0
+        setProgress({
+          loaded: completedBytes,
+          total: totalBytes,
+          percent: percentOf(completedBytes),
           fileName: selected.fileName,
-          dataBase64: await fileToBase64(selected.file),
+          fileLoaded: 0,
+          fileTotal: mainSize,
+          filePercent: 0,
+        })
+        const dataBase64 = await fileToBase64(selected.file, { signal })
+        completedBytes += mainSize
+        if (!stillCurrent()) return
+        setProgress({
+          loaded: Math.min(totalBytes, completedBytes),
+          total: totalBytes,
+          percent: percentOf(completedBytes),
+          fileName: selected.fileName,
+          fileLoaded: mainSize,
+          fileTotal: mainSize,
+          filePercent: 100,
+        })
+        const payload = {
+          name: cleanName,
+          fileName: selected.fileName,
+          dataBase64,
           thumbnail: selected.thumbnail,
           stats: selected.stats,
           meshCheck: selected.meshCheck,
           parts: partsPayload,
         }
+        if (stillCurrent()) setPhase('Сохраняем модель в библиотеке…')
+        const data = await api.request('/api/models', { method: 'POST', body: payload, signal })
+        if (aliveRef.current && data?.model) onUploaded?.(data.model)
+        if (stillCurrent()) onClose?.()
       }
-      if (!stillCurrent()) return
-      const data = await api.uploadModel(payload)
-      if (aliveRef.current && data?.model) onUploaded?.(data.model)
-      if (stillCurrent()) onClose?.()
     } catch (err) {
-      if (stillCurrent()) setError(describeRequestError(err, 'Не удалось загрузить модель'))
+      if (!stillCurrent()) return
+      if (isAbortError(err) || signal.aborted) {
+        setNotice('Загрузка отменена — можно повторить')
+      } else {
+        setNotice('')
+        setError(describeRequestError(err, 'Не удалось загрузить модель'))
+      }
     } finally {
+      if (abortRef.current === controller) abortRef.current = null
       if (seq === uploadSeqRef.current) {
         uploadLockRef.current = false
         if (aliveRef.current && openRef.current) {
           setBusy(false)
           setPhase('')
+          setProgress(null)
         }
       }
     }
+  }
+
+  const resetPicked = () => {
+    if (busy || partsBusy) return
+    directKeysRef.current.clear()
+    setPrepared(null)
+    setParts([])
+    setError('')
+    setNotice('')
+    setProgress(null)
   }
 
   const smoothingNote = (
@@ -294,34 +662,71 @@ export default function UploadModal({ open, onClose, onUploaded }) {
   return (
     <Modal
       open={open}
-      onClose={busy ? undefined : onClose}
+      onClose={busy || partsBusy ? undefined : onClose}
       title="Новая модель"
       subtitle="Сборка и детали в STL: файл до 150 МБ, суммарно до 200 МБ"
       width="max-w-2xl"
+      busy={busy || partsBusy}
       footer={
         <div className="flex gap-2">
           <button
             type="button"
             onClick={upload}
-            disabled={!prepared || busy || partsBusy || directUpload === null}
-            className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center justify-center gap-2"
+            disabled={!prepared || busy || partsBusy || directUpload === null || overQuota}
+            className="flex-1 min-w-0 h-11 px-3 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center justify-center gap-2"
           >
-            {busy && <Spinner className="w-4 h-4" />}
-            {busy ? phase || 'Загрузка…' : `Добавить в библиотеку${parts.length ? ` · ${parts.length} дет.` : ''}`}
+            {busy && <Spinner className="w-4 h-4 shrink-0" />}
+            <span className="truncate">
+              {busy ? phase || 'Загрузка…' : `Добавить в библиотеку${parts.length ? ` · ${parts.length} дет.` : ''}`}
+            </span>
           </button>
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={busy}
-            className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
-          >
-            Отмена
-          </button>
+          {busy || partsBusy ? (
+            <button
+              type="button"
+              onClick={cancelActive}
+              className="h-11 px-4 rounded-lg border border-danger/40 text-danger text-sm hover:bg-danger/10 transition shrink-0 inline-flex items-center justify-center"
+            >
+              Отменить загрузку
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onClose}
+              className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition shrink-0"
+            >
+              Отмена
+            </button>
+          )}
         </div>
       }
     >
       <div className="space-y-4">
         {smoothingNote}
+
+        {quota && (
+          <div className="rounded-xl border border-border bg-bg/50 px-3.5 py-2.5 text-[11px] text-muted leading-relaxed">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+              {quota.maxBytes != null && quota.usedBytes != null ? (
+                <span>
+                  Свободно в хранилище:{' '}
+                  <span className="font-semibold text-silver">{formatBytes(freeBytes)}</span>{' '}
+                  из {formatBytes(quota.maxBytes)}
+                </span>
+              ) : (
+                <span>Лимиты хранилища</span>
+              )}
+              {quota.maxModels != null && (
+                <span>Модели: {quota.activeCount} / {quota.maxModels}</span>
+              )}
+            </div>
+            {prepared && selectedBytes > 0 && (
+              <div className={overQuota ? 'mt-1 text-danger' : 'mt-1'}>
+                Выбрано файлов на {formatBytes(selectedBytes)}
+                {overQuota ? ' — не помещается в оставшееся место. Уберите детали или освободите место в библиотеке.' : ''}
+              </div>
+            )}
+          </div>
+        )}
 
         {configError && (
           <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger/10 px-3.5 py-2.5 text-xs text-danger leading-relaxed">
@@ -334,6 +739,35 @@ export default function UploadModal({ open, onClose, onUploaded }) {
             >
               Повторить
             </button>
+          </div>
+        )}
+
+        {busy && progress && (
+          <div className="rounded-xl border border-border bg-bg/60 px-3.5 py-3 space-y-2" aria-live="polite">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
+              <span className="min-w-0 truncate">
+                {progress.fileName ? `Файл: ${progress.fileName}` : phase || 'Загрузка…'}
+              </span>
+              <span className="shrink-0 text-silver font-semibold">{progress.percent}%</span>
+            </div>
+            <div
+              className="h-2 rounded-full bg-panelLight overflow-hidden"
+              role="progressbar"
+              aria-label="Общий прогресс загрузки"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={progress.percent}
+            >
+              <div className="h-full bg-silver transition-[width] duration-200" style={{ width: `${progress.percent}%` }} />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] text-muted">
+              <span>Всего: {formatBytes(progress.loaded)} из {formatBytes(progress.total)}</span>
+              {progress.fileName && (
+                <span className="min-w-0 truncate">
+                  Текущий файл: {progress.filePercent}% · {formatBytes(progress.fileLoaded)} из {formatBytes(progress.fileTotal)}
+                </span>
+              )}
+            </div>
           </div>
         )}
 
@@ -352,7 +786,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
             onDrop={(event) => {
               event.preventDefault()
               setDragging(false)
-              if (!busy) pickAssembly(event.dataTransfer.files?.[0])
+              if (!busy) pickInitial(event.dataTransfer.files)
             }}
             onClick={() => { if (!busy) mainInputRef.current?.click() }}
             onKeyDown={(event) => {
@@ -367,21 +801,24 @@ export default function UploadModal({ open, onClose, onUploaded }) {
             <div className="w-12 h-12 rounded-full bg-panelLight border border-border flex items-center justify-center text-silver">
               {busy ? <Spinner /> : <UploadIcon className="w-5 h-5" />}
             </div>
-            <div className="text-center">
+            <div className="text-center px-3">
               <div className="text-sm font-semibold text-text">
                 {busy ? phase : 'Перетащите STL сборки или нажмите'}
               </div>
-              <div className="text-xs text-muted mt-1">Потом можно добавить отдельные детали</div>
+              <div className="text-xs text-muted mt-1">
+                Можно выбрать несколько файлов: первый станет сборкой, остальные — деталями
+              </div>
             </div>
             <input
               ref={mainInputRef}
               type="file"
               accept=".stl"
+              multiple
               className="hidden"
               onChange={(event) => {
-                const file = event.target.files?.[0]
+                const files = Array.from(event.target.files || [])
                 event.target.value = ''
-                pickAssembly(file)
+                pickInitial(files)
               }}
             />
           </div>
@@ -422,7 +859,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
               </div>
               <button
                 type="button"
-                onClick={() => { setPrepared(null); setParts([]); setError('') }}
+                onClick={resetPicked}
                 disabled={busy || partsBusy}
                 className="min-h-11 desktop:min-h-6 inline-flex items-center text-xs desktop:text-[11px] text-muted hover:text-silver underline underline-offset-2 transition-colors disabled:opacity-40"
               >
@@ -438,7 +875,7 @@ export default function UploadModal({ open, onClose, onUploaded }) {
               <div>
                 <div className="text-xs font-semibold text-text">Детали</div>
                 <div className="text-[11px] text-muted mt-0.5">
-                  Необязательно. Наверху просмотра появятся кнопки «Сборка», 1, 2, 3…
+                  Необязательно. Наверху просмотра появятся кнопки «Сборка», 1, 2, 3… Название и порядок можно изменить.
                 </div>
               </div>
               <button
@@ -472,27 +909,57 @@ export default function UploadModal({ open, onClose, onUploaded }) {
             ) : (
               <div className="mt-3 space-y-2">
                 {parts.map((part, index) => (
-                  <div key={`${part.fileName}-${index}`} className="flex items-center gap-3 bg-bg border border-border rounded-lg px-3 py-2">
+                  <div key={`${part.fileName}-${index}`} className="flex items-center gap-2 bg-bg border border-border rounded-lg px-2.5 py-2">
                     <span className="w-6 h-6 rounded-md bg-panelLight border border-border text-[11px] font-bold text-silver flex items-center justify-center shrink-0">
                       {index + 1}
                     </span>
                     <div className="min-w-0 flex-1">
-                      <div className="text-xs text-text truncate">{part.name}</div>
-                      <div className="text-[10px] text-muted">
-                        {part.stats.volume.toFixed(0)} мм³ · {part.stats.polygons.toLocaleString('ru-RU')} полигонов
+                      <input
+                        value={part.name}
+                        onChange={(event) => updatePartName(index, event.target.value)}
+                        disabled={busy || partsBusy}
+                        maxLength={80}
+                        placeholder={`Деталь ${index + 1}`}
+                        aria-label={`Название детали ${index + 1}`}
+                        className="w-full h-11 desktop:h-9 bg-panel border border-border rounded-lg px-2.5 text-base desktop:text-xs text-text placeholder:text-muted/50 outline-none focus:border-silver/60 transition disabled:opacity-50"
+                      />
+                      <div className="text-[10px] text-muted mt-1 truncate" title={part.fileName}>
+                        {part.fileName} · {part.stats.volume.toFixed(0)} мм³ · {part.stats.polygons.toLocaleString('ru-RU')} полигонов
                         {!part.meshCheck.isWatertight && <span className="text-danger"> · {part.meshCheck.openEdges} дыр</span>}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setParts((current) => current.filter((_, i) => i !== index))}
-                      disabled={busy || partsBusy}
-                      className="w-11 h-11 desktop:w-8 desktop:h-8 rounded-lg text-muted hover:text-danger hover:bg-danger/10 transition flex items-center justify-center shrink-0 disabled:opacity-40"
-                      title="Убрать деталь"
-                      aria-label="Убрать деталь"
-                    >
-                      <TrashIcon className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => movePart(index, -1)}
+                        disabled={busy || partsBusy || index === 0}
+                        className="w-11 h-11 rounded-lg text-muted hover:text-silver hover:bg-panelLight transition flex items-center justify-center shrink-0 disabled:opacity-30 disabled:hover:bg-transparent"
+                        title="Поднять деталь выше"
+                        aria-label={`Поднять деталь ${index + 1} выше`}
+                      >
+                        <ChevronDownIcon className="w-4 h-4 rotate-180" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => movePart(index, 1)}
+                        disabled={busy || partsBusy || index === parts.length - 1}
+                        className="w-11 h-11 rounded-lg text-muted hover:text-silver hover:bg-panelLight transition flex items-center justify-center shrink-0 disabled:opacity-30 disabled:hover:bg-transparent"
+                        title="Опустить деталь ниже"
+                        aria-label={`Опустить деталь ${index + 1} ниже`}
+                      >
+                        <ChevronDownIcon className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removePart(index)}
+                        disabled={busy || partsBusy}
+                        className="w-11 h-11 rounded-lg text-muted hover:text-danger hover:bg-danger/10 transition flex items-center justify-center shrink-0 disabled:opacity-40"
+                        title="Убрать деталь"
+                        aria-label={`Убрать деталь ${index + 1}`}
+                      >
+                        <TrashIcon className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -500,8 +967,16 @@ export default function UploadModal({ open, onClose, onUploaded }) {
           </div>
         )}
 
+        {notice && (
+          <div role="status" className="text-xs text-amber-200 bg-amber-400/10 border border-amber-400/25 rounded-lg px-3 py-2">
+            {notice}
+          </div>
+        )}
+
         {error && (
-          <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">{error}</div>
+          <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">
+            {error}
+          </div>
         )}
       </div>
     </Modal>

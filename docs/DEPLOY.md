@@ -1,36 +1,74 @@
 # Деплой
 
-## Прод: Northflank Sandbox (с 20.12.2026)
+## Прод: HB.BY (jewelcast.by)
 
-- **URL:** https://p01--jewelcast-web--7gtw4fb4c5f8.code.run
-- **Клиентская ссылка:** https://p01--jewelcast-web--7gtw4fb4c5f8.code.run/#/v/demo-link
-- **Хостинг:** Northflank, проект `default`, сервис `jewelcast-web` (Dockerfile из репозитория, ветка `main`, регион Europe — West / London, план Free Sandbox: `nf-compute-20` 0.2 vCPU / 512 МБ, всегда включён, без сна)
-- **База:** Northflank addon `jewelcast-db` (PostgreSQL 17, 6 ГБ NVMe, приватная сеть, `DATABASE_URL` в переменных сервиса). Настроен недельный snapshot-бэкап (Sun 00:00 UTC, хранение 120 дней).
-- **Файлы STL и портфолио:** Cloudflare R2, бакет `jewelcast-files`, прямая загрузка STL из браузера по presigned PUT; CORS разрешает `PUT` с домена приложения и `localhost:5173`; старые файлы из Postgres читаются как fallback. Изображения портфолио хранятся там же через общий файловый слой.
-- **Почта/Telegram:** почта временно в режиме заглушки (`EMAIL_ENABLED=false` в Northflank): ключ Resend («JewelCast 4», Sending access) и `EMAIL_FROM=JewelCast <onboarding@resend.dev>` сохранены, но письма не отправляются, а `/api/config` отдаёт `email.configured: false` — на странице входа показывается «сервис писем настраивается», восстановление пароля отвечает `503`. Пока почта выключена, новая регистрация при включённой по умолчанию `REGISTRATION_2FA_REQUIRED` тоже отвечает `503 email_not_configured`; для временного обхода (не рекомендуется) можно задать `REGISTRATION_2FA_REQUIRED=0`. На неделе: купить домен, добавить его в Resend → Domains (или настроить SMTP), подтвердить DNS-записи (MX, SPF, DKIM), заменить `EMAIL_FROM` на адрес домена и убрать `EMAIL_ENABLED=false`. Telegram-бот `@jewelcast_bot` привязан к `APP_URL`, вебхук устанавливается при старте. Секреты не хранятся в репозитории — только в Environment сервиса Northflank.
-- **Публичный репозиторий деплоя:** https://github.com/andteypotupchik-ne-bot/jewelcast-web-deploy (пуш в `main` автоматически пересобирает сервис в Northflank).
-- **Старый Render:** веб-сервис `jewelcast-web-deploy` переведён в **Suspended**, база Render Postgres оставлена как холодный резерв (не используется приложением). Резервная копия состояния на момент переезда: `backups/render-before-move/` (локально, gitignored) и `s3://jewelcast-files/backups/render-before-move/`.
+- **URL:** <https://jewelcast.by>
+- **Клиентская ссылка:** <https://jewelcast.by/v/demo-link> (канонический `/v/<token>`:
+  сервер отдаёт Open Graph-разметку и переадресует в `/#/v/<token>`)
+- **Портфолио:** <https://jewelcast.by/p/demo-designer> (OG-разметка + редирект в `/#/p/<demo-designer>`)
+- **Хостинг:** HB.BY (виртуальный хостинг, Node.js + FTP/ISPmanager). Продовое состояние и файлы
+  хранятся локально в каталоге приложения: `server/data/db.json` и `server/data/uploads/`
+  (`/api/health` отвечает `{"ok":true,"storage":"local","db":"local","files":"local"}`).
+  Postgres (`DATABASE_URL`) и S3/R2 (`S3_*`) поддерживаются опционально и включаются переменными окружения.
+- **Почта и Telegram:** настроены через переменные окружения хостинга (SMTP/Resend и бот
+  `@jewelcast_bot`); секреты в репозитории не хранятся. Проверить состояние можно в
+  `/#/admin` → «Обзор/Диагностика» и `/api/config`.
+- **Репозиторий деплоя:** `deploy` = <https://github.com/andteypotupchik-ne-bot/jewelcast-web-deploy>
+  (ветка `main`); пуш в `deploy` из рабочей ветки `render-deploy`.
+- **Старый Render:** веб-сервис `jewelcast-web-deploy` переведён в **Suspended**; резервная копия
+  состояния на момент переезда лежит локально в `backups/render-before-move/` (gitignored).
 
-### Бэкапы и восстановление на Northflank
+### Сборка и выкладка на HB.BY
 
-- Бэкап включает JSON-состояние (`state.json` для Postgres или `db.json` для локального режима), файлы из Postgres (`files/`) и/или S3 (`files/`, с префиксом `S3_KEY_PREFIX`, по умолчанию `uploads/`), изображения портфолио и `manifest.json` с размерами и SHA-256 состояния и каждого файла. В локальном режиме вместо `files/` используется `uploads/`.
-- Запуск бэкапа из Shell пода/задачи Northflank (в окружении уже есть `DATABASE_URL` и `S3_*`):
-  ```bash
-  npm run backup -- --s3
-  ```
-  Локальная папка по умолчанию — `backups/jewelcast-<UTC-время>`, а выгрузка в S3 идёт в **уникальный** префикс `s3://<S3_BUCKET>/<BACKUP_S3_PREFIX><ГГГГММДД-ЧЧММССммм>/` (по умолчанию `backups/…`). Каждый запуск создаёт новую папку/префикс и не перезаписывает предыдущие бэкапы. Для отдельного локального имени используйте `--out backups/jewelcast-<timestamp>`.
-- Postgres приватный (недоступен из интернета), поэтому восстанавливать нужно из Shell/одноразовой job в сети Northflank **при остановленном приложении**:
-  1. Остановите/приостановите сервис `jewelcast-web` (или убедитесь, что под не запущен), чтобы старый процесс не сохранил своё состояние поверх восстановленного. Если нельзя гарантировать чистую остановку без сохранения, перед остановкой задайте в Environment `SKIP_SHUTDOWN_SAVE=1` и перезапустите/остановите сервис — при SIGTERM он не запишет состояние в БД.
-  2. В Shell/задаче с теми же `DATABASE_URL` и `S3_*` выполните восстановление (скрипт проверит размеры и SHA-256 по `manifest.json`, обновит `jewelcast_state` в транзакции и вернёт S3-файлы в бакет):
-     ```bash
-     node scripts/restore-db.mjs --from-s3 backups/<timestamp>/ --yes
-     ```
-     Для локальной копии бэкапа: `node scripts/restore-db.mjs backups/jewelcast-<timestamp> --yes`.
-     Если S3 временно не настроен в окружении восстановления, файлы из S3-записей manifest вернутся в `jewelcast_files` как fallback.
-  3. Запустите сервис, проверьте `/api/health` (`db: ok`, `files: s3`), `/api/config`, демо-ссылку и вход. Удалите `SKIP_SHUTDOWN_SAVE`, если задавали его.
-- **Отдельный бакет и права.** Для продакшена желательно хранить бэкапы отдельно от рабочих файлов: используйте отдельный бакет/аккаунт (или как минимум отдельный префикс `backups/`), отдельные ключи и жизненный цикл/retention. Скрипт `--s3` читает файлы из `S3_BUCKET` и пишет бэкап в тот же бакет под `BACKUP_S3_PREFIX`; чтобы получить отдельный бакет бэкапов, настройте репликацию/копирование префикса `backups/` в него отдельной задачей с бэкап-ключами. Ключи приложения не должны иметь прав на бэкап-бакет (и наоборот), бакет не должен быть публичным; включите шифрование и проверяйте восстановление.
-- **Health и БД.** `GET /api/health` возвращает `503` с `{ ok: false, storage: "degraded", db: "error" }`, если `DATABASE_URL` задан, но Postgres ещё не готов или ping не проходит (ping кэшируется на 5 секунд). При старте с недоступной БД сервер делает несколько повторов и завершается с ошибкой, чтобы не работать с пустой/устаревшей базой. На Render `healthCheckPath: /api/health` и Docker `HEALTHCHECK` учитывают этот статус.
-- `backup.yml` в GitHub Actions полезен для внешнего (публичного) Postgres: он требует секреты `DATABASE_URL`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` и кладёт бэкап в уникальный префикс `s3://<bucket>/backups/<timestamp>/` (артефакты в репозиторий не пишутся). Для текущей приватной базы Northflank используйте встроенный Backup schedule и/или `npm run backup -- --s3` из shell.
+1. Локально: `npm ci`, `npm test`, `npm run lint`, `npm run build`.
+2. Выложить на хостинг изменённые `server/*.js`, новые/изменённые `scripts/*.mjs` и **весь**
+   `dist/`: `dist/index.html`, `dist/assets/*` (ленивые чанки Vite), `manifest.webmanifest`,
+   `sw.js`, иконки, `og-cover.png`, `logo-mark.*`, шрифты, `robots.txt`. Нельзя оставлять
+   старый `index.html` без новых файлов в `dist/assets/` — приложение не найдёт чанки.
+3. Перезапустить Node-процесс приложения. При перезаписи файлов на работающем сервере
+   загружать их в отдельный каталог и переименовывать (FTP `rename`), затем перезапускать
+   процесс; cron-задачу ежедневного бэкапа (`backup-daily`) не трогать.
+4. Проверить: `GET /api/health` (`200 ok`), `/v/demo-link` (OG + редирект + 3D), `/p/demo-designer`
+   (OG + редирект), `/manifest.webmanifest`, `/sw.js`, файл из `dist/assets/`, вход в кабинет,
+   библиотеку, рабочее место модели и `/#/admin`.
+
+### Бэкапы, восстановление и обслуживание
+
+- Бэкап включает JSON-состояние (`state.json` для Postgres или `db.json` для локального режима),
+  файлы из Postgres (`files/`) и/или S3 (`files/`, с префиксом `S3_KEY_PREFIX`, по умолчанию
+  `uploads/`), изображения портфолио и `manifest.json` с размерами и SHA-256 состояния и
+  каждого файла. В локальном режиме вместо `files/` используется `uploads/`.
+- Запуск: `npm run backup` (локальная папка `backups/jewelcast-<UTC-время>`) или
+  `npm run backup -- --s3`. При `--s3` бэкап пишется в уникальный префикс
+  `s3://<бакет>/<BACKUP_S3_PREFIX><ГГГГММДД-ЧЧММССммм>/` (по умолчанию `backups/…`); для
+  отдельного бакета/ключей бэкапов используйте `BACKUP_S3_BUCKET`, `BACKUP_S3_ENDPOINT`,
+  `BACKUP_S3_REGION`, `BACKUP_S3_ACCESS_KEY_ID`, `BACKUP_S3_SECRET_ACCESS_KEY`,
+  `BACKUP_S3_FORCE_PATH_STYLE` (имеют приоритет над `S3_*`).
+- **Проверка:** `node scripts/verify-backup.mjs backups/jewelcast-<timestamp>` (или
+  `--from-s3 backups/<timestamp>/`, `--json`) проверяет manifest, размеры, SHA-256 и наличие
+  всех файлов, на которые ссылается состояние.
+- **Восстановление:** `npm run restore -- backups/jewelcast-<timestamp> --dry-run` — проверка без
+  изменений; без `--dry-run` добавьте `--yes`. Из S3: `npm run restore -- --from-s3 backups/<имя>/ --yes`.
+  Перед восстановлением **остановите приложение** (или задайте `SKIP_SHUTDOWN_SAVE=1` перед
+  остановкой, если иначе нельзя), иначе работающий процесс перезапишет БД/состояние своим.
+- **Ротация:** `node scripts/prune-backups.mjs --keep 7` (dry-run по умолчанию; для удаления
+  добавьте `--delete`, при необходимости `--bucket <имя>`). Группы без `manifest.json` не трогаются;
+  если найденных бэкапов меньше `--keep`, скрипт отказывается что-либо удалять.
+- **Очистка сирот:** `node scripts/storage-cleanup.mjs` (dry-run по умолчанию; `--delete` —
+  удалить). Проверяет локальные `uploads/` (или `JEWELCAST_DATA_DIR/uploads`) и S3 по ссылкам
+  из состояния; файлы удалённых моделей сохраняются до истечения `DELETED_MODEL_RETENTION_DAYS`,
+  файлы бэкапов (`BACKUP_S3_PREFIX`) не затрагиваются.
+- **Health и БД.** `GET /api/health` возвращает `503` с `{ ok: false, storage: "degraded", db: "error" }`,
+  если `DATABASE_URL` задан, но Postgres ещё не готов или ping не проходит (ping кэшируется на
+  5 секунд). При старте с недоступной БД сервер делает несколько повторов и завершается с
+  ошибкой, чтобы не работать с пустой/устаревшей базой.
+- `backup.yml` в GitHub Actions полезен для внешнего Postgres: требует секреты `DATABASE_URL`,
+  `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` и кладёт бэкап в уникальный префикс
+  `s3://<bucket>/backups/<timestamp>/`. Для локального/приватного хостинга используйте cron
+  хостинга или ручной запуск по расписанию.
+- **Отдельный бакет и права.** Для продакшена желательно хранить бэкапы отдельно от рабочих
+  файлов (отдельный бакет/аккаунт или префикс `backups/`), с отдельными ключами; бакет не должен
+  быть публичным, включите шифрование и регулярно проверяйте восстановление.
 
 ## Render (legacy / резерв)
 
@@ -39,11 +77,11 @@
 `NODE_ENV=production`, `HOST=0.0.0.0`, `NODE_VERSION=22` и `TRUST_PROXY=1` (Render стоит
 за своим reverse-proxy, приложению нужен реальный IP клиента для rate limit и аудита).
 На Free-плане сервис засыпал после ~15 минут простоя, а бесплатный Postgres жил 30 дней
-без бэкапов — поэтому прод переехал на Northflank. Инструкции ниже по-прежнему актуальны
+без бэкапов — поэтому прод переехал на HB.BY (см. выше). Инструкции ниже по-прежнему актуальны
 для локального запуска и Render как запасной площадки.
 
 - инстанс засыпает после ~15 минут простоя; первый запрос после сна идёт до
-  ~50 секунд (на Northflank этой проблемы нет);
+  ~50 секунд (на HB.BY этой проблемы нет);
 - постоянное хранение вынесено в **Render Postgres** (`DATABASE_URL`):
   метаданные, комментарии, аналитика и STL-файлы переживают рестарты и редеплои;
 - бесплатная Render Postgres **живёт 30 дней** после создания и не имеет бэкапов.
@@ -59,10 +97,11 @@
 
 ## Как обновить
 
-Код деплоя лежит в ветке `main` репозитория `jewelcast-web-deploy`.
-Пуш в `main` автоматически пересобирает сервис в Northflank (Dockerfile). Для старого
-Render-сервиса при необходимости: дашборд Render: сервис → **Manual Deploy** →
-**Deploy latest commit**.
+Код деплоя лежит в ветке `main` репозитория `jewelcast-web-deploy` (remote `deploy`).
+Пуш в `main` обновляет deploy-репозиторий; на HB.BY код и статику выкладывают вручную
+через FTP/ISPmanager по шагам из раздела «Сборка и выкладка на HB.BY» выше. Для Render
+(legacy) — дашборд Render: сервис → **Manual Deploy** → **Deploy latest commit**.
+Не забудьте выложить весь `dist/` вместе с `dist/assets/`.
 
 Основной репозиторий `fhrest/jewelcast-web` не затрагивается: деплой-копия
 опубликована отдельно, чтобы не ломать текущий Netlify-сайт.
@@ -75,16 +114,16 @@ Render-сервиса при необходимости: дашборд Render: 
 **Основное и прокси**
 
 - `NODE_ENV=production` — включает production-like эвристики (2FA по умолчанию, demo readonly, Secure-cookie, HSTS, CSP по хешам `dist/index.html`; без `APP_URL` в production ссылки не строятся). Dockerfile и `docker-compose.yml` уже задают его; для Render он прописан в `render.yaml`.
-- `HOST=0.0.0.0`, `PORT` (на Northflank/Render обычно задаёт платформа; локально `3001`).
+- `HOST=0.0.0.0`, `PORT` (на хостинге/платформе обычно задаётся окружением; локально `3001`).
 - `APP_URL` — **обязателен в production**: публичный https-URL приложения без завершающего `/`. Из него строятся ссылки в письмах (подтверждение, сброс пароля, 2FA), ссылки/подсказки Telegram и `setWebhook`. Без `APP_URL` в production ссылки не строятся (на Render как fallback используется `RENDER_EXTERNAL_URL`).
 - `SUPPORT_EMAIL` — контактный email на страницах политики/условий и Reply-To для писем.
-- `TRUST_PROXY` — доверие `X-Forwarded-For`: `1/true/yes/on` или `0/false/no/off`. Если пусто — авто: `1` в production-like окружении при заданном `RENDER`/`RENDER_EXTERNAL_URL` или `HOST` равном `127.0.0.1`/`localhost`/`::1`, иначе `0`. За одним reverse-proxy (Northflank, Render, nginx) ставьте `1`; при прямом доступе к порту (docker-compose) — `0`, иначе клиент может подделать IP в rate limit.
+- `TRUST_PROXY` — доверие `X-Forwarded-For`: `1/true/yes/on` или `0/false/no/off`. Если пусто — авто: `1` в production-like окружении при заданном `RENDER`/`RENDER_EXTERNAL_URL` или `HOST` равном `127.0.0.1`/`localhost`/`::1`, иначе `0`. За одним reverse-proxy (HB.BY/ISPmanager, Render, nginx) при необходимости ставьте `1`; при прямом доступе к порту (docker-compose) — `0`, иначе клиент может подделать IP в rate limit.
 - `COOKIE_SECURE` — пусто = авто (`Secure`-cookie в production-like); `1` — включить принудительно; `0` — отключить (только локально/HTTP-туннель). В production-like также включает HSTS.
 - `DEMO_READONLY` — демо-аккаунт только для чтения; пусто = авто (включён в production-like), `0` — отключить.
 
 **База и файлы**
 
-- `DATABASE_URL` — строка подключения Postgres (Render/Northflank). Без неё — локальный JSON-файл.
+- `DATABASE_URL` — строка подключения Postgres (опционально; на HB.BY сейчас локальный JSON-режим). Без неё — локальный JSON-файл в `JEWELCAST_DATA_DIR`.
 - `DATABASE_SSL=true` — SSL для Postgres; `DATABASE_SSL_REJECT_UNAUTHORIZED=true` — проверка сертификата (по умолчанию включена; `false` — только при самоподписанном сертификате).
 - `JEWELCAST_DATA_DIR` — каталог локального JSON и кэша файлов (по умолчанию `server/data`).
 - `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_FORCE_PATH_STYLE`, `S3_KEY_PREFIX` — S3-совместимое хранилище для STL и изображений портфолио (Cloudflare R2, Timeweb S3, AWS S3, MinIO). Если заданы, новые файлы пишутся в S3, а браузер загружает STL напрямую по presigned PUT (`POST /api/uploads/presign`, до 150 МБ на файл, до 200 МБ на модель с деталями); старые файлы из Postgres/локального кэша читаются как fallback. На бакете нужен CORS: `AllowedOrigins: ["<ваш APP_URL>"]`, `AllowedMethods: ["PUT"]`, `AllowedHeaders: ["Content-Type"]`; CSP автоматически разрешает `connect-src` к origin из `S3_ENDPOINT`. Для presigned-загрузок подписываются `Content-Length` и `Content-Type`.
@@ -101,7 +140,9 @@ Render-сервиса при необходимости: дашборд Render: 
 - `TELEGRAM_WEBHOOK_URL` — явный URL вебхука; если не задан и есть `APP_URL` (или `RENDER_EXTERNAL_URL`), используется `<APP_URL>/api/telegram/webhook`.
 - `TELEGRAM_AUTO_WEBHOOK=false` — отключить автоматический `setWebhook` при старте.
 - `TELEGRAM_API_BASE` — базовый URL Bot API (по умолчанию `https://api.telegram.org`; меняют только для локального Bot API server/тестов).
-- `NOTIFY_WEBHOOK_URL` — необязательный внешний webhook для событий (`comment.created` и др.); `NOTIFY_WEBHOOK_SECRET` — необязательный секрет в заголовке `x-jewelcast-secret`.
+- `NOTIFY_WEBHOOK_URL` — необязательный внешний webhook для событий (`comment.created`, `no-edits`, `link.expiring`, `link.expired`); `NOTIFY_WEBHOOK_SECRET` — необязательный секрет в заголовке `x-jewelcast-secret`. Настройки по каналам и событиям — в профиле (`notifyPrefs`), журнал доставки — `GET /api/me/notify-log`.
+- `LINK_EXPIRY_REMINDER_HOURS` — за сколько часов до истечения ссылки напоминать владельцу (по умолчанию `24`).
+- `LINK_EXPIRY_CHECK_MIN` — как часто проверять ссылки фоновой задачей, минут (по умолчанию `15`; внутренние `LINK_EXPIRY_INITIAL_DELAY_SEC`/`LINK_EXPIRY_CHECK_SEC` — только для тестов/тонкой настройки).
 
 **Доступ и 2FA**
 
@@ -127,6 +168,7 @@ Render-сервиса при необходимости: дашборд Render: 
 - `MAX_CONCURRENT_MODEL_UPLOADS` — сколько тяжёлых загрузок модели/камней может идти одновременно во всём процессе (по умолчанию `1`; остальные получают `429 too_many_uploads`).
 - `SKIP_SHUTDOWN_SAVE=1` — временный флаг только для восстановления БД: не сохранять состояние при SIGTERM, чтобы старый под не перезаписал восстановленные данные; после restore удалите его.
 - `BACKUP_S3_PREFIX` — префикс для `npm run backup -- --s3` (по умолчанию `backups/`; каждый запуск добавляет уникальный timestamp).
+- `BACKUP_S3_BUCKET`, `BACKUP_S3_ENDPOINT`, `BACKUP_S3_REGION`, `BACKUP_S3_ACCESS_KEY_ID`, `BACKUP_S3_SECRET_ACCESS_KEY`, `BACKUP_S3_FORCE_PATH_STYLE` — отдельные бакет/ключи бэкапов (приоритет над `S3_*` в backup/restore/verify-backup/prune-backups; `storage-cleanup` читает `S3_*` для рабочих файлов).
 
 ### Бэкапы
 
@@ -134,21 +176,35 @@ Render-сервиса при необходимости: дашборд Render: 
 # с DATABASE_URL (Postgres) или без него (локальный server/data / JEWELCAST_DATA_DIR)
 npm run backup
 # то же с выгрузкой в S3/R2: локальная папка backups/jewelcast-<timestamp>,
-# объекты в s3://<S3_BUCKET>/backups/<timestamp>/
+# объекты в s3://<S3_BUCKET>/<BACKUP_S3_PREFIX><timestamp>/
 npm run backup -- --s3
 # свой локальный каталог (уникальное имя на каждый запуск)
 npm run backup -- --out backups/jewelcast-20261222-120000 --s3
-# восстановление локального бэкапа (перезаписывает текущие данные; приложение остановите)
+# проверка бэкапа (размеры, SHA-256, manifest, наличие файлов из состояния)
+node scripts/verify-backup.mjs backups/jewelcast-20261222-120000
+node scripts/verify-backup.mjs --from-s3 backups/20261222-120000123/
+# восстановление локального бэкапа: сначала dry-run, затем с подтверждением
+npm run restore -- backups/jewelcast-20261222-120000 --dry-run
 npm run restore -- backups/jewelcast-20261222-120000 --yes
-# восстановление из S3/R2 (S3_* должны быть заданы; приложение должно быть остановлено)
+# восстановление из S3/R2 (S3_*/BACKUP_S3_* должны быть заданы; приложение остановлено)
 npm run restore -- --from-s3 backups/20261222-120000123/ --yes
+# ротация старых S3-бэкапов (dry-run по умолчанию; удаление — --delete)
+node scripts/prune-backups.mjs --keep 7
+node scripts/prune-backups.mjs --keep 7 --delete
+# очистка файлов-сирот в локальном uploads и S3 (dry-run по умолчанию)
+node scripts/storage-cleanup.mjs
+node scripts/storage-cleanup.mjs --delete
 ```
 
 Перед восстановлением **остановите приложение** (или задайте `SKIP_SHUTDOWN_SAVE=1` перед
 остановкой, если иначе нельзя), иначе работающий процесс может перезаписать БД своим
-состоянием. `restore-db.mjs` проверяет размеры и SHA-256 из `manifest.json` (и `--yes`);
-для локального режима `db.json` пишется атомарно. В `manifest.json` (format 2) есть
-`sha256` для `state.json`/`db.json` и для каждого файла, а S3-бэкап каждого запуска
+состоянием. `restore-db.mjs` проверяет размеры и SHA-256 из `manifest.json` (и `--yes`,
+`--dry-run` — без изменений); для локального режима `db.json` пишется атомарно.
+`verify-backup.mjs` дополнительно сверяет, что все файлы из состояния присутствуют в
+manifest; `prune-backups.mjs` удаляет только целые группы с `manifest.json` и отказывается
+работать, если бэкапов меньше `--keep`; `storage-cleanup.mjs` сохраняет файлы корзины до
+`DELETED_MODEL_RETENTION_DAYS` и не трогает префикс бэкапов. В `manifest.json` (format 2)
+есть `sha256` для `state.json`/`db.json` и для каждого файла, а S3-бэкап каждого запуска
 кладётся в уникальный timestamp-префикс, поэтому восстановление не затирает другие копии.
 Не храните бэкапы в публичном бакете и не давайте приложению лишних прав на бэкап-хранилище.
 

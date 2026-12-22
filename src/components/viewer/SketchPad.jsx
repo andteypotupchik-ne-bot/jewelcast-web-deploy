@@ -1,13 +1,36 @@
-import { memo, useEffect, useRef } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 
 const WIDTH = 640
 const HEIGHT = 360
 const UNAPPLIED = Symbol('sketch-unapplied')
+const HISTORY_LIMIT = 10
 
 function getDpr() {
   if (typeof window === 'undefined') return 1
   const value = Number(window.devicePixelRatio) || 1
   return Math.min(2, Math.max(1, value))
+}
+
+function paintSnapshot(canvas, dpr, value, isCurrent) {
+  if (!canvas) return () => {}
+  const ctx = canvas.getContext('2d')
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.fillStyle = '#f7f7f5'
+  ctx.fillRect(0, 0, WIDTH, HEIGHT)
+  if (!value) return () => {}
+  let cancelled = false
+  const image = new Image()
+  image.onload = () => {
+    if (cancelled || (isCurrent && !isCurrent())) return
+    ctx.drawImage(image, 0, 0, WIDTH, HEIGHT)
+  }
+  image.onerror = () => {}
+  image.src = value
+  return () => {
+    cancelled = true
+    image.onload = null
+    image.onerror = null
+  }
 }
 
 function SketchPad({ value, onChange, disabled = false }) {
@@ -16,33 +39,31 @@ function SketchPad({ value, onChange, disabled = false }) {
   const lastPoint = useRef(null)
   const pointerId = useRef(null)
   const appliedValue = useRef(UNAPPLIED)
+  const pastRef = useRef([])
+  const futureRef = useRef([])
+  const strokeStartRef = useRef(null)
+  const [canUndo, setCanUndo] = useState(false)
+  const [canRedo, setCanRedo] = useState(false)
   const dprRef = useRef(0)
   if (!dprRef.current) dprRef.current = getDpr()
   const dpr = dprRef.current
+
+  const syncHistoryFlags = () => {
+    setCanUndo(pastRef.current.length > 0)
+    setCanRedo(futureRef.current.length > 0)
+  }
 
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return undefined
     if (value === appliedValue.current) return undefined
     appliedValue.current = value
-    const ctx = canvas.getContext('2d')
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.fillStyle = '#f7f7f5'
-    ctx.fillRect(0, 0, WIDTH, HEIGHT)
-    if (!value) return undefined
-    let cancelled = false
-    const image = new Image()
-    image.onload = () => {
-      if (cancelled || appliedValue.current !== value) return
-      ctx.drawImage(image, 0, 0, WIDTH, HEIGHT)
-    }
-    image.onerror = () => {}
-    image.src = value
-    return () => {
-      cancelled = true
-      image.onload = null
-      image.onerror = null
-    }
+    pastRef.current = []
+    futureRef.current = []
+    strokeStartRef.current = null
+    setCanUndo(false)
+    setCanRedo(false)
+    return paintSnapshot(canvas, dpr, value, () => appliedValue.current === value)
   }, [value, dpr])
 
   const point = (event) => {
@@ -81,6 +102,7 @@ function SketchPad({ value, onChange, disabled = false }) {
     ctx.lineTo(x + 0.01, y)
     ctx.stroke()
     lastPoint.current = { x, y }
+    strokeStartRef.current = appliedValue.current === UNAPPLIED ? null : appliedValue.current
     drawing.current = true
     pointerId.current = event.pointerId
     try {
@@ -128,7 +150,42 @@ function SketchPad({ value, onChange, disabled = false }) {
     const canvas = canvasRef.current
     if (!canvas) return
     const next = canvas.toDataURL('image/jpeg', 0.86)
+    const previous = strokeStartRef.current
+    strokeStartRef.current = null
+    if (previous !== next) {
+      pastRef.current = [...pastRef.current, previous].slice(-HISTORY_LIMIT)
+      futureRef.current = []
+      syncHistoryFlags()
+    }
     appliedValue.current = next
+    onChange?.(next)
+  }
+
+  const undo = () => {
+    if (disabled || drawing.current) return
+    if (pastRef.current.length === 0) return
+    const current = appliedValue.current === UNAPPLIED ? null : appliedValue.current
+    const previous = pastRef.current[pastRef.current.length - 1]
+    pastRef.current = pastRef.current.slice(0, -1)
+    futureRef.current = [...futureRef.current, current].slice(-HISTORY_LIMIT)
+    appliedValue.current = previous
+    syncHistoryFlags()
+    const canvas = canvasRef.current
+    if (canvas) paintSnapshot(canvas, dpr, previous, () => appliedValue.current === previous)
+    onChange?.(previous)
+  }
+
+  const redo = () => {
+    if (disabled || drawing.current) return
+    if (futureRef.current.length === 0) return
+    const current = appliedValue.current === UNAPPLIED ? null : appliedValue.current
+    const next = futureRef.current[futureRef.current.length - 1]
+    futureRef.current = futureRef.current.slice(0, -1)
+    pastRef.current = [...pastRef.current, current].slice(-HISTORY_LIMIT)
+    appliedValue.current = next
+    syncHistoryFlags()
+    const canvas = canvasRef.current
+    if (canvas) paintSnapshot(canvas, dpr, next, () => appliedValue.current === next)
     onChange?.(next)
   }
 
@@ -146,21 +203,51 @@ function SketchPad({ value, onChange, disabled = false }) {
     drawing.current = false
     lastPoint.current = null
     pointerId.current = null
-    const ctx = canvas.getContext('2d')
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.fillStyle = '#f7f7f5'
-    ctx.fillRect(0, 0, WIDTH, HEIGHT)
+    paintSnapshot(canvas, dpr, null)
     appliedValue.current = null
+    strokeStartRef.current = null
+    pastRef.current = []
+    futureRef.current = []
+    syncHistoryFlags()
     onChange?.(null)
   }
 
+  const historyButton = 'min-h-11 px-2.5 -my-2 rounded-lg text-xs desktop:text-[11px] text-muted hover:text-silver hover:bg-panelLight transition-colors disabled:opacity-40'
+
   return (
     <div>
-      <div className="flex items-center justify-between mb-1.5">
+      <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
         <span className="text-xs desktop:text-[11px] uppercase tracking-wider text-muted">Рисунок (необязательно)</span>
-        <button type="button" onClick={clear} disabled={disabled} className="min-h-11 px-3 -my-2 rounded-lg text-xs desktop:text-[11px] text-muted hover:text-silver hover:bg-panelLight transition-colors disabled:opacity-40">
-          Очистить
-        </button>
+        <div className="flex items-center gap-0.5 flex-wrap">
+          <button
+            type="button"
+            onClick={undo}
+            disabled={disabled || !canUndo}
+            aria-label="Отменить последний штрих"
+            title="Отменить"
+            className={historyButton}
+          >
+            Отменить
+          </button>
+          <button
+            type="button"
+            onClick={redo}
+            disabled={disabled || !canRedo}
+            aria-label="Вернуть отменённый штрих"
+            title="Вернуть"
+            className={historyButton}
+          >
+            Вернуть
+          </button>
+          <button
+            type="button"
+            onClick={clear}
+            disabled={disabled}
+            className={`${historyButton} px-3`}
+          >
+            Очистить
+          </button>
+        </div>
       </div>
       <canvas
         ref={canvasRef}

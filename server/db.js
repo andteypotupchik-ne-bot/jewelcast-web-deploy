@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { isPgReady, loadState, saveState } from './pg.js'
 import { sanitizeImageDataUrl, sanitizeHttpUrl } from './validation.js'
@@ -11,7 +12,7 @@ export const DATA_DIR = process.env.JEWELCAST_DATA_DIR
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads')
 const DB_FILE = path.join(DATA_DIR, 'db.json')
 
-const EMPTY_DB = { users: [], sessions: {}, models: [], auditLog: [], pendingUploads: {}, securityMigration: {} }
+const EMPTY_DB = { users: [], sessions: {}, models: [], auditLog: [], pendingUploads: {}, securityMigration: {}, notifyLog: [] }
 
 function ensureDirs() {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true })
@@ -29,6 +30,7 @@ function load() {
       auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : [],
       pendingUploads: parsed.pendingUploads && typeof parsed.pendingUploads === 'object' ? parsed.pendingUploads : {},
       securityMigration: parsed.securityMigration && typeof parsed.securityMigration === 'object' ? parsed.securityMigration : {},
+      notifyLog: Array.isArray(parsed.notifyLog) ? parsed.notifyLog : [],
     }
   } catch (error) {
     console.error('Не удалось прочитать базу, создаю новую:', error.message)
@@ -43,6 +45,191 @@ function load() {
 
 export const db = load()
 
+export const NOTIFY_PREF_SCHEMA = {
+  email: ['comments', 'noEdits', 'linkExpiry'],
+  telegram: ['comments', 'noEdits', 'linkExpiry'],
+  webhook: ['comments', 'noEdits', 'linkExpiry'],
+}
+
+export function defaultNotifyPrefs() {
+  return {
+    email: { comments: true, noEdits: true, linkExpiry: true },
+    telegram: { comments: true, noEdits: true, linkExpiry: true },
+    webhook: { comments: true, noEdits: true, linkExpiry: true },
+  }
+}
+
+export function normalizeNotifyPrefs(value) {
+  const out = defaultNotifyPrefs()
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const [channel, keys] of Object.entries(NOTIFY_PREF_SCHEMA)) {
+      const src = value[channel]
+      if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+      for (const key of keys) {
+        if (typeof src[key] === 'boolean') out[channel][key] = src[key]
+      }
+    }
+  }
+  return out
+}
+
+export const METRIC_EVENT_KEY = {
+  view: 'views',
+  'download-model': 'downloadsModel',
+  'download-card': 'downloadsCard',
+  comment: 'comments',
+  measure: 'measures',
+  delete: 'deletes',
+  'no-edits': 'noEdits',
+}
+
+export function emptyModelMetrics() {
+  return { views: 0, downloadsModel: 0, downloadsCard: 0, comments: 0, measures: 0, deletes: 0, noEdits: 0 }
+}
+
+export function metricsFromEvents(events) {
+  const metrics = emptyModelMetrics()
+  for (const event of Array.isArray(events) ? events : []) {
+    const key = METRIC_EVENT_KEY[event?.type]
+    if (key) metrics[key] += 1
+  }
+  return metrics
+}
+
+function portfolioWorkSortValue(work) {
+  const order = Number(work?.order)
+  if (Number.isFinite(order)) return order
+  const time = new Date(work?.createdAt || 0).getTime()
+  return Number.isFinite(time) ? time : 0
+}
+
+function sortPortfolioWorks(works) {
+  return (Array.isArray(works) ? works : []).slice().sort((a, b) => (
+    portfolioWorkSortValue(b) - portfolioWorkSortValue(a)
+    || (new Date(b?.createdAt || 0).getTime() || 0) - (new Date(a?.createdAt || 0).getTime() || 0)
+  ))
+}
+
+export function migrateDbDefaults() {
+  let changed = false
+  if (!Array.isArray(db.users)) db.users = []
+  if (!Array.isArray(db.models)) db.models = []
+  if (!Array.isArray(db.notifyLog)) { db.notifyLog = []; changed = true }
+  for (const user of db.users) {
+    if (!user || typeof user !== 'object') continue
+    const normalized = normalizeNotifyPrefs(user.notifyPrefs)
+    if (user.notifyEmail === false && !(user.notifyPrefs && user.notifyPrefs.email && typeof user.notifyPrefs.email.comments === 'boolean')) {
+      normalized.email.comments = false
+    }
+    if (JSON.stringify(user.notifyPrefs) !== JSON.stringify(normalized)) {
+      user.notifyPrefs = normalized
+      changed = true
+    }
+    if (!Array.isArray(user.securityLog)) {
+      user.securityLog = []
+      changed = true
+    }
+    if (!Array.isArray(user.portfolioWorks)) {
+      user.portfolioWorks = []
+      changed = true
+    } else {
+      const works = user.portfolioWorks.filter((work) => work && typeof work === 'object')
+      if (works.length !== user.portfolioWorks.length) { user.portfolioWorks = works; changed = true }
+      const missing = works.filter((work) => typeof work.order !== 'number' || !Number.isFinite(work.order))
+      if (missing.length > 0) {
+        if (missing.length === works.length) {
+          // Сохраняем прежний порядок (новые сверху) при первом назначении order
+          const sorted = works.slice().sort((a, b) => (
+            (new Date(b?.createdAt || 0).getTime() || 0) - (new Date(a?.createdAt || 0).getTime() || 0)
+          ))
+          const total = sorted.length
+          sorted.forEach((work, index) => { work.order = (total - index) * 1000 })
+        } else {
+          let minOrder = Math.min(...works
+            .map((work) => Number(work.order))
+            .filter((value) => Number.isFinite(value)))
+          if (!Number.isFinite(minOrder)) minOrder = works.length * 1000
+          const total = works.length
+          works.slice()
+            .sort((a, b) => (new Date(b?.createdAt || 0).getTime() || 0) - (new Date(a?.createdAt || 0).getTime() || 0))
+            .forEach((work, index) => {
+              if (typeof work.order !== 'number' || !Number.isFinite(work.order)) {
+                minOrder -= 1000
+                work.order = Math.min(minOrder, (total - index) * 1000)
+              }
+            })
+        }
+        changed = true
+      }
+    }
+    const works = user.portfolioWorks
+    if (user.portfolioCoverWorkId !== null && user.portfolioCoverWorkId !== undefined) {
+      if (typeof user.portfolioCoverWorkId !== 'string' || !works.some((work) => work.id === user.portfolioCoverWorkId)) {
+        user.portfolioCoverWorkId = null
+        changed = true
+      }
+    } else if (user.portfolioCoverWorkId === undefined) {
+      user.portfolioCoverWorkId = null
+      changed = true
+    }
+  }
+  for (const model of db.models) {
+    if (!model || typeof model !== 'object') continue
+    if (!Array.isArray(model.tags)) {
+      model.tags = []
+      changed = true
+    }
+    if (model.metricsVersion !== 1 || !model.metrics || typeof model.metrics !== 'object') {
+      model.metrics = metricsFromEvents(model.events || [])
+      model.metricsVersion = 1
+      changed = true
+    }
+  }
+  if (changed) save()
+  return changed
+}
+
+function cleanLogText(value, maxLength = 200) {
+  let out = ''
+  for (const char of String(value ?? '')) {
+    const code = char.codePointAt(0)
+    if (code === 0 || code === 127 || (code > 0 && code < 32)) out += ' '
+    else out += char
+  }
+  return out.trim().slice(0, maxLength)
+}
+
+export function recordSecurityEvent(user, type, detail = '') {
+  if (!user || typeof user !== 'object') return null
+  if (!Array.isArray(user.securityLog)) user.securityLog = []
+  const entry = {
+    at: new Date().toISOString(),
+    type: String(type || 'event').slice(0, 40),
+    detail: cleanLogText(detail, 200),
+  }
+  user.securityLog.push(entry)
+  if (user.securityLog.length > 50) user.securityLog.splice(0, user.securityLog.length - 50)
+  return entry
+}
+
+export function logNotify({ userId = null, modelId = null, channel = '', event = '', status = '', detail = '' } = {}) {
+  if (!Array.isArray(db.notifyLog)) db.notifyLog = []
+  const entry = {
+    id: crypto.randomUUID(),
+    at: new Date().toISOString(),
+    userId: userId || null,
+    modelId: modelId || null,
+    channel: String(channel || '').slice(0, 20),
+    event: String(event || '').slice(0, 40),
+    status: String(status || '').slice(0, 20),
+    detail: cleanLogText(String(detail ?? '').replace(/\d{5,}:[A-Za-z0-9_-]{10,}/g, '[redacted]'), 200),
+  }
+  db.notifyLog.push(entry)
+  if (db.notifyLog.length > 200) db.notifyLog.splice(0, db.notifyLog.length - 200)
+  saveSoon()
+  return entry
+}
+
 function applyState(state) {
   if (!state || typeof state !== 'object') return false
   db.users = Array.isArray(state.users) ? state.users : []
@@ -51,6 +238,7 @@ function applyState(state) {
   db.auditLog = Array.isArray(state.auditLog) ? state.auditLog : []
   db.pendingUploads = state.pendingUploads && typeof state.pendingUploads === 'object' ? state.pendingUploads : {}
   db.securityMigration = state.securityMigration && typeof state.securityMigration === 'object' ? state.securityMigration : {}
+  db.notifyLog = Array.isArray(state.notifyLog) ? state.notifyLog : []
   return true
 }
 
@@ -236,6 +424,11 @@ export function sanitizePortfolioLinks(value, legacyLink = '') {
 
 export function publicUser(user) {
   if (!user) return null
+  const works = Array.isArray(user.portfolioWorks) ? user.portfolioWorks : []
+  const coverWorkId = typeof user.portfolioCoverWorkId === 'string'
+    && works.some((work) => work?.id === user.portfolioCoverWorkId)
+    ? user.portfolioCoverWorkId
+    : null
   return {
     id: user.id,
     email: user.email,
@@ -244,15 +437,18 @@ export function publicUser(user) {
     portfolio: user.portfolio || '',
     portfolioLink: cleanPortfolioLink(user.portfolioLink),
     portfolioLinks: sanitizePortfolioLinks(user.portfolioLinks, user.portfolioLink),
-    portfolioWorks: (Array.isArray(user.portfolioWorks) ? user.portfolioWorks : []).map((work) => ({
+    portfolioWorks: sortPortfolioWorks(works).map((work) => ({
       id: work.id,
       title: String(work.title || '').slice(0, 80),
       description: String(work.description || '').slice(0, 400),
       imageUrl: `/api/portfolio/${user.id}/works/${work.id}/image`,
       width: Number.isFinite(Number(work.width)) ? Number(work.width) : null,
       height: Number.isFinite(Number(work.height)) ? Number(work.height) : null,
+      order: typeof work.order === 'number' && Number.isFinite(work.order) ? work.order : null,
       createdAt: work.createdAt || null,
     })),
+    portfolioCoverWorkId: coverWorkId,
+    notifyPrefs: normalizeNotifyPrefs(user.notifyPrefs),
     notifyEmail: user.notifyEmail !== false,
     createdAt: user.createdAt,
     emailVerified: Boolean(user.emailVerified),

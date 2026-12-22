@@ -1,12 +1,18 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
-import { viteSingleFile } from 'vite-plugin-singlefile'
 
+// Сборка без vite-plugin-singlefile: Vite выпускает хешированные ассеты в dist/assets,
+// public/ копируется как есть (sw.js, manifest.webmanifest, иконки, шрифты).
+// CSP на сервере разрешает script-src/style-src 'self' (плюс хеши инлайнов из index.html).
 export default defineConfig({
-  plugins: [react(), viteSingleFile()],
+  plugins: [react()],
   build: {
-    // В продакшене исходники не торчат в .map-файлах (CSP-хеши считаются по index.html).
+    // В продакшене исходники не торчат в .map-файлах.
     sourcemap: false,
+  },
+  worker: {
+    // Воркеры создаются как new Worker(url, { type: 'module' }).
+    format: 'es',
   },
   server: {
     fs: {

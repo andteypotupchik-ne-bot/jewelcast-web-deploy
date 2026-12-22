@@ -13,6 +13,9 @@ import {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
 function argValue(name) {
+  const prefix = `${name}=`
+  const inline = args.find((arg) => arg.startsWith(prefix))
+  if (inline) return inline.slice(prefix.length)
   const idx = args.indexOf(name)
   return idx >= 0 ? args[idx + 1] : null
 }
@@ -21,22 +24,30 @@ const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '')
 const outDir = path.resolve(argValue('--out') || path.join(ROOT, 'backups', `jewelcast-${stamp}`))
 const connectionString = process.env.DATABASE_URL || ''
 
-function envBoolean(name, fallback) {
-  const raw = String(process.env[name] ?? '').trim().toLowerCase()
-  if (!raw) return fallback
-  if (['1', 'true', 'yes', 'on'].includes(raw)) return true
-  if (['0', 'false', 'no', 'off'].includes(raw)) return false
+function envValue(name) {
+  return String(process.env[name] ?? '').trim()
+}
+
+function parseBoolean(raw, fallback) {
+  const value = String(raw ?? '').trim().toLowerCase()
+  if (!value) return fallback
+  if (['1', 'true', 'yes', 'on'].includes(value)) return true
+  if (['0', 'false', 'no', 'off'].includes(value)) return false
   return fallback
 }
 
-function readS3Config() {
-  const bucket = String(process.env.S3_BUCKET || '').trim()
-  const accessKeyId = String(process.env.S3_ACCESS_KEY_ID || '').trim()
-  const secretAccessKey = String(process.env.S3_SECRET_ACCESS_KEY || '').trim()
-  const endpoint = String(process.env.S3_ENDPOINT || '').trim()
-  const region = String(process.env.S3_REGION || (endpoint ? 'auto' : 'us-east-1')).trim()
-  const forcePathStyle = envBoolean('S3_FORCE_PATH_STYLE', Boolean(endpoint))
-  const keyPrefix = String(process.env.S3_KEY_PREFIX || 'uploads/').replace(/^\/+/, '').replace(/\/?$/, '/')
+function readS3Config(options = {}) {
+  const useBackup = options.backup === true
+  const pick = (backupName, plainName) => (useBackup ? (envValue(backupName) || envValue(plainName)) : envValue(plainName))
+  const bucket = pick('BACKUP_S3_BUCKET', 'S3_BUCKET')
+  const accessKeyId = pick('BACKUP_S3_ACCESS_KEY_ID', 'S3_ACCESS_KEY_ID')
+  const secretAccessKey = pick('BACKUP_S3_SECRET_ACCESS_KEY', 'S3_SECRET_ACCESS_KEY')
+  const endpoint = pick('BACKUP_S3_ENDPOINT', 'S3_ENDPOINT')
+  const region = pick('BACKUP_S3_REGION', 'S3_REGION') || (endpoint ? 'auto' : 'us-east-1')
+  const forceRaw = useBackup ? (envValue('BACKUP_S3_FORCE_PATH_STYLE') || envValue('S3_FORCE_PATH_STYLE')) : envValue('S3_FORCE_PATH_STYLE')
+  const forcePathStyle = parseBoolean(forceRaw, Boolean(endpoint))
+  const rawKeyPrefix = envValue('S3_KEY_PREFIX') || 'uploads/'
+  const keyPrefix = `${rawKeyPrefix.replace(/^\/+/, '').replace(/\/+$/, '')}/`
   return {
     bucket,
     accessKeyId,
@@ -47,6 +58,12 @@ function readS3Config() {
     keyPrefix,
     configured: Boolean(bucket && accessKeyId && secretAccessKey),
   }
+}
+
+function normalizeBackupPrefix(value) {
+  const raw = String(value ?? '').trim() || 'backups/'
+  const stripped = raw.replace(/^\/+/, '').replace(/\/+$/, '')
+  return stripped ? `${stripped}/` : 'backups/'
 }
 
 function createS3Client(config) {
@@ -172,6 +189,126 @@ async function downloadS3Object(client, config, object, filesDir) {
     sha256: sha256(buffer),
     updatedAt: object.lastModified,
   }
+}
+
+function expectedSizeValue(value) {
+  if (value === null || value === undefined || value === '') return null
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 ? Math.floor(number) : null
+}
+
+function isSha256Hex(value) {
+  return /^[a-f0-9]{64}$/i.test(String(value ?? '').trim())
+}
+
+function readBackupFileChecked(filePath, expectedSize, expectedSha, label) {
+  if (!fs.existsSync(filePath)) throw new Error(`В бэкапе нет ${label}: ${filePath}`)
+  if (!fs.statSync(filePath).isFile()) throw new Error(`${label} не является файлом`)
+  const buffer = fs.readFileSync(filePath)
+  if (buffer.length !== expectedSize) {
+    throw new Error(`Размер ${label} не совпадает с manifest.json: ожидалось ${expectedSize}, получено ${buffer.length}`)
+  }
+  if (sha256(buffer) !== expectedSha) {
+    throw new Error(`SHA-256 ${label} не совпадает с manifest.json`)
+  }
+  return buffer
+}
+
+function manifestFilePathForVerify(dir, entry, source) {
+  if (entry && typeof entry.path === 'string' && entry.path) {
+    return resolveInside(dir, entry.path, 'путь файла из manifest.json')
+  }
+  const storage = entry?.storage || (source === 'local' ? 'local' : 'postgres')
+  const normalizedName = normalizeRelativePath(entry?.name, 'имя файла в manifest.json')
+  if (storage === 's3') return resolveInside(dir, `files/${normalizedName}`, 'путь файла из manifest.json')
+  if (storage === 'local') {
+    return resolveInside(dir, `uploads/${path.basename(normalizedName)}`, 'путь файла из manifest.json')
+  }
+  return resolveInside(dir, `files/${path.basename(normalizedName)}`, 'путь файла из manifest.json')
+}
+
+function verifyBackupDirectory(dir) {
+  const manifestPath = path.join(dir, 'manifest.json')
+  if (!fs.existsSync(manifestPath)) throw new Error('В бэкапе нет manifest.json')
+  let manifest
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+  } catch {
+    throw new Error('manifest.json повреждён: не удалось разобрать JSON')
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error('manifest.json имеет неверный формат')
+  }
+  if (manifest.format !== 2) {
+    throw new Error(`Неподдерживаемый формат manifest.json: ${String(manifest.format)} (ожидается 2)`)
+  }
+  const source = manifest.source
+  if (source !== 'postgres' && source !== 'local') {
+    throw new Error(`Неизвестный тип бэкапа в manifest.json: ${String(source)}`)
+  }
+  const mainLabel = source === 'postgres' ? 'state.json' : 'db.json'
+  const mainEntry = source === 'postgres' ? manifest.state : manifest.db
+  if (!mainEntry || typeof mainEntry !== 'object' || Array.isArray(mainEntry)) {
+    throw new Error(`В manifest.json нет записи ${mainLabel}`)
+  }
+  const topSize = source === 'postgres' ? manifest.stateBytes : manifest.dbBytes
+  const topSha = source === 'postgres' ? manifest.stateSha256 : manifest.dbSha256
+  const mainSize = expectedSizeValue(mainEntry.size ?? topSize)
+  const mainSha = String(mainEntry.sha256 ?? topSha ?? '').trim().toLowerCase()
+  if (mainSize === null) throw new Error(`В manifest.json не указан размер ${mainLabel}`)
+  if (!isSha256Hex(mainSha)) throw new Error(`В manifest.json не указан SHA-256 ${mainLabel}`)
+  if (topSize !== undefined && expectedSizeValue(topSize) !== mainSize) {
+    throw new Error(`Размер ${mainLabel} в manifest.json противоречит верхнеуровневому полю`)
+  }
+  if (topSha !== undefined && String(topSha).trim().toLowerCase() !== mainSha) {
+    throw new Error(`SHA-256 ${mainLabel} в manifest.json противоречит верхнеуровневому полю`)
+  }
+  const mainPath = resolveInside(dir, mainEntry.file || mainLabel, `путь ${mainLabel}`)
+  const mainBuffer = readBackupFileChecked(mainPath, mainSize, mainSha, mainLabel)
+  let stateObject
+  try {
+    stateObject = JSON.parse(mainBuffer.toString('utf8'))
+  } catch {
+    throw new Error(`${mainLabel}: не удалось разобрать JSON`)
+  }
+  if (!stateObject || typeof stateObject !== 'object' || Array.isArray(stateObject)) {
+    throw new Error(`${mainLabel}: ожидается JSON-объект`)
+  }
+  if (!manifestFilesValid(manifest)) throw new Error('manifest.json: поле files должно быть массивом')
+  if (manifest.fileCount !== undefined && Number(manifest.fileCount) !== manifest.files.length) {
+    throw new Error(`fileCount в manifest.json (${manifest.fileCount}) не совпадает с числом файлов (${manifest.files.length})`)
+  }
+  const seenNames = new Set()
+  const verifiedFiles = []
+  for (const entry of manifest.files) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('Некорректная запись files в manifest.json')
+    }
+    const storage = entry.storage || (source === 'local' ? 'local' : 'postgres')
+    if (!['postgres', 's3', 'local'].includes(storage)) {
+      throw new Error(`Неизвестное хранилище файла в manifest.json: ${String(storage)}`)
+    }
+    const name = normalizeRelativePath(entry.name, 'имя файла в manifest.json')
+    if (seenNames.has(name)) throw new Error(`Дубликат файла в manifest.json: ${name}`)
+    seenNames.add(name)
+    const size = expectedSizeValue(entry.size)
+    const digest = String(entry.sha256 ?? '').trim().toLowerCase()
+    if (size === null) throw new Error(`В manifest.json не указан размер файла ${name}`)
+    if (!isSha256Hex(digest)) throw new Error(`В manifest.json не указан SHA-256 файла ${name}`)
+    const filePath = manifestFilePathForVerify(dir, entry, source)
+    readBackupFileChecked(filePath, size, digest, `файл ${name}`)
+    verifiedFiles.push({ name, storage })
+  }
+  const available = new Set(verifiedFiles.map((file) => file.name))
+  const missing = [...collectStoredNames(stateObject)].filter((name) => !available.has(name))
+  if (missing.length > 0) {
+    throw new Error(`В состоянии есть ссылки на отсутствующие файлы (${missing.length}): ${missing.slice(0, 5).join(', ')}`)
+  }
+  return { source, files: verifiedFiles.length, stateBytes: mainBuffer.length }
+}
+
+function manifestFilesValid(manifest) {
+  return Array.isArray(manifest.files)
 }
 
 fs.mkdirSync(outDir, { recursive: true })
@@ -358,12 +495,15 @@ if (connectionString) {
   console.log(`Файлов: ${files.length}${fromS3 ? ` (из S3: ${fromS3})` : ''}`)
 }
 
+const verifiedBackup = verifyBackupDirectory(outDir)
+console.log(`Проверка бэкапа пройдена: ${verifiedBackup.source}, файлов: ${verifiedBackup.files}, состояние: ${verifiedBackup.stateBytes} байт`)
+
 async function uploadBackupToS3(dir) {
-  const config = readS3Config()
+  const config = readS3Config({ backup: true })
   if (!config.configured) {
-    throw new Error('Для --s3 задайте S3_BUCKET, S3_ACCESS_KEY_ID и S3_SECRET_ACCESS_KEY')
+    throw new Error('Для --s3 задайте BACKUP_S3_BUCKET, BACKUP_S3_ACCESS_KEY_ID и BACKUP_S3_SECRET_ACCESS_KEY (или S3_BUCKET, S3_ACCESS_KEY_ID и S3_SECRET_ACCESS_KEY)')
   }
-  const prefix = String(process.env.BACKUP_S3_PREFIX || 'backups/').replace(/^\/+/, '').replace(/\/?$/, '/')
+  const prefix = normalizeBackupPrefix(process.env.BACKUP_S3_PREFIX || 'backups/')
   // Уникальный префикс на каждый запуск: backups/<timestamp с миллисекундами>/
   const runStamp = new Date().toISOString()
     .replace(/[-:]/g, '')
@@ -399,5 +539,10 @@ async function uploadBackupToS3(dir) {
 }
 
 if (args.includes('--s3')) {
-  await uploadBackupToS3(outDir)
+  try {
+    await uploadBackupToS3(outDir)
+  } catch (error) {
+    console.error(`Не удалось загрузить бэкап в S3: ${error?.message || 'неизвестная ошибка'}`)
+    process.exit(1)
+  }
 }

@@ -12,6 +12,7 @@ export default function ConfirmDialog({
   busy = false,
   onConfirm,
   onClose,
+  children,
 }) {
   const cancelRef = useRef(null)
   const messageId = useId()
@@ -55,6 +56,7 @@ export default function ConfirmDialog({
       {message ? (
         <p id={messageId} className="text-sm text-muted leading-relaxed whitespace-pre-line">{message}</p>
       ) : null}
+      {children ? <div className={message ? 'mt-3' : ''}>{children}</div> : null}
     </Modal>
   )
 }

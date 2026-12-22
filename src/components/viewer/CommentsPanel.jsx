@@ -11,9 +11,16 @@ const FILTERS = [
   { id: 'hidden', label: 'Скрытые' },
 ]
 
+const SCOPES = [
+  { id: 'part', label: 'Текущая деталь' },
+  { id: 'all', label: 'Все детали' },
+]
+
 export default function CommentsPanel({
   comments = [],
   allComments = [],
+  parts = [],
+  unreadIds = [],
   activePartId = 'assembly',
   activePartName = '',
   hasParts = false,
@@ -31,27 +38,49 @@ export default function CommentsPanel({
   busyId,
 }) {
   const [filter, setFilter] = useState('all')
+  const [scope, setScope] = useState('part')
   const [sketch, setSketch] = useState(null)
   const [replyId, setReplyId] = useState(null)
   const [replyText, setReplyText] = useState('')
   const cardRefs = useRef(new Map())
   const busy = Boolean(busyId)
+  const unreadSet = unreadIds instanceof Set ? unreadIds : new Set(Array.isArray(unreadIds) ? unreadIds : [])
+  const effectiveScope = hasParts ? scope : 'part'
+  const allPartComments = Array.isArray(allComments) && allComments.length > 0 ? allComments : comments
+  const baseComments = effectiveScope === 'all' ? allPartComments : comments
+  // Клиенту скрытые правки не показываем даже в режиме «Все детали».
+  const scopedComments = isDesigner ? baseComments : baseComments.filter((comment) => !comment.hidden)
 
-  const unresolvedCount = comments.filter((comment) => !comment.resolved && !comment.hidden).length
-  const resolvedCount = comments.filter((comment) => comment.resolved && !comment.hidden).length
-  const hiddenCount = comments.filter((comment) => comment.hidden).length
+  const partNames = new Map((Array.isArray(parts) ? parts : []).filter(Boolean).map((part) => [part.id, part.name]))
+  const partLabelFor = (comment) => {
+    const partId = comment?.partId || 'assembly'
+    if (partId === 'assembly') return 'Вся сборка'
+    return partNames.get(partId) || (partId === activePartId ? activePartName : '') || 'Деталь'
+  }
+
+  const unresolvedCount = scopedComments.filter((comment) => !comment.resolved && !comment.hidden).length
+  const resolvedCount = scopedComments.filter((comment) => comment.resolved && !comment.hidden).length
+  const hiddenCount = scopedComments.filter((comment) => comment.hidden).length
   const filters = isDesigner ? FILTERS : FILTERS.filter((option) => option.id !== 'hidden')
   const activeFilter = filters.some((option) => option.id === filter) ? filter : 'all'
-  const visible = comments.filter((comment) => {
+  const visible = scopedComments.filter((comment) => {
     if (activeFilter === 'active') return !comment.resolved && !comment.hidden
     if (activeFilter === 'resolved') return comment.resolved && !comment.hidden
     if (activeFilter === 'hidden') return comment.hidden
     return true
   })
-  const otherCount = allComments.filter((comment) => !comment.hidden && (comment.partId || 'assembly') !== activePartId).length
-  const contextLabel = activePartName ? `Деталь: ${activePartName}` : hasParts ? 'Вся сборка' : 'Вся модель'
-  const commentNumbers = new Map(comments.map((comment, index) => [comment.id, index + 1]))
-  const selectedComment = selectedId ? comments.find((comment) => comment.id === selectedId) : null
+  const otherCount = allPartComments.filter((comment) => (
+    !comment.hidden && (comment.partId || 'assembly') !== activePartId
+  )).length
+  const contextLabel = effectiveScope === 'all'
+    ? 'Все детали'
+    : activePartName
+      ? `Деталь: ${activePartName}`
+      : hasParts
+        ? 'Вся сборка'
+        : 'Вся модель'
+  const commentNumbers = new Map(scopedComments.map((comment, index) => [comment.id, index + 1]))
+  const selectedComment = selectedId ? scopedComments.find((comment) => comment.id === selectedId) : null
   const selectedHidden = Boolean(selectedComment?.hidden)
   const selectedResolved = Boolean(selectedComment?.resolved)
 
@@ -62,22 +91,23 @@ export default function CommentsPanel({
     if (!selectedHidden && activeFilter === 'active' && selectedResolved) setFilter('all')
     if (!selectedHidden && activeFilter === 'resolved' && !selectedResolved) setFilter('all')
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, selectedHidden, selectedResolved])
+  }, [selectedId, selectedHidden, selectedResolved, effectiveScope])
 
   useEffect(() => {
     if (!selectedId) return
     const node = cardRefs.current.get(selectedId)
     node?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
-  }, [selectedId, activeFilter])
+  }, [selectedId, activeFilter, effectiveScope])
 
   useEffect(() => {
     if (!replyId) return
-    const target = comments.find((comment) => comment.id === replyId)
+    const target = scopedComments.find((comment) => comment.id === replyId)
     if (!target || target.hidden) {
       setReplyId(null)
       setReplyText('')
     }
-  }, [comments, replyId])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scopedComments, replyId])
 
   return (
     <div className="flex flex-col h-full">
@@ -90,7 +120,7 @@ export default function CommentsPanel({
             </div>
             <div className="mt-1 text-[11px] text-silver truncate" title={contextLabel}>{contextLabel}</div>
           </div>
-          {onStartComment && comments.length > 0 && (
+          {onStartComment && scopedComments.length > 0 && (
             <button
               type="button"
               onClick={onStartComment}
@@ -101,6 +131,33 @@ export default function CommentsPanel({
             </button>
           )}
         </div>
+
+        {hasParts && (
+          <div
+            role="group"
+            aria-label="Область показа правок"
+            className="mt-3 grid grid-cols-2 gap-1 rounded-lg border border-border bg-bg p-1"
+          >
+            {SCOPES.map((option) => {
+              const active = effectiveScope === option.id
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  onClick={() => setScope(option.id)}
+                  aria-pressed={active}
+                  className={`min-h-11 desktop:min-h-8 px-2 rounded-md text-xs desktop:text-[11px] font-medium transition-colors ${
+                    active
+                      ? 'bg-silver text-bg'
+                      : 'text-muted hover:text-silver hover:bg-panelLight/60'
+                  }`}
+                >
+                  {option.label}
+                </button>
+              )
+            })}
+          </div>
+        )}
 
         {onNoEdits && (
           <div className="mt-3">
@@ -119,12 +176,12 @@ export default function CommentsPanel({
           </div>
         )}
 
-        {comments.length > 0 && (
+        {scopedComments.length > 0 && (
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
             {filters.map((option) => {
               const active = activeFilter === option.id
               const count = option.id === 'all'
-                ? comments.length
+                ? scopedComments.length
                 : option.id === 'active'
                   ? unresolvedCount
                   : option.id === 'resolved'
@@ -150,12 +207,16 @@ export default function CommentsPanel({
           </div>
         )}
 
-        {otherCount > 0 && (
-          <div className="mt-2.5 text-[10px] text-muted leading-relaxed break-words">
+        {hasParts && effectiveScope === 'part' && otherCount > 0 && (
+          <button
+            type="button"
+            onClick={() => setScope('all')}
+            className="mt-2.5 w-full min-h-11 desktop:min-h-0 rounded-lg px-0 py-1 text-left text-[10px] text-muted hover:text-silver leading-relaxed break-words transition-colors underline decoration-border underline-offset-2 hover:decoration-silver"
+          >
             {activePartId === 'assembly'
-              ? `Ещё ${otherCount} ${plural(otherCount, ['правка', 'правки', 'правок'])} на деталях — выберите деталь в переключателе сверху.`
-              : `Ещё ${otherCount} ${plural(otherCount, ['правка', 'правки', 'правок'])} на сборке и других деталях — переключите вид сверху.`}
-          </div>
+              ? `Ещё ${otherCount} ${plural(otherCount, ['правка', 'правки', 'правок'])} на деталях — показать все детали.`
+              : `Ещё ${otherCount} ${plural(otherCount, ['правка', 'правки', 'правок'])} на сборке и других деталях — показать все детали.`}
+          </button>
         )}
       </div>
 
@@ -163,7 +224,7 @@ export default function CommentsPanel({
         {visible.length === 0 && (
           <div className="mt-6 text-center text-xs text-muted px-4 leading-relaxed">
             <MessageIcon className="w-8 h-8 mx-auto text-border mb-2" />
-            {comments.length === 0 ? (
+            {scopedComments.length === 0 ? (
               <>
                 <div className="text-xs font-semibold text-text">Правок пока нет</div>
                 <div className="mt-1 text-[11px]">
@@ -201,7 +262,9 @@ export default function CommentsPanel({
                   {activeFilter === 'hidden'
                     ? 'Скрытые от клиента правки появятся здесь — их можно вернуть в любой момент.'
                     : activeFilter === 'active'
-                      ? 'Все правки по этой детали уже отмечены решёнными.'
+                      ? effectiveScope === 'all'
+                        ? 'Все правки уже отмечены решёнными.'
+                        : 'Все правки по этой детали уже отмечены решёнными.'
                       : 'Отметьте правку решённой — она появится здесь.'}
                 </div>
                 <button
@@ -220,6 +283,7 @@ export default function CommentsPanel({
           const number = commentNumbers.get(comment.id) || 0
           const selected = selectedId === comment.id
           const itemBusy = busyId === comment.id
+          const unread = unreadSet.has(comment.id)
           const label = comment.authorType === 'designer'
             ? (isDesigner ? 'Вы' : 'Дизайнер')
             : visitorLabel && comment.authorName === visitorLabel
@@ -263,6 +327,14 @@ export default function CommentsPanel({
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
                       <span className="text-xs font-semibold text-text truncate min-w-0">{label}</span>
+                      {unread && (
+                        <span
+                          className="w-2 h-2 rounded-full bg-sky-400 shrink-0"
+                          title="Есть новое обновление от дизайнера"
+                        >
+                          <span className="sr-only">новое обновление</span>
+                        </span>
+                      )}
                       {comment.authorType !== 'designer' && label !== 'Вы' && (
                         <Badge tone="danger" className="shrink-0">клиент</Badge>
                       )}
@@ -314,6 +386,14 @@ export default function CommentsPanel({
                   )}
                 </div>
               </div>
+
+              {hasParts && (
+                <div className="mt-2">
+                  <span className="inline-flex max-w-full items-center rounded-md border border-border bg-bg/60 px-1.5 py-0.5 text-[10px] text-muted">
+                    <span className="truncate">{partLabelFor(comment)}</span>
+                  </span>
+                </div>
+              )}
 
               {comment.hidden && (
                 <div className="mt-2 text-[10px] text-muted leading-relaxed break-words">

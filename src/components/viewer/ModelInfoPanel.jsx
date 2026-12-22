@@ -1,9 +1,81 @@
+import { useEffect, useRef, useState } from 'react'
+import { useStore } from '../../store'
 import { calculateWeight, shrinkFactor } from '../../utils'
 import { formatBytes, formatDate } from '../../api'
 import { Badge } from '../ui/Bits'
-import { CubeIcon, RulerIcon, MessageIcon, DiamondIcon } from '../ui/icons'
+import { CubeIcon, RulerIcon, MessageIcon, DiamondIcon, CopyIcon, CheckIcon, EyeIcon, EyeOffIcon, DownloadIcon } from '../ui/icons'
 
 const DEFAULT_MATERIAL = { name: 'Серебро 925', density: 10.4, shrinkage: 4, color: '#D9DDE3' }
+const DIAMOND_DENSITY = 3.52
+const CARATS_PER_GRAM = 5
+
+function buildSpecsText({
+  model,
+  partName,
+  material,
+  volume,
+  weight,
+  bbox,
+  polygons,
+  meshKnown,
+  meshOk,
+  mesh,
+  stonesTable,
+  stonesCarats,
+  stonesWeight,
+}) {
+  const lines = [
+    `Изделие: ${model.name || '—'}`,
+    partName ? `Деталь: ${partName}` : null,
+    `Материал: ${material.name} (плотность ${material.density ?? '—'} г/см³, усадка ~${Number(material.shrinkage ?? 0).toFixed(1)}%)`,
+    `Вес металла: ${weight.toFixed(2)} г`,
+    stonesCarats != null ? `Вставки (оценка по STL): ≈ ${stonesCarats.toFixed(2)} ct` : null,
+    stonesWeight != null ? `Общий вес с камнями (оценка): ≈ ${(weight + stonesWeight).toFixed(2)} г` : null,
+    `Габариты: ${bbox.x.toFixed(1)} × ${bbox.y.toFixed(1)} × ${bbox.z.toFixed(1)} мм`,
+    `Объём: ${volume.toFixed(2)} мм³`,
+    `Полигоны: ${polygons.toLocaleString('ru-RU')}`,
+    `Сетка: ${meshKnown ? (meshOk ? 'герметична' : `${Number(mesh?.openEdges) || 0} дыр`) : '—'}`,
+    model.fileName ? `Файл: ${model.fileName}` : null,
+    model.ownerName ? `Дизайнер: ${model.ownerName}` : null,
+  ]
+  if (stonesTable.length > 0) {
+    lines.push('Камни (таблица):')
+    for (const row of stonesTable) {
+      lines.push(`  ${row.size || '—'} — ${row.count || '—'}`)
+    }
+  }
+  if (stonesCarats != null) {
+    lines.push('Вставки — оценка по объёму STL камней (плотность алмаза 3,52 г/см³, 1 г = 5 ct); не входят в вес металла, STL и техкарту.')
+  }
+  return lines.filter(Boolean).join('\n')
+}
+
+async function copyToClipboard(text) {
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    let input = null
+    try {
+      input = document.createElement('textarea')
+      input.value = text
+      input.setAttribute('readonly', '')
+      input.style.position = 'fixed'
+      input.style.top = '-1000px'
+      input.style.opacity = '0'
+      document.body.appendChild(input)
+      input.select()
+      input.setSelectionRange?.(0, text.length)
+      const ok = document.execCommand('copy')
+      return Boolean(ok)
+    } catch {
+      return false
+    } finally {
+      if (input) input.remove()
+    }
+  }
+}
 
 export default function ModelInfoPanel({
   model,
@@ -14,9 +86,20 @@ export default function ModelInfoPanel({
   onDownloadModel,
   onDownloadCard,
   onImportStones,
+  archiveUrl = '',
   downloadsDisabled = false,
   showCommentsHint = true,
 }) {
+  const stonesVolume = useStore((s) => s.stonesVolume)
+  const stonesVisible = useStore((s) => s.stonesVisible)
+  const setStonesVisible = useStore((s) => s.setStonesVisible)
+  const [copyStatus, setCopyStatus] = useState('')
+  const copyTimerRef = useRef(null)
+
+  useEffect(() => () => {
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current)
+  }, [])
+
   if (!model) return null
   const displayStats = stats || model.stats
   if (!displayStats) return null
@@ -36,6 +119,39 @@ export default function ModelInfoPanel({
   const meshOk = Boolean(displayMesh?.isWatertight)
   const stonesTable = (Array.isArray(model.stonesTable) ? model.stonesTable : [])
     .filter((row) => row && (String(row.size ?? '').trim() || String(row.count ?? '').trim()))
+  const hasStonesLayer = Boolean(model.stones) || stonesVolume != null
+  const stonesCarats = Number.isFinite(stonesVolume) && stonesVolume > 0
+    ? calculateWeight(stonesVolume, DIAMOND_DENSITY) * CARATS_PER_GRAM
+    : null
+  const stonesWeight = stonesCarats != null ? stonesCarats / CARATS_PER_GRAM : null
+  const totalWithStones = stonesWeight != null ? weight + stonesWeight : null
+  const specsText = buildSpecsText({
+    model,
+    partName,
+    material: activeMaterial,
+    volume,
+    weight,
+    bbox,
+    polygons,
+    meshKnown,
+    meshOk,
+    mesh: displayMesh,
+    stonesTable,
+    stonesCarats,
+    stonesWeight,
+  })
+  const hasStonesOrTable = Boolean(model.stones) || stonesTable.length > 0
+  const importStonesLabel = hasStonesOrTable ? 'Изменить камни' : 'Импортировать камни'
+
+  const handleCopy = async () => {
+    const ok = await copyToClipboard(specsText)
+    setCopyStatus(ok ? 'copied' : 'error')
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null
+      setCopyStatus('')
+    }, ok ? 2200 : 8000)
+  }
 
   return (
     <div className="p-4 space-y-4">
@@ -60,6 +176,36 @@ export default function ModelInfoPanel({
           <span className="text-silver">усадка ~{Number(activeMaterial.shrinkage ?? 0).toFixed(1)}%</span>
         </div>
       </div>
+
+      {hasStonesLayer && (
+        <div className="rounded-xl border border-border bg-bg/40 px-3.5 py-3 text-xs space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-muted">Вставки</span>
+            <span className="text-silver font-medium tabular-nums">
+              {stonesCarats != null ? `≈ ${stonesCarats.toFixed(2)} ct` : '—'}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-muted">Всего с камнями</span>
+            <span className="text-white font-semibold tabular-nums">
+              {totalWithStones != null ? `≈ ${totalWithStones.toFixed(2)} г` : '—'}
+            </span>
+          </div>
+          <p className="text-[10px] text-muted leading-relaxed">
+            Оценка вставок по объёму STL камней: плотность алмаза 3,52 г/см³, 1 г = 5 ct.
+            Камни не входят в вес металла, STL и техкарту.
+          </p>
+          <button
+            type="button"
+            onClick={() => setStonesVisible(!stonesVisible)}
+            aria-pressed={stonesVisible}
+            className="w-full h-11 desktop:h-9 rounded-lg border border-border text-silver hover:border-silver/50 hover:bg-panelLight/40 text-xs desktop:text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+          >
+            {stonesVisible ? <EyeOffIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" /> : <EyeIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />}
+            {stonesVisible ? 'Скрыть камни' : 'Показать камни'}
+          </button>
+        </div>
+      )}
 
       <div>
         <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Геометрия</div>
@@ -97,7 +243,7 @@ export default function ModelInfoPanel({
               className="w-full h-11 desktop:h-9 rounded-lg border border-sky-400/40 text-sky-200 hover:bg-sky-400/10 text-xs desktop:text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
             >
               <DiamondIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />
-              {model.stones ? 'Камни и таблица' : 'Импортировать камни'}
+              {importStonesLabel}
             </button>
           )}
           {stonesTable.length > 0 && (
@@ -118,7 +264,8 @@ export default function ModelInfoPanel({
             <div className="mt-2 text-[11px] text-muted">STL камней загружен и показан в 3D.</div>
           )}
           <div className="mt-1.5 text-[10px] text-muted leading-relaxed">
-            Камни — справочный 3D-слой: не входят в расчёт веса и геометрии. Таблица заполняется вручную, на техкарте отображается только она.
+            Камни — справочный 3D-слой: не входят в расчёт веса металла и геометрии.
+            Оценка карат по объёму STL приведена выше, на техкарте отображается только таблица.
           </div>
         </div>
       )}
@@ -132,6 +279,45 @@ export default function ModelInfoPanel({
           <Row label="Загружена" value={formatDate(model.createdAt) || '—'} />
           {model.ownerName && <Row label="Дизайнер" value={model.ownerName} />}
         </div>
+        {archiveUrl && (
+          <a
+            href={archiveUrl}
+            download
+            title="Скачать ZIP: исходные STL, детали, камни, таблица и правки"
+            className="mt-2 w-full min-h-11 desktop:min-h-9 rounded-lg border border-border text-silver text-xs desktop:text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 px-3 py-2 hover:border-silver/50 hover:bg-panelLight/40 transition-colors"
+          >
+            <DownloadIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />
+            Скачать архив (.zip)
+          </a>
+        )}
+      </div>
+
+      <div>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="w-full h-11 rounded-lg border border-border text-silver text-xs desktop:text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 hover:border-silver/50 hover:bg-panelLight/40 transition-colors"
+        >
+          {copyStatus === 'copied'
+            ? <CheckIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5 text-emerald-300" />
+            : <CopyIcon className="w-4 h-4 desktop:w-3.5 desktop:h-3.5" />}
+          <span aria-live="polite">{copyStatus === 'copied' ? 'Скопировано' : 'Скопировать характеристики'}</span>
+        </button>
+        {copyStatus === 'error' && (
+          <div role="alert" className="mt-2 space-y-1.5">
+            <div className="text-[11px] text-danger leading-relaxed">
+              Не удалось скопировать автоматически — выделите текст и скопируйте вручную.
+            </div>
+            <textarea
+              readOnly
+              value={specsText}
+              rows={5}
+              aria-label="Характеристики модели для ручного копирования"
+              onFocus={(event) => event.currentTarget.select()}
+              className="w-full bg-bg border border-border rounded-lg px-2.5 py-2 text-base desktop:text-[11px] text-silver outline-none resize-y"
+            />
+          </div>
+        )}
       </div>
 
       {downloadsDisabled && (

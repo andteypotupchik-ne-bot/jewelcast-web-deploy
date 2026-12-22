@@ -1,6 +1,8 @@
 import { create } from 'zustand'
 import { MATERIALS, DEFAULT_MATERIAL_ID } from './materials'
 
+const DEFAULT_CLIP_RANGE = { min: -30, max: 30 }
+
 // Дефолты пользовательской/вьюерной сессии. Должны совпадать с начальным
 // состоянием стора; каталог материалов сюда не входит и не сбрасывается.
 const VIEWER_SESSION_DEFAULTS = {
@@ -22,6 +24,13 @@ const VIEWER_SESSION_DEFAULTS = {
   clippingEnabled: false,
   clippingHeight: 0,
   clippingAxis: 'y',
+  clippingInverted: false,
+  clipRange: { ...DEFAULT_CLIP_RANGE },
+  cameraResetTrigger: 0,
+  cameraViewTrigger: 0,
+  cameraView: 'iso',
+  autoRotate: false,
+  stonesVisible: true,
   isExporting: false,
   exportShrink: 0,
   exportFormat: 'png',
@@ -31,9 +40,23 @@ const VIEWER_SESSION_DEFAULTS = {
 function createViewerSessionState() {
   return {
     ...VIEWER_SESSION_DEFAULTS,
-    // Новые массивы на каждую сессию, чтобы не делить ссылки между сбросами.
+    // Новые массивы/объекты на каждую сессию, чтобы не делить ссылки между сбросами.
     stonesTable: [],
     measurements: [],
+    clipRange: { ...DEFAULT_CLIP_RANGE },
+  }
+}
+
+function resetModelViewState() {
+  return {
+    measurements: [],
+    measureStart: null,
+    clippingHeight: 0,
+    clippingInverted: false,
+    clipRange: { ...DEFAULT_CLIP_RANGE },
+    cameraView: 'iso',
+    autoRotate: false,
+    stonesVisible: true,
   }
 }
 
@@ -60,8 +83,7 @@ export const useStore = create((set) => ({
       stonesUrl: meta.stonesUrl || null,
       stonesTable: Array.isArray(meta.stonesTable) ? meta.stonesTable : [],
       stonesVolume: null,
-      measurements: [],
-      measureStart: null,
+      ...resetModelViewState(),
     }),
   clearModel: () =>
     set({
@@ -75,6 +97,7 @@ export const useStore = create((set) => ({
       stonesUrl: null,
       stonesTable: [],
       stonesVolume: null,
+      ...resetModelViewState(),
     }),
 
   materials: MATERIALS,
@@ -87,19 +110,50 @@ export const useStore = create((set) => ({
   })),
 
   addMeasurement: (m) => set((state) => ({ measurements: [...state.measurements, m] })),
+  removeLastMeasurement: () => set((state) => ({ measurements: state.measurements.slice(0, -1) })),
+  removeMeasurement: (index) => set((state) => ({
+    measurements: state.measurements.filter((_, itemIndex) => itemIndex !== index),
+  })),
   clearMeasurements: () => set({ measurements: [], measureStart: null }),
 
-  // Новые настройки для сечений
-  // Новые настройки для сечений
-  setClippingEnabled: (v) => set({ clippingEnabled: v }),
-  setClippingHeight: (v) => set({ clippingHeight: v }),
-  clippingAxis: 'y', // 'x' | 'y' | 'z'
+  // Настройки сечений
+  setClippingEnabled: (v) => set({ clippingEnabled: Boolean(v) }),
+  setClippingHeight: (v) => set((state) => {
+    const value = Number(v)
+    if (!Number.isFinite(value)) return {}
+    const min = Number(state.clipRange?.min)
+    const max = Number(state.clipRange?.max)
+    const next = Number.isFinite(min) && Number.isFinite(max) && max > min
+      ? Math.min(max, Math.max(min, value))
+      : value
+    return { clippingHeight: next }
+  }),
   setClippingAxis: (axis) => set({ clippingAxis: axis }),
-    // Управление камерой
-    // Управление камерой
-  cameraResetTrigger: 0,
-  resetCamera: () => set((state) => ({ cameraResetTrigger: state.cameraResetTrigger + 1 })),
-    // Экспорт
+  setClippingInverted: (v) => set({ clippingInverted: Boolean(v) }),
+  setClipRange: (range) => set((state) => {
+    const min = Number(range?.min)
+    const max = Number(range?.max)
+    if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return {}
+    const currentHeight = Number(state.clippingHeight) || 0
+    const nextHeight = Math.min(max, Math.max(min, currentHeight))
+    const previous = state.clipRange
+    if (previous && previous.min === min && previous.max === max && nextHeight === state.clippingHeight) return {}
+    return { clipRange: { min, max }, clippingHeight: nextHeight }
+  }),
+
+  // Управление камерой
+  resetCamera: () => set((state) => ({
+    cameraResetTrigger: state.cameraResetTrigger + 1,
+    cameraView: 'iso',
+  })),
+  setCameraView: (view) => set((state) => ({
+    cameraView: view || 'iso',
+    cameraViewTrigger: state.cameraViewTrigger + 1,
+  })),
+  setAutoRotate: (v) => set({ autoRotate: Boolean(v) }),
+  setStonesVisible: (v) => set({ stonesVisible: Boolean(v) }),
+
+  // Экспорт
   setIsExporting: (val) => set({ isExporting: val }),
   setExportShrink: (val) => set({ exportShrink: val }),
   setExportFormat: (val) => set({ exportFormat: val }),

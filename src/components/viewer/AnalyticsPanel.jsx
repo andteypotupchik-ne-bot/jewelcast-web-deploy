@@ -21,11 +21,23 @@ const FILTERS = [
   { id: 'comment', label: 'Правки' },
 ]
 
+const PERIODS = [
+  { value: 7, label: '7 дней' },
+  { value: 30, label: '30 дней' },
+  { value: 90, label: '90 дней' },
+]
+
 function dateKey(value) {
   const d = new Date(value)
   if (Number.isNaN(d.getTime())) return ''
   const pad = (n) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+function shortDateLabel(key) {
+  const text = String(key || '')
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return text
+  return `${text.slice(8, 10)}.${text.slice(5, 7)}`
 }
 
 function buildDays(events) {
@@ -51,6 +63,34 @@ function buildDays(events) {
     else if (event.type === 'comment') day.comments += 1
   }
   return days
+}
+
+function seriesToDays(series) {
+  return (Array.isArray(series) ? series : []).map((row) => ({
+    key: String(row?.date || ''),
+    label: shortDateLabel(row?.date),
+    views: Number(row?.views) || 0,
+    downloads: Number(row?.downloads) || 0,
+    comments: Number(row?.comments) || 0,
+  }))
+}
+
+function periodMetricsOf(totals) {
+  const source = totals && typeof totals === 'object' ? totals : {}
+  return {
+    views: Number(source.views) || 0,
+    downloads: (Number(source.downloadsModel) || 0) + (Number(source.downloadsCard) || 0),
+    comments: Number(source.comments) || 0,
+  }
+}
+
+function deltaLabel(current, previous) {
+  const cur = Number(current) || 0
+  const prev = Number(previous) || 0
+  if (prev <= 0) return cur > 0 ? 'новое' : ''
+  const pct = Math.round(((cur - prev) / prev) * 100)
+  if (pct === 0) return '0%'
+  return `${pct > 0 ? '+' : ''}${pct}%`
 }
 
 function describeAgent(ua) {
@@ -117,10 +157,24 @@ function safeFileName(value) {
   return cleaned || 'model'
 }
 
-export default function AnalyticsPanel({ counts, events = [], visitors = [], modelName = 'model' }) {
+export default function AnalyticsPanel({
+  counts,
+  events = [],
+  visitors = [],
+  modelName = 'model',
+  analytics = null,
+  loading = false,
+  error = '',
+  days = 7,
+  onDaysChange,
+  onRetry,
+}) {
   const [filter, setFilter] = useState('all')
   const eventList = Array.isArray(events) ? events : []
   const visitorList = Array.isArray(visitors) ? visitors : []
+  // Сводка за период приходит с сервера (полная история по метрикам, не только кольцо событий).
+  // Пока данных за выбранный период нет или они устарели, показываем кольцо событий за 7 дней.
+  const activeAnalytics = analytics && Number(analytics.days) === Number(days) ? analytics : null
   const cards = [
     { label: 'Просмотры', value: counts?.views ?? 0, icon: EyeIcon },
     { label: 'Скачивания', value: counts?.downloads ?? 0, icon: DownloadIcon },
@@ -129,8 +183,25 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
     { label: 'Гости', value: counts?.visitors ?? 0, icon: UserIcon },
   ]
 
-  const days = useMemo(() => buildDays(eventList), [eventList])
-  const maxDay = Math.max(1, ...days.map((day) => Math.max(day.views, day.downloads, day.comments)))
+  const daysList = useMemo(() => {
+    if (activeAnalytics?.series?.length) return seriesToDays(activeAnalytics.series)
+    return buildDays(eventList)
+  }, [activeAnalytics, eventList])
+  const maxDay = Math.max(1, ...daysList.map((day) => Math.max(day.views, day.downloads, day.comments)))
+  const periodDays = activeAnalytics?.days || daysList.length || 7
+  const currentMetrics = activeAnalytics ? periodMetricsOf(activeAnalytics.totals) : null
+  const previousMetrics = activeAnalytics?.previous ? periodMetricsOf(activeAnalytics.previous) : null
+  const denseChart = daysList.length > 14
+  const chartMinWidth = daysList.length > 14 ? `${daysList.length * (daysList.length > 31 ? 11 : 12)}px` : undefined
+  const showDayLabel = (index) => {
+    if (daysList.length <= 14) return true
+    if (index === 0 || index === daysList.length - 1) return true
+    if (daysList.length <= 31) return index % 5 === 0
+    return index % 15 === 0
+  }
+  const rangeLabel = activeAnalytics?.range
+    ? `${shortDateLabel(activeAnalytics.range.from)}–${shortDateLabel(activeAnalytics.range.to)}`
+    : ''
 
   const filteredEvents = useMemo(() => {
     if (filter === 'all') return eventList
@@ -156,7 +227,7 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
   }
 
   return (
-    <div className="flex flex-col pb-4">
+    <div className="flex flex-col pb-4" aria-busy={loading || undefined}>
       <div className="px-4 pt-4 pb-2 flex items-center justify-between gap-2">
         <span className="text-[11px] uppercase tracking-[0.16em] text-muted">Аналитика</span>
         <button
@@ -169,7 +240,30 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
         </button>
       </div>
 
-      <div className="grid grid-cols-2 gap-2 px-3">
+      {onDaysChange && (
+        <div className="px-3 pb-1 flex items-center gap-1.5" role="group" aria-label="Период аналитики">
+          {PERIODS.map((period) => {
+            const active = Number(days) === period.value
+            return (
+              <button
+                key={period.value}
+                type="button"
+                onClick={() => onDaysChange(period.value)}
+                aria-pressed={active}
+                className={`min-h-11 desktop:min-h-0 desktop:h-7 px-3 rounded-lg border text-xs desktop:text-[10px] font-medium transition-colors ${
+                  active
+                    ? 'bg-silver text-bg border-silver'
+                    : 'border-border text-muted hover:text-silver hover:border-silver/40'
+                }`}
+              >
+                {period.label}
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      <div className="grid grid-cols-2 gap-2 px-3 pt-2">
         {cards.map((card) => (
           <div key={card.label} className={`bg-panelLight/50 border border-border rounded-xl p-3 ${cards.length % 2 === 1 && card === cards[cards.length - 1] ? 'col-span-2' : ''}`}>
             <card.icon className="w-4 h-4 text-silver/60" />
@@ -179,32 +273,91 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
         ))}
       </div>
 
+      <div className="px-3 pt-3">
+        <div className="rounded-xl border border-border bg-bg/40 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-text">За {periodDays} дн.</span>
+            <span className="text-[10px] text-muted">
+              {loading && activeAnalytics ? 'Обновляем…' : rangeLabel}
+            </span>
+          </div>
+          {error ? (
+            <div role="alert" className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-danger">
+              <span className="min-w-0 flex-1">Не удалось загрузить сводку: {error}</span>
+              {onRetry && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="min-h-11 desktop:min-h-7 px-3 rounded-lg border border-border text-silver text-xs desktop:text-[10px] hover:border-silver/50 transition-colors"
+                >
+                  Повторить
+                </button>
+              )}
+            </div>
+          ) : currentMetrics ? (
+            <div className="mt-2 grid grid-cols-3 gap-2 text-center">
+              {[
+                { key: 'views', label: 'Просмотры' },
+                { key: 'downloads', label: 'Скачивания' },
+                { key: 'comments', label: 'Правки' },
+              ].map((metric) => {
+                const value = currentMetrics[metric.key]
+                const delta = previousMetrics ? deltaLabel(value, previousMetrics[metric.key]) : ''
+                return (
+                  <div key={metric.key} className="min-w-0">
+                    <div className="text-lg font-bold text-white tabular-nums leading-tight">{value}</div>
+                    <div className="text-[9px] uppercase tracking-wider text-muted">{metric.label}</div>
+                    {delta && (
+                      <div className={`text-[9px] mt-0.5 ${String(delta).startsWith('-') ? 'text-danger/90' : 'text-emerald-300/90'}`}>
+                        {delta} к пред. периоду
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          ) : loading ? (
+            <div className="mt-2 text-[11px] text-muted" role="status">Загружаем сводку…</div>
+          ) : (
+            <div className="mt-2 text-[10px] text-muted leading-relaxed">
+              Сводка по периодам временно недоступна — ниже показаны последние события.
+            </div>
+          )}
+        </div>
+      </div>
+
       <div className="px-4 pt-4 pb-2">
-        <div className="flex items-center justify-between">
-          <span className="text-[11px] uppercase tracking-[0.16em] text-muted">За 7 дней</span>
-          <span className="text-[9px] text-muted flex items-center gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] uppercase tracking-[0.16em] text-muted">За {periodDays} дн.</span>
+          <span className="text-[9px] text-muted flex flex-wrap items-center gap-x-2 gap-y-0.5 justify-end">
             <span className="inline-flex items-center gap-1"><span className="w-1.5 h-1.5 rounded-sm bg-silver inline-block" />просмотры</span>
             <span className="inline-flex items-center gap-1"><span className="w-1.5 h-1.5 rounded-sm bg-emerald-400 inline-block" />скачивания</span>
             <span className="inline-flex items-center gap-1"><span className="w-1.5 h-1.5 rounded-sm bg-[#ff453a] inline-block" />правки</span>
           </span>
         </div>
-        <div className="mt-3 flex items-end justify-between gap-1 h-24 px-1">
-          {days.map((day) => (
-            <div
-              key={day.key}
-              className="flex-1 flex flex-col items-center gap-1.5 min-w-0"
-              title={`${day.label}: просмотры ${day.views}, скачивания ${day.downloads}, правки ${day.comments}`}
-              role="img"
-              aria-label={`${day.label}: просмотры ${day.views}, скачивания ${day.downloads}, правки ${day.comments}`}
-            >
-              <div className="flex items-end justify-center gap-[2px] h-[68px] w-full">
-                <div className="w-1.5 rounded-t bg-silver/80" style={{ height: `${Math.max(2, (day.views / maxDay) * 68)}px` }} />
-                <div className="w-1.5 rounded-t bg-emerald-400/80" style={{ height: `${Math.max(2, (day.downloads / maxDay) * 68)}px` }} />
-                <div className="w-1.5 rounded-t bg-[#ff453a]/80" style={{ height: `${Math.max(2, (day.comments / maxDay) * 68)}px` }} />
+        <div className="mt-3 overflow-x-auto pb-1">
+          <div className="flex items-end justify-between gap-1 h-24 px-1" style={chartMinWidth ? { minWidth: chartMinWidth } : undefined}>
+            {daysList.map((day, index) => (
+              <div
+                key={day.key || index}
+                className={`${denseChart ? 'shrink-0 min-w-[9px]' : 'flex-1 min-w-0'} flex flex-col items-center gap-1.5`}
+                title={`${day.label}: просмотры ${day.views}, скачивания ${day.downloads}, правки ${day.comments}`}
+                role="img"
+                aria-label={`${day.label}: просмотры ${day.views}, скачивания ${day.downloads}, правки ${day.comments}`}
+              >
+                <div className="flex items-end justify-center gap-[2px] h-[68px] w-full">
+                  <div className={`${denseChart ? 'w-[3px]' : 'w-1.5'} rounded-t bg-silver/80`} style={{ height: `${Math.max(2, (day.views / maxDay) * 68)}px` }} />
+                  <div className={`${denseChart ? 'w-[3px]' : 'w-1.5'} rounded-t bg-emerald-400/80`} style={{ height: `${Math.max(2, (day.downloads / maxDay) * 68)}px` }} />
+                  <div className={`${denseChart ? 'w-[3px]' : 'w-1.5'} rounded-t bg-[#ff453a]/80`} style={{ height: `${Math.max(2, (day.comments / maxDay) * 68)}px` }} />
+                </div>
+                {showDayLabel(index) ? (
+                  <span className="text-[9px] text-muted truncate">{day.label}</span>
+                ) : (
+                  <span className="text-[9px] text-transparent select-none" aria-hidden="true">·</span>
+                )}
               </div>
-              <span className="text-[9px] text-muted truncate">{day.label}</span>
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
       </div>
 
@@ -306,6 +459,7 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
       )}
       <div className="px-3 py-2.5 mt-2 border-t border-border/60 text-[10px] text-muted/80 leading-relaxed">
         Просмотры, скачивания и гости — оценочная статистика: события приходят из браузера клиента и могут быть неточными.
+        Итоговые счётчики хранятся монотонно, а график за период и лента активности строятся по последним 2000 событиям.
       </div>
     </div>
   )

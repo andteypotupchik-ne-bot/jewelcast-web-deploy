@@ -1,22 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
-import { api, formatDate } from '../api'
+import { api, formatDate, formatBytes } from '../api'
 import Logo from '../components/ui/Logo'
 import Modal from '../components/ui/Modal'
 import UploadModal from '../components/UploadModal'
 import ShareModal from '../components/ShareModal'
 import ProfileModal from '../components/ProfileModal'
 import Tutorial from '../components/Tutorial'
+import RenameModelModal from '../components/RenameModelModal'
 import { Badge, Spinner } from '../components/ui/Bits'
+import {
+  subscribeNotifications, pushNotification, markAllRead, clearNotifications,
+} from '../notifications'
 import {
   UploadIcon, PlusIcon, LinkIcon, TrashIcon, EyeIcon, DownloadIcon, MessageIcon,
   CubeIcon, LogoutIcon, UserIcon, SearchIcon, ChevronDownIcon, CloseIcon, ClockIcon, TelegramIcon, ShieldIcon, BellIcon, PortfolioIcon,
+  MoreIcon, CopyIcon,
 } from '../components/ui/icons'
 
 const TOUR_KEY = 'jewelcast_tour_v1'
 const TELEGRAM_INTENT_KEY = 'jc_pending_telegram_connect'
 const DESKTOP_POINTER_QUERY = '(min-width: 1024px) and (pointer: fine)'
+const MAX_TAGS = 8
+const MAX_TAG_LENGTH = 24
+const CARD_MENU_ITEM = 'w-full min-h-12 px-3 rounded-xl text-sm text-silver hover:bg-panelLight active:bg-panelLight transition-colors flex items-center gap-3 text-left disabled:opacity-50 disabled:cursor-not-allowed'
 
 function useDesktopPointer() {
   const [matches, setMatches] = useState(() => (
@@ -43,6 +51,33 @@ function readTelegramIntent(consume = false) {
   } catch {
     return false
   }
+}
+
+function PencilIcon({ className = 'w-4 h-4' }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z" />
+      <path d="m13.5 6.5 3 3" />
+    </svg>
+  )
+}
+
+function modelTags(model) {
+  if (!Array.isArray(model?.tags)) return []
+  return model.tags
+    .map((tag) => (typeof tag === 'string' ? tag.trim() : ''))
+    .filter(Boolean)
+}
+
+function normalizeTag(raw) {
+  return String(raw ?? '').trim().replace(/^#+/, '').replace(/\s+/g, ' ').slice(0, MAX_TAG_LENGTH)
+}
+
+function lastClientActivity(model) {
+  const raw = model?.lastClientAt || (typeof model?.linkOpened === 'string' ? model.linkOpened : '')
+  if (!raw) return null
+  const time = new Date(raw).getTime()
+  return Number.isFinite(time) ? raw : null
 }
 
 function linkState(model) {
@@ -81,7 +116,9 @@ function describeRequestError(error, fallback) {
   if (status === 401) return 'Сессия истекла — войдите заново'
   if (status === 403) return hasServerMessage ? message : 'Недостаточно прав для этого действия'
   if (status === 404) return hasServerMessage ? message : 'Модель не найдена'
+  if (status === 409) return hasServerMessage ? message : 'Действие сейчас недоступно — попробуйте позже'
   if (status === 410) return hasServerMessage ? message : 'Модель больше недоступна'
+  if (status === 413) return hasServerMessage ? message : 'Недостаточно места в хранилище'
   if (status === 429) return hasServerMessage ? message : 'Слишком много запросов. Попробуйте позже.'
   if (status >= 500) return hasServerMessage ? message : 'Сервер временно недоступен. Попробуйте позже.'
   if (!status && (error instanceof TypeError || /failed to fetch|networkerror|network request failed|load failed/i.test(message))) {
@@ -89,6 +126,7 @@ function describeRequestError(error, fallback) {
   }
   return hasServerMessage ? message : fallback
 }
+
 const TOUR_STEPS = [
   {
     target: 'stats',
@@ -103,12 +141,12 @@ const TOUR_STEPS = [
   {
     target: 'filters',
     title: 'Поиск и фильтры',
-    text: 'Ищите модель по названию или файлу, фильтруйте по правкам и статусу ссылки.',
+    text: 'Ищите модель по названию, файлу или тегу, фильтруйте по правкам и статусу ссылки.',
   },
   {
     target: 'models',
     title: 'Карточки моделей',
-    text: 'Откройте модель, чтобы смотреть 3D, правки и аналитику. Кнопка-ссылка создаёт ссылку клиенту, корзина удаляет модель.',
+    text: 'Откройте модель, чтобы смотреть 3D, правки и аналитику. Кнопка-ссылка создаёт ссылку клиенту, меню «Ещё» — переименование, теги, копия и корзина.',
   },
   {
     target: 'profile',
@@ -133,18 +171,48 @@ const SORTS = [
   { id: 'oldest', label: 'Сначала старые' },
   { id: 'name', label: 'По названию' },
   { id: 'comments', label: 'Больше правок' },
+  { id: 'activity', label: 'По активности клиента' },
 ]
 
 const FILTERS = [
   { id: 'all', label: 'Все' },
   { id: 'comments', label: 'С правками' },
   { id: 'live', label: 'Ссылка активна' },
+  { id: 'attention', label: 'Нужна новая ссылка' },
   { id: 'draft', label: 'Без ссылки' },
 ]
+
+const FILTER_IDS = new Set(FILTERS.map((item) => item.id))
+const SORT_IDS = new Set(SORTS.map((item) => item.id))
 
 export default function Library() {
   const { user, logout } = useAuth()
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const rawFilter = searchParams.get('filter') || 'all'
+  const filter = FILTER_IDS.has(rawFilter) ? rawFilter : 'all'
+  const rawSort = searchParams.get('sort') || 'newest'
+  const sort = SORT_IDS.has(rawSort) ? rawSort : 'newest'
+  const query = searchParams.get('q') || ''
+  const tagFilter = searchParams.get('tag') || ''
+  const updateParams = useCallback((patch) => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === '' || value == null || (key === 'filter' && value === 'all') || (key === 'sort' && value === 'newest')) {
+          next.delete(key)
+        } else {
+          next.set(key, String(value))
+        }
+      }
+      return next
+    }, { replace: true })
+  }, [setSearchParams])
+  const setQuery = useCallback((value) => updateParams({ q: value }), [updateParams])
+  const setFilter = useCallback((value) => updateParams({ filter: value }), [updateParams])
+  const setSort = useCallback((value) => updateParams({ sort: value }), [updateParams])
+  const setTagFilter = useCallback((value) => updateParams({ tag: value }), [updateParams])
+  const resetFilters = useCallback(() => updateParams({ q: '', filter: 'all', tag: '' }), [updateParams])
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
@@ -155,9 +223,14 @@ export default function Library() {
   const [deleteTarget, setDeleteTarget] = useState(null)
   const [removing, setRemoving] = useState(false)
   const [busyId, setBusyId] = useState('')
-  const [query, setQuery] = useState('')
-  const [sort, setSort] = useState('newest')
-  const [filter, setFilter] = useState('all')
+  const [view, setView] = useState('active')
+  const [trash, setTrash] = useState({ loaded: false, loading: false, error: '', models: [] })
+  const [restoringId, setRestoringId] = useState('')
+  const [duplicatingId, setDuplicatingId] = useState('')
+  const [cardMenuId, setCardMenuId] = useState('')
+  const [tagTarget, setTagTarget] = useState(null)
+  const [renameTarget, setRenameTarget] = useState(null)
+  const [toastAction, setToastAction] = useState(null)
   const [profileOpen, setProfileOpen] = useState(false)
   const [profileAutoConnect, setProfileAutoConnect] = useState(false)
   const [tourOpen, setTourOpen] = useState(false)
@@ -169,13 +242,28 @@ export default function Library() {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false)
   const isDesktopPointer = useDesktopPointer()
   const loadSeqRef = useRef(0)
+  const trashSeqRef = useRef(0)
   const notifOpenRef = useRef(false)
   const notifButtonRef = useRef(null)
   const profileButtonRef = useRef(null)
+  const userId = user?.id || ''
+  const userIdRef = useRef(userId)
+  userIdRef.current = userId
 
   useEffect(() => {
     notifOpenRef.current = notifOpen
   }, [notifOpen])
+
+  // Поиск/фильтры/сортировка/тег хранятся прямо в URL (replace): при возврате
+  // «Назад» из модели библиотека восстанавливает состояние из query-параметров.
+  useEffect(() => {
+    if (!cardMenuId) return undefined
+    const onKey = (event) => {
+      if (event.key === 'Escape') setCardMenuId('')
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [cardMenuId])
 
   useEffect(() => {
     if (isDesktopPointer) setProfileMenuOpen(false)
@@ -197,6 +285,24 @@ export default function Library() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [profileMenuOpen, notifOpen])
+
+  // Постоянный центр уведомлений: localStorage по ключу пользователя,
+  // общий с ModelWorkspace (события SSE из обоих экранов попадают сюда).
+  useEffect(() => {
+    if (!userId) {
+      setNotifications([])
+      setUnread(0)
+      return undefined
+    }
+    const apply = (items) => {
+      setNotifications(items)
+      setUnread(items.filter((item) => !item.read).length)
+    }
+    const unsubscribe = subscribeNotifications(userId, apply)
+    return () => {
+      unsubscribe?.()
+    }
+  }, [userId])
 
   const tourSteps = useMemo(() => TOUR_STEPS.map((step) => (
     step.target === 'help' && !isDesktopPointer
@@ -244,12 +350,16 @@ export default function Library() {
     load()
     return () => {
       loadSeqRef.current += 1
+      trashSeqRef.current += 1
     }
   }, [load])
 
   useEffect(() => {
     if (!liveToast) return
-    const timer = setTimeout(() => setLiveToast(''), 3400)
+    const timer = setTimeout(() => {
+      setLiveToast('')
+      setToastAction(null)
+    }, 3400)
     return () => clearTimeout(timer)
   }, [liveToast])
 
@@ -264,6 +374,7 @@ export default function Library() {
       const notice = sessionStorage.getItem('jc_notice')
       if (notice) {
         sessionStorage.removeItem('jc_notice')
+        setToastAction(null)
         setLiveToast(notice)
       }
     } catch {
@@ -303,6 +414,18 @@ export default function Library() {
       }
       if (!payload || payload.kind === 'connected') return
       scheduleLoad()
+      const currentUserId = userIdRef.current
+      const deliver = (item) => {
+        if (currentUserId) {
+          pushNotification(currentUserId, item)
+          if (notifOpenRef.current) markAllRead(currentUserId)
+        } else {
+          setNotifications((prev) => [item, ...prev].slice(0, 50))
+          if (!notifOpenRef.current) setUnread((value) => value + 1)
+        }
+        setToastAction(null)
+        setLiveToast(item.text)
+      }
       if (payload.kind === 'event' && payload.event) {
         const ev = payload.event
         if (ev.meta?.kind === 'designer') return
@@ -315,15 +438,34 @@ export default function Library() {
         else if (ev.type === 'comment') text = `${who} оставил правку в «${modelName}»`
         else if (ev.type === 'no-edits') text = `${who}: всё готово — ссылка закрыта («${modelName}»)`
         if (!text) return
-        const item = {
+        deliver({
           id: ev.id || `${Date.now()}-${Math.random()}`,
           text,
-          at: ev.at,
+          at: ev.at || new Date().toISOString(),
           modelId: payload.modelId,
-        }
-        setNotifications((prev) => [item, ...prev].slice(0, 30))
-        if (!notifOpenRef.current) setUnread((value) => value + 1)
-        setLiveToast(text)
+          token: payload.token || null,
+          kind: ev.type,
+        })
+      } else if (payload.kind === 'comment-added' && payload.authorType === 'client') {
+        const modelName = payload.modelName || 'модель'
+        deliver({
+          id: `comment-added:${payload.commentId || payload.id || payload.at || Date.now()}`,
+          text: `Клиент оставил новую правку в «${modelName}»`,
+          at: payload.at || payload.comment?.createdAt || new Date().toISOString(),
+          modelId: payload.modelId,
+          token: payload.token || null,
+          kind: 'comment-added',
+        })
+      } else if (payload.kind === 'comment-updated' && payload.authorType === 'client') {
+        const modelName = payload.modelName || 'модель'
+        deliver({
+          id: `comment-updated:${payload.commentId || payload.id || payload.at || Date.now()}`,
+          text: `Клиент обновил правку в «${modelName}»`,
+          at: payload.at || payload.comment?.updatedAt || new Date().toISOString(),
+          modelId: payload.modelId,
+          token: payload.token || null,
+          kind: 'comment-updated',
+        })
       }
     }
     return () => {
@@ -376,37 +518,68 @@ export default function Library() {
 
   const models = data?.models || []
   const totals = data?.totals
+  const usage = data?.usage || null
   const isDemo = Boolean(user?.isDemo)
+
+  const allTags = useMemo(() => {
+    const map = new Map()
+    for (const model of models) {
+      for (const tag of modelTags(model)) {
+        map.set(tag, (map.get(tag) || 0) + 1)
+      }
+    }
+    if (tagFilter && !map.has(tagFilter)) map.set(tagFilter, 0)
+    return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0], 'ru'))
+  }, [models, tagFilter])
 
   const filteredModels = useMemo(() => {
     const search = query.trim().toLowerCase()
     const list = models.filter((model) => {
-      if (search && !`${model.name} ${model.fileName}`.toLowerCase().includes(search)) return false
+      if (search) {
+        const haystack = [model.name, model.fileName, ...modelTags(model)].filter(Boolean).join(' ').toLowerCase()
+        if (!haystack.includes(search)) return false
+      }
+      if (tagFilter && !modelTags(model).some((tag) => tag.toLowerCase() === tagFilter.toLowerCase())) return false
+      const state = linkState(model)
       if (filter === 'comments' && !(model.counts?.comments > 0)) return false
-      if (filter === 'live' && linkState(model) !== 'active') return false
-      if (filter === 'draft' && linkState(model) !== 'none') return false
+      if (filter === 'live' && state !== 'active') return false
+      if (filter === 'attention' && !['finished', 'revoked', 'expired'].includes(state)) return false
+      if (filter === 'draft' && state !== 'none') return false
       return true
     })
     const sorted = [...list]
-    if (sort === 'newest') sorted.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
-    if (sort === 'oldest') sorted.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))
-    if (sort === 'name') sorted.sort((a, b) => a.name.localeCompare(b.name, 'ru'))
+    const timeOf = (value) => {
+      const time = new Date(value).getTime()
+      return Number.isFinite(time) ? time : 0
+    }
+    if (sort === 'newest') sorted.sort((a, b) => timeOf(b.createdAt) - timeOf(a.createdAt))
+    if (sort === 'oldest') sorted.sort((a, b) => timeOf(a.createdAt) - timeOf(b.createdAt))
+    if (sort === 'name') sorted.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ru'))
     if (sort === 'comments') sorted.sort((a, b) => (b.counts?.comments || 0) - (a.counts?.comments || 0))
+    if (sort === 'activity') {
+      sorted.sort((a, b) => {
+        const ta = timeOf(lastClientActivity(a))
+        const tb = timeOf(lastClientActivity(b))
+        if (ta !== tb) return tb - ta
+        return timeOf(b.createdAt) - timeOf(a.createdAt)
+      })
+    }
     return sorted
-  }, [models, query, sort, filter])
+  }, [models, query, sort, filter, tagFilter])
 
   const filterCounts = useMemo(() => {
-    const counts = { all: models.length, comments: 0, live: 0, draft: 0 }
+    const counts = { all: models.length, comments: 0, live: 0, attention: 0, draft: 0 }
     for (const model of models) {
       if (model.counts?.comments > 0) counts.comments += 1
       const state = linkState(model)
       if (state === 'active') counts.live += 1
       else if (state === 'none') counts.draft += 1
+      else counts.attention += 1
     }
     return counts
   }, [models])
 
-  const isFiltering = Boolean(query.trim()) || filter !== 'all'
+  const isFiltering = Boolean(query.trim()) || filter !== 'all' || Boolean(tagFilter)
 
   const openModel = (model) => {
     setActionError('')
@@ -419,6 +592,18 @@ export default function Library() {
       return
     }
     navigate(`/model/${model.id}`)
+  }
+
+  const handleNotificationClick = (item) => {
+    setNotifOpen(false)
+    if (isDemo) {
+      const target = models.find((model) => model.id === item.modelId)
+      if (target) openModel(target)
+      else if (item.token) navigate(`/v/${item.token}`)
+      return
+    }
+    if (item.modelId) navigate(`/model/${item.modelId}`)
+    else if (item.token) navigate(`/v/${item.token}`)
   }
 
   const openShare = async (model) => {
@@ -455,7 +640,108 @@ export default function Library() {
     }
   }
 
+  const openTags = (model) => {
+    setCardMenuId('')
+    setActionError('')
+    setTagTarget(model)
+  }
+
+  const submitTags = async (nextTags) => {
+    const target = tagTarget
+    if (!target) return
+    const result = await api.updateModel(target.id, { tags: nextTags })
+    const savedTags = Array.isArray(result?.model?.tags) ? result.model.tags : nextTags
+    setData((prev) => prev && {
+      ...prev,
+      models: prev.models.map((m) => (m.id === target.id ? { ...m, ...result?.model, tags: savedTags } : m)),
+    })
+    setToastAction(null)
+    setLiveToast('Теги сохранены')
+  }
+
+  const openRename = (model) => {
+    setCardMenuId('')
+    setActionError('')
+    setRenameTarget(model)
+  }
+
+  const submitRename = async (nextName) => {
+    const target = renameTarget
+    if (!target) return
+    const result = await api.updateModel(target.id, { name: nextName })
+    const savedName = result?.model?.name || nextName
+    setData((prev) => prev && {
+      ...prev,
+      models: prev.models.map((m) => (m.id === target.id ? { ...m, ...result?.model, name: savedName } : m)),
+    })
+    setToastAction(null)
+    setLiveToast('Название модели сохранено')
+  }
+
+  const duplicateModel = async (model) => {
+    if (duplicatingId) return
+    setCardMenuId('')
+    setActionError('')
+    setDuplicatingId(model.id)
+    try {
+      const result = await api.request(`/api/models/${encodeURIComponent(model.id)}/duplicate`, { method: 'POST' })
+      const created = result?.model || result?.copy || null
+      const newId = created?.id || result?.id || result?.modelId || ''
+      setLiveToast(newId ? `Создана копия «${created?.name || model.name}»` : 'Копия модели создана')
+      setToastAction(newId ? { label: 'Открыть', modelId: newId } : null)
+      await load()
+    } catch (err) {
+      setActionError(describeRequestError(err, 'Не удалось создать копию модели'))
+    } finally {
+      setDuplicatingId('')
+    }
+  }
+
+  const loadTrash = useCallback(async () => {
+    const seq = ++trashSeqRef.current
+    setTrash((prev) => ({ ...prev, loading: true, error: '' }))
+    try {
+      const result = await api.request('/api/models?trash=1')
+      if (seq !== trashSeqRef.current) return
+      const list = Array.isArray(result?.models) ? result.models : []
+      setTrash({ loaded: true, loading: false, error: '', models: list })
+    } catch (err) {
+      if (seq !== trashSeqRef.current) return
+      setTrash((prev) => ({
+        ...prev,
+        loading: false,
+        error: describeRequestError(err, 'Не удалось загрузить корзину'),
+      }))
+    }
+  }, [])
+
+  const switchView = (next) => {
+    if (next === view) return
+    setView(next)
+    setCardMenuId('')
+    setActionError('')
+    if (next === 'trash') loadTrash()
+  }
+
+  const restoreModel = async (item) => {
+    if (restoringId) return
+    setActionError('')
+    setRestoringId(item.id)
+    try {
+      await api.request(`/api/models/${encodeURIComponent(item.id)}/restore`, { method: 'POST' })
+      setTrash((prev) => ({ ...prev, models: prev.models.filter((model) => model.id !== item.id) }))
+      setToastAction(null)
+      setLiveToast(`Модель «${item.name || 'Без названия'}» восстановлена`)
+      await load()
+    } catch (err) {
+      setActionError(describeRequestError(err, 'Не удалось восстановить модель'))
+    } finally {
+      setRestoringId('')
+    }
+  }
+
   const openDelete = (model) => {
+    setCardMenuId('')
     setActionError('')
     setDeleteError('')
     setDeleteTarget(model)
@@ -479,16 +765,23 @@ export default function Library() {
         ...prev,
         models: prev.models.filter((model) => model.id !== target.id),
       })
+      setTrash((prev) => ({ ...prev, loaded: false, models: [] }))
       setDeleteTarget(null)
+      setToastAction(null)
+      setLiveToast('Модель перемещена в корзину')
       await load()
     } catch (err) {
-      setDeleteError(describeRequestError(err, 'Не удалось удалить модель'))
+      setDeleteError(describeRequestError(err, 'Не удалось переместить модель в корзину'))
     } finally {
       setRemoving(false)
     }
   }
 
   const handleLogout = async () => {
+    setNotifOpen(false)
+    setProfileMenuOpen(false)
+    setNotifications([])
+    setUnread(0)
     await logout()
     navigate('/', { replace: true })
   }
@@ -513,6 +806,7 @@ export default function Library() {
   )
 
   const userInitial = user?.name?.trim()?.[0] || ''
+  const shareModel = share.id ? models.find((model) => model.id === share.id) || null : null
 
   return (
     <div className="brand-bg min-h-screen bg-bg text-text">
@@ -536,11 +830,14 @@ export default function Library() {
                   const next = !notifOpen
                   notifOpenRef.current = next
                   setNotifOpen(next)
-                  if (next) setUnread(0)
+                  if (next) {
+                    if (userId) markAllRead(userId)
+                    setUnread(0)
+                  }
                   setProfileMenuOpen(false)
                 }}
                 title="Уведомления"
-                aria-label="Уведомления"
+                aria-label={`Уведомления${unread > 0 ? `, ${unread} новых` : ''}`}
                 aria-haspopup="true"
                 aria-expanded={notifOpen}
                 aria-controls="library-notifications"
@@ -569,11 +866,20 @@ export default function Library() {
                   className="brand-glass fixed right-3 top-[calc(4.5rem+env(safe-area-inset-top,0px))] desktop:absolute desktop:right-0 desktop:top-[calc(100%+8px)] w-[min(92vw,340px)] desktop:w-[min(88vw,340px)] bg-panel border border-border rounded-xl shadow-2xl z-50 overflow-hidden"
                 >
                   <div className="flex items-center justify-between px-3 py-1.5 border-b border-border">
-                    <span className="text-[10px] uppercase tracking-[0.16em] text-muted">Уведомления</span>
+                    <span className="text-[10px] uppercase tracking-[0.16em] text-muted">
+                      Уведомления{notifications.length > 0 ? ` · ${notifications.length}` : ''}
+                    </span>
                     <button
                       type="button"
-                      onClick={() => setNotifications([])}
-                      className="min-h-11 desktop:min-h-6 px-2 rounded-lg text-[10px] text-muted hover:text-silver hover:bg-panelLight transition-colors inline-flex items-center"
+                      onClick={() => {
+                        if (userId) clearNotifications(userId)
+                        else {
+                          setNotifications([])
+                          setUnread(0)
+                        }
+                      }}
+                      disabled={notifications.length === 0}
+                      className="min-h-11 desktop:min-h-6 px-2 rounded-lg text-[10px] text-muted hover:text-silver hover:bg-panelLight transition-colors inline-flex items-center disabled:opacity-40 disabled:hover:bg-transparent"
                     >
                       Очистить
                     </button>
@@ -587,19 +893,16 @@ export default function Library() {
                       <button
                         key={item.id}
                         type="button"
-                        onClick={() => {
-                          setNotifOpen(false)
-                          if (isDemo) {
-                            const target = models.find((model) => model.id === item.modelId)
-                            if (target) openModel(target)
-                          } else if (item.modelId) {
-                            navigate(`/model/${item.modelId}`)
-                          }
-                        }}
-                        className="w-full min-h-12 text-left px-2.5 py-2 rounded-lg hover:bg-panelLight/70 transition-colors"
+                        onClick={() => handleNotificationClick(item)}
+                        className={`w-full min-h-12 text-left px-2.5 py-2 rounded-lg hover:bg-panelLight/70 transition-colors flex items-start gap-2 ${
+                          item.read ? '' : 'bg-silver/[0.06]'
+                        }`}
                       >
-                        <div className="text-[11px] text-silver leading-snug">{item.text}</div>
-                        <div className="text-[10px] text-muted mt-0.5">{formatDate(item.at)}</div>
+                        <span className={`mt-1.5 w-1.5 h-1.5 rounded-full shrink-0 ${item.read ? 'bg-transparent' : 'bg-[#ff453a]'}`} aria-hidden="true" />
+                        <span className="min-w-0 flex-1">
+                          <span className={`block text-[11px] leading-snug ${item.read ? 'text-muted' : 'text-silver font-medium'}`}>{item.text}</span>
+                          <span className="block text-[10px] text-muted mt-0.5">{formatDate(item.at)}</span>
+                        </span>
                       </button>
                     ))}
                   </div>
@@ -807,7 +1110,7 @@ export default function Library() {
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 md:px-6 py-8 md:py-10">
+      <main id="main-content" className="max-w-6xl mx-auto px-4 md:px-6 py-8 md:py-10">
         {isDemo && (
           <div className="mb-6 flex flex-col sm:flex-row sm:items-center gap-3 rounded-2xl border border-amber-400/30 bg-amber-400/10 px-4 py-3.5">
             <div className="flex items-start gap-3 min-w-0 flex-1">
@@ -855,6 +1158,61 @@ export default function Library() {
           )}
         </div>
 
+        {data && usage && (
+          <div className="mt-5 grid sm:grid-cols-2 gap-3">
+            <UsageBar
+              label="Модели"
+              value={Number(usage.activeCount) || 0}
+              max={Number(usage.maxModels) || 0}
+              text={`${formatNumber(usage.activeCount || 0)} / ${formatNumber(usage.maxModels || 0)}`}
+            />
+            <UsageBar
+              label="Хранилище"
+              value={Number(usage.usedBytes) || 0}
+              max={Number(usage.maxBytes) || 0}
+              text={`${formatBytes(Number(usage.usedBytes) || 0)} / ${formatBytes(Number(usage.maxBytes) || 0)}`}
+            />
+          </div>
+        )}
+
+        {data && !isDemo && (
+          <div className="mt-6 flex items-center gap-2">
+            <div role="tablist" aria-label="Разделы библиотеки" className="inline-flex rounded-xl border border-border bg-panel p-1">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === 'active'}
+                onClick={() => switchView('active')}
+                className={`h-11 desktop:h-9 px-4 rounded-lg text-xs font-semibold transition-colors inline-flex items-center gap-1.5 ${
+                  view === 'active' ? 'bg-silver text-bg' : 'text-muted hover:text-silver'
+                }`}
+              >
+                Модели
+                <span className={`min-w-[16px] h-4 px-1 rounded-full text-[10px] inline-flex items-center justify-center ${
+                  view === 'active' ? 'bg-bg/15 text-bg/70' : 'bg-panelLight text-muted'
+                }`}>{models.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === 'trash'}
+                onClick={() => switchView('trash')}
+                className={`h-11 desktop:h-9 px-4 rounded-lg text-xs font-semibold transition-colors inline-flex items-center gap-1.5 ${
+                  view === 'trash' ? 'bg-silver text-bg' : 'text-muted hover:text-silver'
+                }`}
+              >
+                <TrashIcon className="w-3.5 h-3.5" />
+                Корзина
+                {trash.loaded && trash.models.length > 0 && (
+                  <span className={`min-w-[16px] h-4 px-1 rounded-full text-[10px] inline-flex items-center justify-center ${
+                    view === 'trash' ? 'bg-bg/15 text-bg/70' : 'bg-panelLight text-muted'
+                  }`}>{trash.models.length}</span>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
         {data && loadError && (
           <div role="alert" className="mt-6 flex flex-wrap items-center justify-between gap-2 text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">
             <span className="min-w-0 flex-1">{loadError}</span>
@@ -870,7 +1228,7 @@ export default function Library() {
           </div>
         )}
 
-        {data && (
+        {data && view === 'active' && (
         <div data-tour="filters" className="mt-8 flex flex-col gap-3 rounded-xl">
           <div className="flex flex-col sm:flex-row gap-2">
             <div className="relative flex-1">
@@ -878,7 +1236,7 @@ export default function Library() {
               <input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="Поиск по названию или файлу"
+                placeholder="Поиск по названию, файлу или тегу"
                 aria-label="Поиск моделей"
                 className="w-full h-11 desktop:h-10 pl-9 pr-11 bg-panel border border-border rounded-lg text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition"
               />
@@ -897,9 +1255,9 @@ export default function Library() {
             <div className="relative shrink-0">
               <select
                 value={sort}
-                onChange={(event) => setSort(event.target.value)}
+                onChange={(event) => setSort(SORT_IDS.has(event.target.value) ? event.target.value : 'newest')}
                 aria-label="Сортировка"
-                className="appearance-none w-full sm:w-[190px] h-11 desktop:h-10 pl-3 pr-9 bg-panel border border-border rounded-lg text-base desktop:text-xs text-silver outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition cursor-pointer"
+                className="appearance-none w-full sm:w-[210px] h-11 desktop:h-10 pl-3 pr-9 bg-panel border border-border rounded-lg text-base desktop:text-xs text-silver outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition cursor-pointer"
               >
                 {SORTS.map((option) => (
                   <option key={option.id} value={option.id}>{option.label}</option>
@@ -910,7 +1268,7 @@ export default function Library() {
           </div>
 
           <div className="flex items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-1.5 pb-0.5 sm:flex-nowrap sm:overflow-x-auto">
+            <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
               {FILTERS.map((option) => {
                 const active = filter === option.id
                 return (
@@ -941,10 +1299,48 @@ export default function Library() {
                   : 'Пока пусто'}
             </div>
           </div>
+
+          {allTags.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Фильтр по тегам">
+              <span className="text-[10px] uppercase tracking-[0.14em] text-muted mr-1">Теги:</span>
+              {allTags.map(([tag, count]) => {
+                const active = tagFilter.toLowerCase() === tag.toLowerCase() && Boolean(tagFilter)
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => setTagFilter(active ? '' : tag)}
+                    aria-pressed={active}
+                    className={`h-11 px-3 desktop:h-8 rounded-full border text-xs desktop:text-[11px] font-medium whitespace-nowrap transition-colors ${
+                      active
+                        ? 'bg-silver text-bg border-silver'
+                        : 'border-border text-muted hover:text-silver hover:border-silver/40'
+                    }`}
+                  >
+                    #{tag}
+                    <span className={`ml-1.5 min-w-[16px] h-4 px-1 rounded-full text-[10px] inline-flex items-center justify-center ${
+                      active ? 'bg-bg/15 text-bg/70' : 'bg-panelLight text-muted'
+                    }`}>{count}</span>
+                  </button>
+                )
+              })}
+              {tagFilter && (
+                <button
+                  type="button"
+                  onClick={() => setTagFilter('')}
+                  className="h-11 desktop:h-8 px-2 rounded-lg text-[11px] text-muted hover:text-silver underline underline-offset-2 transition-colors"
+                >
+                  Сбросить тег
+                </button>
+              )}
+            </div>
+          )}
         </div>
         )}
 
         <div data-tour="models" className="rounded-2xl">
+        {view === 'active' && (
+        <>
         {!data && !loadError && (
           <div className="mt-4 grid sm:grid-cols-2 lg:grid-cols-3 gap-4" aria-hidden="true">
             {Array.from({ length: 6 }).map((_, index) => (
@@ -986,7 +1382,7 @@ export default function Library() {
             <div className="text-xs text-muted mt-1">Попробуйте другое название или сбросьте фильтры.</div>
             <button
               type="button"
-              onClick={() => { setQuery(''); setFilter('all') }}
+              onClick={resetFilters}
               className="mt-4 h-11 px-4 desktop:h-9 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition"
             >
               Сбросить фильтры
@@ -1015,6 +1411,10 @@ export default function Library() {
         <div className="mt-4 grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {filteredModels.map((model) => {
             const link = linkPresentation(model)
+            const counts = model.counts || {}
+            const tags = modelTags(model)
+            const lastActivity = lastClientActivity(model)
+            const menuOpen = cardMenuId === model.id
             const shareTitle = link.state === 'active'
               ? 'Ссылка для клиента'
               : link.state === 'finished'
@@ -1027,13 +1427,13 @@ export default function Library() {
             return (
             <article
               key={model.id}
-              className="brand-card group bg-panel border border-border rounded-2xl overflow-hidden hover:border-silver/40 transition-colors flex flex-col"
+              className="brand-card group relative bg-panel border border-border rounded-2xl hover:border-silver/40 transition-colors flex flex-col"
             >
               <button
                 type="button"
                 onClick={() => openModel(model)}
                 aria-label={isDemo ? `Открыть публичную ссылку модели ${model.name}` : `Открыть модель ${model.name}`}
-                className="relative h-44 bg-gradient-to-br from-panelLight to-bg flex items-center justify-center overflow-hidden text-left"
+                className="relative h-44 rounded-t-2xl bg-gradient-to-br from-panelLight to-bg flex items-center justify-center overflow-hidden text-left"
               >
                 {model.thumbnail ? (
                   <img
@@ -1047,9 +1447,9 @@ export default function Library() {
                   <CubeIcon className="w-14 h-14 text-border" />
                 )}
                 <div className="absolute top-2.5 left-2.5 flex flex-wrap gap-1.5">
-                  {model.counts.comments > 0 && (
+                  {counts.comments > 0 && (
                     <Badge tone="danger">
-                      {model.counts.comments} {plural(model.counts.comments, ['правка', 'правки', 'правок'])}
+                      {counts.comments} {plural(counts.comments, ['правка', 'правки', 'правок'])}
                     </Badge>
                   )}
                   {model.partsCount > 0 && <Badge tone="silver">{model.partsCount} дет.</Badge>}
@@ -1072,53 +1472,265 @@ export default function Library() {
                       <span className={`w-1.5 h-1.5 rounded-full ${link.dot}`} />
                       {link.label}
                     </div>
+                    <div className="mt-1 inline-flex items-center gap-1.5 text-[10px] text-muted">
+                      <ClockIcon className="w-3 h-3 shrink-0" />
+                      {lastActivity
+                        ? `Последняя активность: ${formatDate(lastActivity)}`
+                        : model.linkOpened === true
+                          ? 'Ссылку открывали'
+                          : 'Ссылку ещё не открывали'}
+                    </div>
                   </div>
                 </div>
 
+                {(tags.length > 0 || !isDemo) && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    {tags.map((tag) => {
+                      const activeTag = Boolean(tagFilter) && tagFilter.toLowerCase() === tag.toLowerCase()
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => setTagFilter(Boolean(tagFilter) && tagFilter.toLowerCase() === tag.toLowerCase() ? '' : tag)}
+                          aria-pressed={activeTag}
+                          title={`Фильтр по тегу #${tag}`}
+                          className={`h-11 desktop:h-7 px-2.5 rounded-full border text-[11px] transition-colors ${
+                            activeTag
+                              ? 'bg-silver text-bg border-silver'
+                              : 'border-border text-muted hover:text-silver hover:border-silver/40'
+                          }`}
+                        >
+                          #{tag}
+                        </button>
+                      )
+                    })}
+                    {!isDemo && (
+                      <button
+                        type="button"
+                        onClick={() => openTags(model)}
+                        className="h-11 desktop:h-7 px-2.5 rounded-full border border-dashed border-border text-[11px] text-muted hover:text-silver hover:border-silver/40 transition-colors inline-flex items-center gap-1"
+                      >
+                        {tags.length ? 'Изменить теги' : 'Добавить теги'}
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="mt-3 flex items-center gap-3 text-[11px] text-muted">
-                  <span className="inline-flex items-center gap-1" title="Просмотры"><EyeIcon className="w-3.5 h-3.5" />{formatNumber(model.counts.views)}</span>
-                  <span className="inline-flex items-center gap-1" title="Скачивания"><DownloadIcon className="w-3.5 h-3.5" />{formatNumber(model.counts.downloads)}</span>
-                  <span className="inline-flex items-center gap-1" title="Правки"><MessageIcon className="w-3.5 h-3.5" />{formatNumber(model.counts.comments)}</span>
-                  <span className="ml-auto inline-flex items-center gap-1" title="Посетители"><UserIcon className="w-3.5 h-3.5" />{formatNumber(model.counts.visitors)}</span>
+                  <span className="inline-flex items-center gap-1" title="Просмотры"><EyeIcon className="w-3.5 h-3.5" />{formatNumber(counts.views)}</span>
+                  <span className="inline-flex items-center gap-1" title="Скачивания"><DownloadIcon className="w-3.5 h-3.5" />{formatNumber(counts.downloads)}</span>
+                  <span className="inline-flex items-center gap-1" title="Правки"><MessageIcon className="w-3.5 h-3.5" />{formatNumber(counts.comments)}</span>
+                  <span className="ml-auto inline-flex items-center gap-1" title="Посетители"><UserIcon className="w-3.5 h-3.5" />{formatNumber(counts.visitors)}</span>
                 </div>
 
-                <div className="mt-4 pt-3 border-t border-border/70 flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openModel(model)}
-                    className="flex-1 h-11 desktop:h-9 px-3 rounded-lg bg-panelLight border border-border text-xs font-semibold text-silver hover:border-silver/40 transition"
-                  >
-                    Открыть
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openShare(model)}
-                    disabled={busyId === model.id}
-                    title={shareTitle}
-                    aria-label={shareTitle}
-                    className="h-11 px-2.5 desktop:w-9 desktop:h-9 desktop:px-0 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition inline-flex items-center justify-center gap-1.5 disabled:opacity-40 shrink-0"
-                  >
-                    {busyId === model.id ? <Spinner className="w-4 h-4" /> : <LinkIcon className="w-4 h-4" />}
-                    <span className="desktop:hidden text-[11px] font-medium">Ссылка</span>
-                  </button>
-                  {!isDemo && (
+                <div className="mt-auto pt-4">
+                  <div className="pt-3 border-t border-border/70 flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => openDelete(model)}
-                      title="Удалить модель"
-                      aria-label="Удалить модель"
-                      className="h-11 px-2.5 desktop:w-9 desktop:h-9 desktop:px-0 rounded-lg border border-border text-muted hover:text-danger hover:border-danger/40 transition inline-flex items-center justify-center gap-1.5 shrink-0"
+                      onClick={() => openModel(model)}
+                      className="flex-1 min-w-0 h-11 desktop:h-9 px-3 rounded-lg bg-panelLight border border-border text-xs font-semibold text-silver hover:border-silver/40 transition"
                     >
-                      <TrashIcon className="w-4 h-4" />
-                      <span className="desktop:hidden text-[11px] font-medium">Удалить</span>
+                      Открыть
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() => openShare(model)}
+                      disabled={busyId === model.id}
+                      title={shareTitle}
+                      aria-label={shareTitle}
+                      className="h-11 px-2.5 desktop:w-9 desktop:h-9 desktop:px-0 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition inline-flex items-center justify-center gap-1.5 disabled:opacity-40 shrink-0"
+                    >
+                      {busyId === model.id ? <Spinner className="w-4 h-4" /> : <LinkIcon className="w-4 h-4" />}
+                      <span className="desktop:hidden text-[11px] font-medium">Ссылка</span>
+                    </button>
+                    {!isDemo && (
+                      <div className="relative shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setCardMenuId((current) => (current === model.id ? '' : model.id))}
+                          disabled={duplicatingId === model.id}
+                          title="Ещё действия"
+                          aria-label={`Ещё действия для модели ${model.name}`}
+                          aria-haspopup="menu"
+                          aria-expanded={menuOpen}
+                          aria-controls={`card-menu-${model.id}`}
+                          className={`h-11 px-2.5 desktop:w-9 desktop:h-9 desktop:px-0 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50 ${
+                            menuOpen ? 'bg-panelLight text-white border-silver/40' : ''
+                          }`}
+                        >
+                          {duplicatingId === model.id ? <Spinner className="w-4 h-4" /> : <MoreIcon className="w-4 h-4" />}
+                          <span className="desktop:hidden text-[11px] font-medium">
+                            {duplicatingId === model.id ? 'Копия…' : 'Ещё'}
+                          </span>
+                        </button>
+                        {menuOpen && (
+                          <>
+                            <button
+                              type="button"
+                              aria-label="Закрыть меню действий"
+                              tabIndex={-1}
+                              className="fixed inset-0 z-30 cursor-default"
+                              onClick={() => setCardMenuId('')}
+                            />
+                            <div
+                              id={`card-menu-${model.id}`}
+                              role="menu"
+                              aria-label={`Действия с моделью ${model.name}`}
+                              onKeyDown={(event) => {
+                                if (event.key !== 'Escape') return
+                                event.stopPropagation()
+                                setCardMenuId('')
+                              }}
+                              className="absolute right-0 bottom-[calc(100%+8px)] z-50 w-56 rounded-2xl border border-border bg-panel p-1.5 shadow-2xl animate-fade-in"
+                            >
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => openRename(model)}
+                                className={CARD_MENU_ITEM}
+                              >
+                                <PencilIcon className="w-4 h-4 text-muted shrink-0" />
+                                <span className="flex-1">Переименовать</span>
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => openTags(model)}
+                                className={CARD_MENU_ITEM}
+                              >
+                                <span className="w-4 text-center text-sm font-bold text-muted shrink-0" aria-hidden="true">#</span>
+                                <span className="flex-1">Теги</span>
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => duplicateModel(model)}
+                                disabled={Boolean(duplicatingId)}
+                                className={CARD_MENU_ITEM}
+                              >
+                                {duplicatingId === model.id ? <Spinner className="w-4 h-4 shrink-0" /> : <CopyIcon className="w-4 h-4 text-muted shrink-0" />}
+                                <span className="flex-1">{duplicatingId === model.id ? 'Создаём копию…' : 'Создать копию'}</span>
+                              </button>
+                              <div className="my-1.5 h-px bg-border" />
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => openDelete(model)}
+                                className={`${CARD_MENU_ITEM} text-danger hover:bg-danger/10`}
+                              >
+                                <TrashIcon className="w-4 h-4 shrink-0" />
+                                <span className="flex-1">Переместить в корзину</span>
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             </article>
             )
           })}
         </div>
+        </>
+        )}
+
+        {data && view === 'trash' && !isDemo && (
+          <div className="mt-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-white">Корзина</div>
+                <div className="text-xs text-muted mt-0.5 leading-relaxed">
+                  Удалённые модели можно восстановить в течение срока хранения. После его окончания модель и файлы удаляются автоматически без возможности восстановления.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => loadTrash()}
+                disabled={trash.loading}
+                className="h-11 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition inline-flex items-center gap-2 disabled:opacity-50 shrink-0"
+              >
+                {trash.loading && <Spinner className="w-3.5 h-3.5" />}
+                Обновить
+              </button>
+            </div>
+
+            {trash.error && (
+              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">
+                <span className="min-w-0 flex-1">{trash.error}</span>
+                <button
+                  type="button"
+                  onClick={() => loadTrash()}
+                  disabled={trash.loading}
+                  className="h-11 desktop:h-8 px-3 rounded-lg border border-danger/40 text-danger hover:bg-danger/10 transition inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  Повторить
+                </button>
+              </div>
+            )}
+
+            {trash.loading && trash.models.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 rounded-2xl border border-border bg-panel/60 py-12 text-xs text-muted">
+                <Spinner className="w-4 h-4" />
+                Загружаем корзину…
+              </div>
+            ) : !trash.loading && !trash.error && trash.models.length === 0 ? (
+              <div className="border border-dashed border-border rounded-2xl py-14 px-6 text-center">
+                <div className="w-12 h-12 rounded-full bg-panel border border-border text-muted flex items-center justify-center mx-auto">
+                  <TrashIcon className="w-5 h-5" />
+                </div>
+                <div className="text-sm font-semibold text-text mt-4">Корзина пуста</div>
+                <div className="text-xs text-muted mt-1">Сюда попадают удалённые модели — их можно восстановить, пока не истёк срок хранения.</div>
+                <button
+                  type="button"
+                  onClick={() => switchView('active')}
+                  className="mt-4 h-11 px-4 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition"
+                >
+                  Вернуться к моделям
+                </button>
+              </div>
+            ) : (
+              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {trash.models.map((item) => (
+                  <article key={item.id} className="brand-card bg-panel border border-border rounded-2xl overflow-hidden flex flex-col">
+                    <div className="relative h-36 bg-gradient-to-br from-panelLight to-bg flex items-center justify-center overflow-hidden">
+                      {item.thumbnail ? (
+                        <img src={item.thumbnail} alt={item.name || 'Модель в корзине'} loading="lazy" decoding="async" className="w-full h-full object-contain p-3 opacity-70" />
+                      ) : (
+                        <CubeIcon className="w-12 h-12 text-border" />
+                      )}
+                      <div className="absolute top-2.5 left-2.5"><Badge tone="muted">в корзине</Badge></div>
+                    </div>
+                    <div className="p-4 flex flex-col flex-1">
+                      <h3 className="text-sm font-semibold text-white truncate" title={item.name}>{item.name || 'Без названия'}</h3>
+                      <div className="text-[11px] text-muted mt-1 truncate" title={item.fileName}>{item.fileName}</div>
+                      <div className="mt-2.5 space-y-1 text-[11px] text-muted">
+                        {item.deletedAt && <div>Удалена: {formatDate(item.deletedAt)}</div>}
+                        <div className="text-amber-200">
+                          Восстановить можно до: {item.restoreUntil ? formatDate(item.restoreUntil) : 'окончания срока хранения'}
+                        </div>
+                      </div>
+                      <div className="mt-auto pt-4">
+                        <div className="pt-3 border-t border-border/70">
+                          <button
+                            type="button"
+                            onClick={() => restoreModel(item)}
+                            disabled={restoringId === item.id}
+                            className="w-full h-11 px-3 rounded-lg bg-silver text-bg text-xs font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                          >
+                            {restoringId === item.id && <Spinner className="w-4 h-4" />}
+                            {restoringId === item.id ? 'Восстанавливаем…' : 'Восстановить'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         </div>
       </main>
       <div className="safe-bottom-spacer" aria-hidden="true" />
@@ -1144,16 +1756,35 @@ export default function Library() {
           {liveToast && (
             <div
               role="status"
-              className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg px-3.5 py-2 shadow-xl animate-fade-in inline-flex items-center gap-2"
+              className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg pl-3.5 pr-2 py-1 shadow-xl animate-fade-in flex items-center gap-2"
             >
               <ClockIcon className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-              {liveToast}
+              <span className="py-1.5 leading-relaxed">{liveToast}</span>
+              {toastAction && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetId = toastAction.modelId
+                    setLiveToast('')
+                    setToastAction(null)
+                    navigate(`/model/${encodeURIComponent(targetId)}`)
+                  }}
+                  className="ml-1 h-11 desktop:h-8 px-3 rounded-lg border border-silver/30 text-[11px] font-semibold text-silver hover:border-silver/60 transition shrink-0"
+                >
+                  {toastAction.label}
+                </button>
+              )}
             </div>
           )}
         </div>
       )}
 
-      <UploadModal open={uploadOpen} onClose={() => setUploadOpen(false)} onUploaded={load} />
+      <UploadModal
+        open={uploadOpen}
+        onClose={() => setUploadOpen(false)}
+        onUploaded={load}
+        usage={usage}
+      />
       <ProfileModal
         open={profileOpen}
         autoConnectTelegram={profileAutoConnect}
@@ -1171,19 +1802,29 @@ export default function Library() {
         modelId={share.id}
         readOnly={isDemo}
         modelName={share.modelName}
-        shareExpiresAt={models.find((m) => m.id === share.id)?.shareExpiresAt}
-        shareHasPassword={models.find((m) => m.id === share.id)?.shareHasPassword}
-        shareDownloadsDisabled={models.find((m) => m.id === share.id)?.shareDownloadsDisabled}
+        shareExpiresAt={shareModel?.shareExpiresAt}
+        shareHasPassword={shareModel?.shareHasPassword}
+        shareDownloadsDisabled={shareModel?.shareDownloadsDisabled}
+        shareFinishedAt={shareModel?.shareFinishedAt}
+        shareRevokedAt={shareModel?.shareRevokedAt}
+        shareAlive={shareModel?.shareAlive}
+        counts={shareModel?.counts}
+        lastClientAt={lastClientActivity(shareModel)}
         onShareSettings={(settings) => {
           setData((prev) => prev && {
             ...prev,
-            models: prev.models.map((m) => (m.id === share.id ? {
-              ...m,
-              shareExpiresAt: settings.shareExpiresAt ?? null,
-              shareHasPassword: Boolean(settings.shareHasPassword),
-              shareDownloadsDisabled: Boolean(settings.shareDownloadsDisabled),
-              shareAlive: !(settings.shareExpiresAt && new Date(settings.shareExpiresAt).getTime() < Date.now()),
-            } : m)),
+            models: prev.models.map((m) => {
+              if (m.id !== share.id) return m
+              const nextExpiresAt = settings.shareExpiresAt ?? null
+              const expired = Boolean(nextExpiresAt && new Date(nextExpiresAt).getTime() < Date.now())
+              return {
+                ...m,
+                shareExpiresAt: nextExpiresAt,
+                shareHasPassword: Boolean(settings.shareHasPassword),
+                shareDownloadsDisabled: Boolean(settings.shareDownloadsDisabled),
+                shareAlive: Boolean(m.shareToken && !m.shareRevokedAt && !m.shareFinishedAt && !expired),
+              }
+            }),
           })
         }}
         onRevoke={isDemo ? undefined : async () => {
@@ -1200,11 +1841,26 @@ export default function Library() {
         }}
       />
 
+      <RenameModelModal
+        open={Boolean(renameTarget)}
+        onClose={() => setRenameTarget(null)}
+        currentName={renameTarget?.name || ''}
+        onSubmit={submitRename}
+      />
+
+      <TagsEditorModal
+        open={Boolean(tagTarget)}
+        model={tagTarget}
+        onClose={() => setTagTarget(null)}
+        onSave={submitTags}
+      />
+
       <Modal
         open={Boolean(deleteTarget)}
         onClose={removing ? undefined : closeDelete}
-        title="Удалить модель навсегда?"
-        subtitle={deleteTarget ? `«${deleteTarget.name}» будет удалена без возможности восстановления` : undefined}
+        title="Переместить модель в корзину?"
+        subtitle={deleteTarget ? `«${deleteTarget.name}» перестанет быть доступна в библиотеке и по публичной ссылке` : undefined}
+        busy={removing}
         footer={
           <div className="flex gap-2">
             <button
@@ -1214,7 +1870,7 @@ export default function Library() {
               className="flex-1 h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
             >
               {removing && <Spinner className="w-4 h-4" />}
-              Удалить навсегда
+              {removing ? 'Перемещаем…' : 'Переместить в корзину'}
             </button>
             <button
               type="button"
@@ -1227,11 +1883,19 @@ export default function Library() {
           </div>
         }
       >
-        <p className="text-sm text-muted leading-relaxed">
-          Модель исчезнет из библиотеки и портфолио, публичная ссылка перестанет работать,
-          а правки, аналитика и файлы будут удалены без возможности восстановления.
-          У клиентов, которые уже скачали модель, копия файла останется.
-        </p>
+        <div className="space-y-2.5 text-sm text-muted leading-relaxed">
+          <p>
+            Модель исчезнет из библиотеки и портфолио, публичная ссылка перестанет работать,
+            а файлы, правки и аналитика станут недоступны клиентам.
+          </p>
+          <p>
+            Восстановить модель можно в корзине в течение срока хранения. После его окончания модель и файлы
+            удаляются автоматически без возможности восстановления.
+          </p>
+          <p className="text-xs text-muted/80">
+            У клиентов, которые уже скачали модель, копия файла останется.
+          </p>
+        </div>
         {deleteError && (
           <div role="alert" className="mt-3 text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
             {deleteError}
@@ -1239,6 +1903,195 @@ export default function Library() {
         )}
       </Modal>
     </div>
+  )
+}
+
+function UsageBar({ label, value, max, text }) {
+  const ratio = max > 0 ? Math.min(1, Math.max(0, value / max)) : 0
+  const percent = Math.round(ratio * 100)
+  const tone = ratio >= 0.95 ? 'bg-danger' : ratio >= 0.8 ? 'bg-amber-400' : 'bg-silver'
+  return (
+    <div className="rounded-xl border border-border bg-panel px-3.5 py-2.5">
+      <div className="flex items-center justify-between gap-2 text-[11px]">
+        <span className="text-muted">{label}</span>
+        <span className="text-silver font-medium">{text}</span>
+      </div>
+      <div
+        className="mt-2 h-1.5 rounded-full bg-panelLight overflow-hidden"
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={max || 0}
+        aria-valuenow={value}
+      >
+        <div className={`h-full rounded-full ${tone} transition-[width] duration-300`} style={{ width: `${percent}%` }} />
+      </div>
+    </div>
+  )
+}
+
+function TagsEditorModal({ open, model, onClose, onSave }) {
+  const [tags, setTags] = useState([])
+  const [input, setInput] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const busyRef = useRef(false)
+
+  useEffect(() => {
+    if (!open) return
+    setTags(modelTags(model))
+    setInput('')
+    setError('')
+    setBusy(false)
+    busyRef.current = false
+    // Сбрасываем черновик только при открытии/смене модели
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, model?.id])
+
+  const addTag = (raw) => {
+    if (busyRef.current) return
+    const tag = normalizeTag(raw)
+    if (!tag) return
+    setError('')
+    if (tags.length >= MAX_TAGS) {
+      setError(`Можно добавить не больше ${MAX_TAGS} тегов`)
+      return
+    }
+    if (tags.some((existing) => existing.toLowerCase() === tag.toLowerCase())) {
+      setInput('')
+      return
+    }
+    setTags((current) => [...current, tag])
+    setInput('')
+  }
+
+  const removeTag = (tag) => {
+    if (busyRef.current) return
+    setTags((current) => current.filter((item) => item !== tag))
+    setError('')
+  }
+
+  const close = () => {
+    if (busyRef.current) return
+    setError('')
+    onClose?.()
+  }
+
+  const submit = async () => {
+    if (busyRef.current) return
+    const pending = normalizeTag(input)
+    let nextTags = tags
+    if (pending) {
+      if (tags.length >= MAX_TAGS) {
+        setError(`Можно добавить не больше ${MAX_TAGS} тегов`)
+        return
+      }
+      if (!tags.some((existing) => existing.toLowerCase() === pending.toLowerCase())) {
+        nextTags = [...tags, pending]
+      }
+    }
+    const cleaned = nextTags.map(normalizeTag).filter(Boolean)
+    busyRef.current = true
+    setBusy(true)
+    setError('')
+    try {
+      await onSave?.(cleaned)
+      busyRef.current = false
+      setBusy(false)
+      onClose?.()
+    } catch (err) {
+      busyRef.current = false
+      setBusy(false)
+      setError(describeRequestError(err, 'Не удалось сохранить теги'))
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      onClose={close}
+      title="Теги модели"
+      subtitle={model?.name ? `Модель «${model.name}»` : `До ${MAX_TAGS} тегов для поиска и фильтрации`}
+      busy={busy}
+      footer={
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={submit}
+            disabled={busy}
+            className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+          >
+            {busy && <Spinner className="w-4 h-4" />}
+            {busy ? 'Сохраняем…' : 'Сохранить теги'}
+          </button>
+          <button
+            type="button"
+            onClick={close}
+            disabled={busy}
+            className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
+          >
+            Отмена
+          </button>
+        </div>
+      }
+    >
+      <div className="space-y-3">
+        <div className="flex flex-wrap gap-1.5 min-h-11">
+          {tags.length === 0 ? (
+            <span className="text-xs text-muted self-center">Тегов пока нет — добавьте первый.</span>
+          ) : tags.map((tag) => (
+            <span key={tag} className="inline-flex items-center gap-0.5 h-11 desktop:h-9 pl-3 pr-0.5 rounded-full border border-border bg-bg text-xs text-silver">
+              #{tag}
+              <button
+                type="button"
+                onClick={() => removeTag(tag)}
+                disabled={busy}
+                aria-label={`Удалить тег ${tag}`}
+                title="Удалить тег"
+                className="w-11 h-11 desktop:w-8 desktop:h-8 rounded-full text-muted hover:text-danger hover:bg-danger/10 transition flex items-center justify-center disabled:opacity-40"
+              >
+                <CloseIcon className="w-3.5 h-3.5" />
+              </button>
+            </span>
+          ))}
+        </div>
+        <div className="flex gap-2">
+          <input
+            value={input}
+            onChange={(event) => {
+              setInput(event.target.value)
+              if (error) setError('')
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' && event.key !== ',') return
+              event.preventDefault()
+              addTag(input)
+            }}
+            disabled={busy || tags.length >= MAX_TAGS}
+            maxLength={MAX_TAG_LENGTH + 1}
+            placeholder={tags.length >= MAX_TAGS ? 'Достигнут лимит 8 тегов' : 'Например, кольца'}
+            aria-label="Новый тег"
+            className="flex-1 min-w-0 h-11 bg-bg border border-border rounded-lg px-3 text-base desktop:text-sm text-text placeholder:text-muted/50 outline-none focus:border-silver/60 transition disabled:opacity-50"
+          />
+          <button
+            type="button"
+            onClick={() => addTag(input)}
+            disabled={busy || !input.trim() || tags.length >= MAX_TAGS}
+            className="h-11 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40 shrink-0"
+          >
+            Добавить
+          </button>
+        </div>
+        <div className="text-[11px] text-muted leading-relaxed">
+          До {MAX_TAGS} тегов, до {MAX_TAG_LENGTH} символов. Теги видны в карточке модели, участвуют в поиске и в фильтре по тегам.
+        </div>
+        {error && (
+          <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
+            {error}
+          </div>
+        )}
+      </div>
+    </Modal>
   )
 }
 

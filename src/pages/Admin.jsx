@@ -4,8 +4,9 @@ import { useAuth } from '../AuthContext'
 import { api, formatBytes } from '../api'
 import Logo from '../components/ui/Logo'
 import ConfirmDialog from '../components/ui/ConfirmDialog'
+import Modal from '../components/ui/Modal'
 import { Spinner } from '../components/ui/Bits'
-import { ShieldIcon, EyeIcon, LinkIcon, TrashIcon, SearchIcon, ChevronDownIcon } from '../components/ui/icons'
+import { ShieldIcon, EyeIcon, LinkIcon, TrashIcon, SearchIcon, ChevronDownIcon, ClockIcon, DownloadIcon } from '../components/ui/icons'
 
 const TABS = [
   { id: 'overview', label: 'Обзор' },
@@ -26,16 +27,41 @@ const ACTION_LABELS = {
   'user.block': 'Блокировка пользователя',
   'user.unblock': 'Разблокировка пользователя',
   'user.revoke_sessions': 'Завершение сессий',
+  'user.bulk_action': 'Массовое действие с пользователями',
   'model.revoke_link': 'Отзыв публичной ссылки',
   'model.delete': 'Удаление модели',
   'admin.add': 'Назначение администратора',
   'admin.remove': 'Снятие администратора',
+  'admin.test_email': 'Тестовое письмо администратора',
+  'admin.test_email_failed': 'Ошибка отправки тестового письма',
+  'admin.audit_export': 'Экспорт журнала действий',
+  'admin.maintenance_purge': 'Очистка просроченных данных',
   'model.preview': 'Предпросмотр модели администратором',
+  'maintenance.purge': 'Очистка просроченных данных',
+  'auth.login': 'Вход в аккаунт',
+  'auth.login_2fa': 'Вход с подтверждением 2FA',
+  'auth.login_failed': 'Неудачная попытка входа',
+  'auth.register': 'Регистрация аккаунта',
+  'auth.email_verified': 'Email подтверждён',
+  'auth.password_reset': 'Сброс пароля по ссылке',
+  'auth.password_change': 'Смена пароля',
+  'auth.2fa_enabled': '2FA включена',
+  'auth.2fa_disabled': '2FA отключена',
+  'auth.recovery_code_used': 'Использован резервный код',
+  'auth.recovery_regenerated': 'Резервные коды пересозданы',
+  'auth.email_changed': 'Email изменён',
+  'auth.sessions_revoked': 'Сессии завершены',
+  'auth.logout': 'Выход из аккаунта',
+  'auth.two_factor_failed': 'Неудачная попытка 2FA',
 }
 
 const TARGET_TYPE_LABELS = {
   user: 'Пользователь',
   model: 'Модель',
+  session: 'Сессия',
+  admin: 'Администратор',
+  system: 'Система',
+  account: 'Аккаунт',
 }
 
 const AUDIT_META_LABELS = {
@@ -47,10 +73,144 @@ const AUDIT_META_LABELS = {
   deleted: 'Модель удалена',
   tokenExpiresAt: 'Срок действия токена',
   size: 'Размер файлов',
+  emailChanged: 'Email изменён',
+  twoFactorEnabled: '2FA включена',
+  action: 'Действие',
+  method: 'Способ',
+  userId: 'ID пользователя',
+  modelId: 'ID модели',
+  sessions: 'Сессий',
+  count: 'Количество',
+  processed: 'Обработано',
+  failed: 'Ошибок',
+  tags: 'Теги',
+}
+
+const USER_FILTERS = [
+  { key: 'all', label: 'Все' },
+  { key: 'blocked', label: 'Заблокированные' },
+  { key: 'unverified', label: 'Email не подтверждён' },
+  { key: 'no_2fa', label: 'Без 2FA' },
+  { key: 'admins', label: 'Админы' },
+  { key: 'telegram', label: 'Telegram' },
+  { key: 'demo', label: 'Демо' },
+  { key: 'with_models', label: 'С моделями' },
+  { key: 'eligible', label: 'Можно в админы' },
+]
+
+function formatClockTime(value) {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+}
+
+function formatShortRemaining(totalSeconds) {
+  const safe = Math.max(0, Math.ceil(Number(totalSeconds) || 0))
+  const minutes = Math.floor(safe / 60)
+  const seconds = safe % 60
+  return `${minutes}:${String(seconds).padStart(2, '0')}`
+}
+
+function statusRates(system) {
+  const byStatus = system?.metrics?.byStatus
+  if (!byStatus || typeof byStatus !== 'object') return null
+  let total = 0
+  let serverErrors = 0
+  let clientErrors = 0
+  for (const [rawKey, rawCount] of Object.entries(byStatus)) {
+    const count = Number(rawCount) || 0
+    if (!count) continue
+    total += count
+    const code = Number(rawKey)
+    if (Number.isFinite(code)) {
+      if (code >= 500) serverErrors += count
+      else if (code >= 400) clientErrors += count
+    } else if (String(rawKey).startsWith('5')) {
+      serverErrors += count
+    } else if (String(rawKey).startsWith('4')) {
+      clientErrors += count
+    }
+  }
+  if (!total) return { total: 0, serverErrors: 0, clientErrors: 0, errorRate: 0 }
+  return { total, serverErrors, clientErrors, errorRate: (serverErrors / total) * 100 }
+}
+
+function streamTotal(streams) {
+  if (typeof streams === 'number') return streams
+  if (streams && typeof streams === 'object') {
+    return Object.values(streams).reduce((sum, value) => sum + (Number(value) || 0), 0)
+  }
+  return null
+}
+
+function sanitizeDiagnostics(value, depth = 0) {
+  if (depth > 4) return undefined
+  if (value === null || value === undefined) return undefined
+  if (typeof value === 'string') return value.length > 300 ? `${value.slice(0, 300)}…` : value
+  if (typeof value === 'number' || typeof value === 'boolean') return value
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((item) => sanitizeDiagnostics(item, depth + 1)).filter((item) => item !== undefined)
+  }
+  if (typeof value === 'object') {
+    const result = {}
+    for (const [key, item] of Object.entries(value)) {
+      if (/(secret|token|password|passphrase|credential|private|apikey|api_key|accesskey|connection|dsn)/i.test(key)) continue
+      if (/(url|uri)$/i.test(key)) continue
+      const clean = sanitizeDiagnostics(item, depth + 1)
+      if (clean !== undefined) result[key] = clean
+    }
+    return result
+  }
+  return undefined
+}
+
+function diagnosticValue(source, keys) {
+  for (const key of keys) {
+    const parts = key.split('.')
+    let current = source
+    for (const part of parts) {
+      if (current === null || current === undefined || typeof current !== 'object') {
+        current = undefined
+        break
+      }
+      current = current[part]
+    }
+    if (current !== undefined && current !== null && current !== '') return current
+  }
+  return null
+}
+
+function formatDiagnosticValue(value) {
+  if (value === undefined || value === null || value === '') return '—'
+  if (typeof value === 'boolean') return value ? 'да' : 'нет'
+  if (typeof value === 'number') return num(value)
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    return value.length
+      ? value.slice(0, 6).map((item) => (item && typeof item === 'object' ? JSON.stringify(item) : String(item))).join(', ')
+      : '0'
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value).filter(([, item]) => item !== null && item !== undefined && typeof item !== 'object')
+    if (entries.length) return entries.slice(0, 6).map(([key, item]) => `${key}: ${String(item)}`).join(' · ')
+    return JSON.stringify(value).slice(0, 200)
+  }
+  return String(value)
 }
 
 function num(value) {
   return Number(value || 0).toLocaleString('ru-RU')
+}
+
+function userCountLabel(count) {
+  const value = Number(count) || 0
+  const mod100 = Math.abs(value) % 100
+  const mod10 = mod100 % 10
+  if (mod100 > 10 && mod100 < 20) return `${value} пользователей`
+  if (mod10 === 1) return `${value} пользователь`
+  if (mod10 >= 2 && mod10 <= 4) return `${value} пользователя`
+  return `${value} пользователей`
 }
 
 function formatWhen(value) {
@@ -91,6 +251,13 @@ function resolveAccessIssue(error) {
   }
   if (!code && Number(error?.status) === 401) return 'unauthorized'
   return ''
+}
+
+function actionLabel(action) {
+  if (!action) return 'Действие'
+  if (ACTION_LABELS[action]) return ACTION_LABELS[action]
+  if (String(action).startsWith('auth.')) return `Событие безопасности: ${action}`
+  return 'Действие администратора'
 }
 
 function formatAuditMeta(meta) {
@@ -347,6 +514,7 @@ function SystemStatus({ system }) {
   if (!system) return null
   const storageLabel = system.storage === 'postgres' ? 'PostgreSQL' : system.storage === 'local' ? 'Локальное хранилище' : 'Недоступна'
   const filesLabel = system.files === 's3' ? 'Облачное хранилище' : system.files === 'postgres' ? 'База данных' : 'Локальное хранилище'
+  const rates = statusRates(system)
   return (
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
       <div className="rounded-xl border border-border bg-bg/40 px-3.5 py-3">
@@ -367,14 +535,92 @@ function SystemStatus({ system }) {
       <div className="rounded-xl border border-border bg-bg/40 px-3.5 py-3">
         <div className="text-[10px] uppercase tracking-wider text-muted">Аптайм / память</div>
         <div className="mt-1.5 text-xs text-silver font-semibold">{formatDuration(system.uptimeSec)} · {formatBytes(system.memoryRssBytes || 0)}</div>
+        {system.version && (
+          <div className="mt-1 text-[10px] text-muted break-all">Версия: {String(system.version)}</div>
+        )}
       </div>
       <div className="rounded-xl border border-border bg-bg/40 px-3.5 py-3">
         <div className="text-[10px] uppercase tracking-wider text-muted">Запросы / ошибки</div>
         <div className="mt-1.5 text-xs text-silver font-semibold">
           {num(system.metrics?.requests)} / <span className={system.metrics?.errors ? 'text-danger' : ''}>{num(system.metrics?.errors)}</span>
         </div>
+        {rates && (
+          <div className="mt-1 text-[10px] text-muted">
+            5xx: <span className={rates.errorRate > 0 ? 'text-danger' : ''}>{rates.errorRate.toFixed(1)}%</span>
+            {rates.clientErrors > 0 ? ` · 4xx: ${num(rates.clientErrors)}` : ''}
+          </div>
+        )}
       </div>
     </div>
+  )
+}
+
+function IntegrationsStatus({ system }) {
+  if (!system) return null
+  const integrations = system.integrations || {}
+  const streams = streamTotal(system.streams)
+  const emailLabel = integrations.emailConfigured
+    ? `настроена${integrations.emailProvider ? ` · ${integrations.emailProvider}` : ''}`
+    : 'не настроена'
+  const s3Configured = Boolean(integrations.s3Configured ?? system.s3Configured)
+  const rawBackend = integrations.storageBackend || system.storageBackend || system.files || 'local'
+  const storageName = rawBackend === 's3' ? 'S3/R2' : rawBackend === 'postgres' ? 'PostgreSQL' : rawBackend === 'degraded' ? 'недоступно' : 'локальное'
+  const storageLabel = `${storageName}${s3Configured && rawBackend !== 's3' ? ' · S3 настроен' : ''}`
+  const streamLabels = { public: 'модели', ownerModels: 'владельцы', users: 'пользователи' }
+  const streamsDetail = streams === null
+    ? 'потоки: —'
+    : (system.streams && typeof system.streams === 'object'
+      ? `потоки: ${num(streams)} (${Object.entries(system.streams).map(([key, value]) => `${streamLabels[key] || key}: ${num(value)}`).join(', ')})`
+      : `потоки: ${num(streams)}`)
+  const cards = [
+    {
+      label: 'Email',
+      value: emailLabel,
+      ok: Boolean(integrations.emailConfigured),
+    },
+    {
+      label: 'Telegram',
+      value: integrations.telegramConfigured ? 'бот настроен' : 'не настроен',
+      ok: Boolean(integrations.telegramConfigured),
+    },
+    {
+      label: '2FA требования',
+      value: [
+        integrations.admin2faRequired ? 'админы: обязательна' : 'админы: по желанию',
+        integrations.registration2faRequired ? 'регистрация: код на email' : 'регистрация: без 2FA',
+      ].join(' · '),
+      ok: true,
+    },
+    {
+      label: 'Демо-режим',
+      value: integrations.demoReadonly ? 'только чтение' : 'выключен',
+      ok: !integrations.demoReadonly,
+    },
+    {
+      label: 'Хранилище',
+      value: storageLabel,
+      ok: integrations.storageBackend !== 'degraded' && system.db !== 'degraded',
+    },
+    {
+      label: 'SSE / журнал',
+      value: `${streamsDetail} · записей: ${num(system.auditEntries ?? 0)}`,
+      ok: true,
+    },
+  ]
+  return (
+    <Card title="Интеграции и окружение" subtitle="Состояние сервисов без раскрытия ключей и секретов">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+        {cards.map((item) => (
+          <div key={item.label} className="rounded-xl border border-border bg-bg/40 px-3.5 py-3">
+            <div className="text-[10px] uppercase tracking-wider text-muted">{item.label}</div>
+            <div className="mt-1.5 flex items-start gap-2 text-xs text-silver font-semibold">
+              <span className="mt-1"><StatusDot ok={item.ok} /></span>
+              <span className="min-w-0 break-words">{item.value}</span>
+            </div>
+          </div>
+        ))}
+      </div>
+    </Card>
   )
 }
 
@@ -473,15 +719,37 @@ export default function Admin() {
 
   const [usersQueryInput, setUsersQueryInput] = useState('')
   const [usersQuery, setUsersQuery] = useState('')
+  const [usersFilter, setUsersFilter] = useState('all')
   const [usersPage, setUsersPage] = useState(1)
+  const [selectedUserIds, setSelectedUserIds] = useState([])
   const [modelsQueryInput, setModelsQueryInput] = useState('')
   const [modelsQuery, setModelsQuery] = useState('')
+  const [modelsOwnerFilter, setModelsOwnerFilter] = useState(null)
   const [modelsPage, setModelsPage] = useState(1)
   const [includeDeleted, setIncludeDeleted] = useState(false)
   const [auditPage, setAuditPage] = useState(1)
+  const [auditActionInput, setAuditActionInput] = useState('')
+  const [auditQueryInput, setAuditQueryInput] = useState('')
+  const [auditFromInput, setAuditFromInput] = useState('')
+  const [auditToInput, setAuditToInput] = useState('')
+  const [auditFilters, setAuditFilters] = useState({ action: '', q: '', from: '', to: '' })
+  const [auditExportBusy, setAuditExportBusy] = useState(false)
+  const [reloadNonce, setReloadNonce] = useState(0)
   const [busy, setBusy] = useState('')
+  const [bulkBusy, setBulkBusy] = useState('')
   const [confirmDialog, setConfirmDialog] = useState(null)
+  const [blockDialog, setBlockDialog] = useState(null)
+  const [blockReason, setBlockReason] = useState('')
+  const [blockError, setBlockError] = useState('')
+  const [blockSubmitting, setBlockSubmitting] = useState(false)
+  const [diagnostics, setDiagnostics] = useState(null)
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false)
+  const [diagnosticsError, setDiagnosticsError] = useState('')
+  const [diagnosticsBusy, setDiagnosticsBusy] = useState('')
+  const [diagnosticsAttempt, setDiagnosticsAttempt] = useState(0)
+  const [clockNow, setClockNow] = useState(() => Date.now())
   const requestSeqRef = useRef(0)
+  const diagnosticsSeqRef = useRef(0)
 
   const askConfirm = (options) => setConfirmDialog({ tone: 'danger', ...options })
 
@@ -519,10 +787,23 @@ export default function Admin() {
       let data = null
       if (activeTab === 'overview') data = await api.adminOverview()
       else if (activeTab === 'analytics') data = await api.adminAnalytics(activeDays)
-      else if (activeTab === 'users') data = await api.adminUsers({ page: usersPage, limit: 25, q: usersQuery })
-      else if (activeTab === 'admins') data = await api.adminAdmins()
-      else if (activeTab === 'models') data = await api.adminModels({ page: modelsPage, limit: 25, q: modelsQuery, includeDeleted })
-      else if (activeTab === 'audit') data = await api.adminAudit({ page: auditPage, limit: 30 })
+      else if (activeTab === 'users') {
+        data = await api.adminUsers({
+          page: usersPage,
+          limit: 25,
+          q: usersQuery,
+          filter: usersFilter === 'all' ? '' : usersFilter,
+        })
+      } else if (activeTab === 'admins') data = await api.adminAdmins()
+      else if (activeTab === 'models') {
+        data = await api.adminModels({
+          page: modelsPage,
+          limit: 25,
+          q: modelsQuery,
+          includeDeleted,
+          ownerId: modelsOwnerFilter?.id || '',
+        })
+      } else if (activeTab === 'audit') data = await api.adminAudit({ ...auditFilters, page: auditPage, limit: 30 })
       if (seq !== requestSeqRef.current) return false
       if (activeTab === 'overview') setOverview(data)
       else if (activeTab === 'analytics') setAnalytics(data)
@@ -545,13 +826,35 @@ export default function Admin() {
     } finally {
       if (seq === requestSeqRef.current) setLoading(false)
     }
-  }, [tab, days, usersPage, usersQuery, modelsPage, modelsQuery, includeDeleted, auditPage])
+  }, [tab, days, usersPage, usersQuery, usersFilter, modelsPage, modelsQuery, includeDeleted, modelsOwnerFilter, auditFilters, auditPage, reloadNonce])
+
+  const loadDiagnostics = useCallback(async () => {
+    const seq = ++diagnosticsSeqRef.current
+    setDiagnosticsLoading(true)
+    setDiagnosticsError('')
+    try {
+      const data = await api.adminDiagnostics()
+      if (seq !== diagnosticsSeqRef.current) return
+      setDiagnostics(data || null)
+    } catch (err) {
+      if (seq !== diagnosticsSeqRef.current) return
+      const issue = resolveAccessIssue(err)
+      if (issue) {
+        setAccessIssue(issue)
+        return
+      }
+      setDiagnosticsError(describeError(err, 'Не удалось загрузить диагностику'))
+    } finally {
+      if (seq === diagnosticsSeqRef.current) setDiagnosticsLoading(false)
+    }
+  }, [])
 
   const loadCurrentRef = useRef(loadCurrent)
   loadCurrentRef.current = loadCurrent
 
   useEffect(() => () => {
     requestSeqRef.current += 1
+    diagnosticsSeqRef.current += 1
   }, [])
 
   useEffect(() => {
@@ -566,10 +869,39 @@ export default function Admin() {
     return () => clearInterval(timer)
   }, [tab, loadCurrent, accessIssue])
 
+  useEffect(() => {
+    if (tab !== 'overview' || accessIssue) return undefined
+    void loadDiagnostics()
+    return undefined
+  }, [tab, accessIssue, loadDiagnostics, diagnosticsAttempt])
+
+  useEffect(() => {
+    const expiresAt = overview?.system?.adminSessionExpiresAt
+    if (!expiresAt) return undefined
+    setClockNow(Date.now())
+    const timer = setInterval(() => setClockNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [overview?.system?.adminSessionExpiresAt])
+
+  useEffect(() => {
+    setSelectedUserIds([])
+  }, [usersPage, usersFilter, usersQuery])
+
+  useEffect(() => {
+    if (tab !== 'users' || !Array.isArray(usersData?.users)) return
+    setSelectedUserIds((current) => {
+      if (!current.length) return current
+      const visibleIds = new Set(usersData.users.map((item) => item.id))
+      const next = current.filter((id) => visibleIds.has(id))
+      return next.length === current.length ? current : next
+    })
+  }, [tab, usersData])
+
   const refreshAll = async () => {
     setToast(null)
     setError('')
     await loadCurrentRef.current()
+    if (tab === 'overview') void loadDiagnostics()
   }
 
   const selectAnalyticsPeriod = (value) => {
@@ -616,14 +948,340 @@ export default function Admin() {
 
   const applyUsersSearch = (event) => {
     event.preventDefault()
+    const nextQuery = usersQueryInput.trim().slice(0, 100)
+    setSelectedUserIds([])
     setUsersPage(1)
-    setUsersQuery(usersQueryInput.trim().slice(0, 100))
+    setUsersQuery(nextQuery)
+    if (usersPage === 1 && usersQuery === nextQuery) setReloadNonce((value) => value + 1)
+  }
+
+  const clearUsersSearch = () => {
+    setUsersQueryInput('')
+    setSelectedUserIds([])
+    setUsersPage(1)
+    if (usersQuery === '') setReloadNonce((value) => value + 1)
+    else setUsersQuery('')
+  }
+
+  const selectUsersFilter = (key) => {
+    setSelectedUserIds([])
+    if (key === usersFilter) {
+      if (usersPage === 1) setReloadNonce((value) => value + 1)
+      else setUsersPage(1)
+      return
+    }
+    setUsersPage(1)
+    setUsersFilter(key)
   }
 
   const applyModelsSearch = (event) => {
     event.preventDefault()
+    const nextQuery = modelsQueryInput.trim().slice(0, 100)
     setModelsPage(1)
-    setModelsQuery(modelsQueryInput.trim().slice(0, 100))
+    setModelsQuery(nextQuery)
+    if (modelsPage === 1 && modelsQuery === nextQuery) setReloadNonce((value) => value + 1)
+  }
+
+  const openModelsForOwner = (ownerId, label) => {
+    if (!ownerId) return
+    setModelsOwnerFilter({ id: ownerId, label: label || ownerId })
+    setModelsQueryInput('')
+    setModelsQuery('')
+    setModelsPage(1)
+    switchTab('models')
+  }
+
+  const openUserFromOverview = (item) => {
+    setUsersFilter('all')
+    setUsersQueryInput(item.email || '')
+    setUsersQuery(item.email || '')
+    setUsersPage(1)
+    setSelectedUserIds([])
+    switchTab('users')
+  }
+
+  const selectedUsers = (usersData?.users || []).filter((item) => selectedUserIds.includes(item.id))
+
+  const lockedUser = (item) => Boolean(item?.isAdmin) || item?.id === user?.id
+
+  const bulkEligibleUsers = (action) => selectedUsers.filter((item) => {
+    if (lockedUser(item)) return false
+    if (action === 'block') return !item.isDemo && !item.blocked
+    if (action === 'unblock') return Boolean(item.blocked)
+    return true
+  })
+
+  const toggleUserSelected = (id) => {
+    setSelectedUserIds((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]))
+  }
+
+  const toggleSelectAllVisible = () => {
+    if (!usersData?.users) return
+    const visibleSelectable = usersData.users.filter((item) => !lockedUser(item)).map((item) => item.id)
+    if (!visibleSelectable.length) return
+    const allSelected = visibleSelectable.every((id) => selectedUserIds.includes(id))
+    setSelectedUserIds((current) => {
+      const next = new Set(current)
+      if (allSelected) visibleSelectable.forEach((id) => next.delete(id))
+      else visibleSelectable.forEach((id) => next.add(id))
+      return [...next]
+    })
+  }
+
+  const runBulk = async (action, ids, reason = '') => {
+    if (bulkBusy || !ids.length) return { ok: false, error: '' }
+    setBulkBusy(action)
+    setToast(null)
+    try {
+      const payload = { action, ids }
+      if (reason && reason.trim()) payload.reason = reason.trim().slice(0, 200)
+      const result = await api.adminBulkUsers(payload)
+      const results = Array.isArray(result?.results) ? result.results : []
+      const failedRaw = result?.failed
+      const failedCount = typeof failedRaw === 'number'
+        ? failedRaw
+        : Array.isArray(failedRaw)
+          ? failedRaw.length
+          : Array.isArray(result?.errors)
+            ? result.errors.length
+            : results.filter((item) => item && (item.ok === false || item.error)).length
+      const processedCount = Number.isFinite(Number(result?.processed))
+        ? Number(result.processed)
+        : Math.max(0, ids.length - failedCount)
+      const successLabel = action === 'revoke_sessions'
+        ? 'Сессии завершены'
+        : action === 'block'
+          ? 'Пользователи заблокированы'
+          : 'Пользователи разблокированы'
+      if (failedCount > 0) {
+        const firstFailure = results.find((item) => item && (item.ok === false || item.error) && (item.message || item.error))
+        const failureReason = firstFailure?.message || (firstFailure?.error ? `код: ${firstFailure.error}` : '')
+        setToast({
+          tone: 'error',
+          message: `Обработано: ${num(processedCount)}, не удалось: ${num(failedCount)}.${result?.message ? ` ${result.message}` : (failureReason ? ` Причина: ${failureReason}` : '')}`,
+        })
+      } else {
+        setToast({ tone: 'success', message: `${successLabel}: ${num(processedCount)}` })
+      }
+      setSelectedUserIds([])
+      await loadCurrentRef.current()
+      return { ok: true }
+    } catch (err) {
+      const issue = resolveAccessIssue(err)
+      if (issue) {
+        setAccessIssue(issue)
+        return { ok: false, error: 'Нет доступа к панели. Войдите заново.' }
+      }
+      const message = describeError(err, 'Массовое действие не выполнено')
+      setToast({ tone: 'error', message })
+      return { ok: false, error: message }
+    } finally {
+      setBulkBusy('')
+    }
+  }
+
+  const confirmBulkAction = (action) => {
+    const eligible = bulkEligibleUsers(action)
+    if (!eligible.length) {
+      setToast({ tone: 'error', message: 'Среди выбранных нет пользователей, доступных для этого действия' })
+      return
+    }
+    const ids = eligible.map((item) => item.id)
+    if (action === 'block') {
+      setBlockError('')
+      setBlockReason('')
+      setBlockDialog({ mode: 'bulk', ids, count: ids.length })
+      return
+    }
+    if (action === 'revoke_sessions') {
+      askConfirm({
+        title: 'Завершить сессии выбранных пользователей?',
+        message: `Завершить все сессии: ${userCountLabel(ids.length)}. Все их устройства потребуют повторный вход.`,
+        confirmLabel: `Завершить (${ids.length})`,
+        tone: 'danger',
+        onConfirm: () => { void runBulk('revoke_sessions', ids) },
+      })
+      return
+    }
+    askConfirm({
+      title: 'Разблокировать выбранных пользователей?',
+      message: `Разблокировать: ${userCountLabel(ids.length)}. Пользователи снова смогут входить в аккаунт и открывать свои публичные ссылки.`,
+      confirmLabel: `Разблокировать (${ids.length})`,
+      tone: 'silver',
+      onConfirm: () => { void runBulk('unblock', ids) },
+    })
+  }
+
+  const openBlockDialogForUser = (item) => {
+    setBlockError('')
+    setBlockReason(item.blockedReason || '')
+    setBlockDialog({ mode: 'single', ids: [item.id], email: item.email, label: item.email })
+  }
+
+  const closeBlockDialog = () => {
+    if (blockSubmitting || bulkBusy) return
+    setBlockDialog(null)
+    setBlockReason('')
+    setBlockError('')
+  }
+
+  const submitBlockDialog = async () => {
+    if (!blockDialog || blockSubmitting || bulkBusy) return
+    const reason = blockReason.trim().slice(0, 200)
+    if (blockDialog.mode === 'single') {
+      setBlockSubmitting(true)
+      setBlockError('')
+      try {
+        await api.adminBlockUser(blockDialog.ids[0], { blocked: true, reason })
+        setToast({ tone: 'success', message: `Пользователь ${blockDialog.email} заблокирован` })
+        setBlockDialog(null)
+        setBlockReason('')
+        setSelectedUserIds([])
+        await loadCurrentRef.current()
+      } catch (err) {
+        const issue = resolveAccessIssue(err)
+        if (issue) {
+          setAccessIssue(issue)
+          setBlockDialog(null)
+        } else {
+          setBlockError(describeError(err, 'Не удалось заблокировать пользователя'))
+        }
+      } finally {
+        setBlockSubmitting(false)
+      }
+      return
+    }
+    const outcome = await runBulk('block', blockDialog.ids, reason)
+    if (outcome.ok) {
+      setBlockDialog(null)
+      setBlockReason('')
+      setBlockError('')
+    } else if (outcome.error) {
+      setBlockError(outcome.error)
+    }
+  }
+
+  const auditFilterParams = () => {
+    const params = {}
+    if (auditFilters.action) params.action = auditFilters.action
+    if (auditFilters.q) params.q = auditFilters.q
+    if (auditFilters.from) params.from = auditFilters.from
+    if (auditFilters.to) params.to = auditFilters.to
+    return params
+  }
+
+  const applyAuditFilters = (event) => {
+    event.preventDefault()
+    const next = {
+      action: auditActionInput,
+      q: auditQueryInput.trim().slice(0, 100),
+      from: auditFromInput,
+      to: auditToInput,
+    }
+    if (next.from && next.to && next.from > next.to) {
+      setToast({ tone: 'error', message: 'Дата «с» не может быть позже даты «по»' })
+      return
+    }
+    setAuditPage(1)
+    setAuditFilters(next)
+    if (
+      auditPage === 1
+      && next.action === auditFilters.action
+      && next.q === auditFilters.q
+      && next.from === auditFilters.from
+      && next.to === auditFilters.to
+    ) {
+      setReloadNonce((value) => value + 1)
+    }
+  }
+
+  const resetAuditFilters = () => {
+    setAuditActionInput('')
+    setAuditQueryInput('')
+    setAuditFromInput('')
+    setAuditToInput('')
+    setAuditPage(1)
+    const empty = { action: '', q: '', from: '', to: '' }
+    setAuditFilters(empty)
+    if (
+      auditPage === 1
+      && !auditFilters.action
+      && !auditFilters.q
+      && !auditFilters.from
+      && !auditFilters.to
+    ) {
+      setReloadNonce((value) => value + 1)
+    }
+  }
+
+  const exportAuditCsv = async () => {
+    if (auditExportBusy) return
+    setAuditExportBusy(true)
+    setToast(null)
+    let url = ''
+    try {
+      const response = await api.adminAuditExport(auditFilterParams())
+      const blob = await response.blob()
+      url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `jewelcast-audit-${new Date().toISOString().slice(0, 10)}.csv`
+      document.body.appendChild(link)
+      try {
+        link.click()
+      } finally {
+        link.remove()
+      }
+      setTimeout(() => URL.revokeObjectURL(url), 10_000)
+      url = ''
+      setToast({ tone: 'success', message: 'Журнал экспортирован в CSV' })
+    } catch (err) {
+      if (url) URL.revokeObjectURL(url)
+      const issue = resolveAccessIssue(err)
+      if (issue) setAccessIssue(issue)
+      else setToast({ tone: 'error', message: describeError(err, 'Не удалось экспортировать журнал') })
+    } finally {
+      setAuditExportBusy(false)
+    }
+  }
+
+  const testAdminEmail = async () => {
+    if (diagnosticsBusy) return
+    setDiagnosticsBusy('test-email')
+    setToast(null)
+    try {
+      await api.adminTestEmail()
+      setToast({ tone: 'success', message: 'Тестовое письмо отправлено администратору' })
+    } catch (err) {
+      const issue = resolveAccessIssue(err)
+      if (issue) setAccessIssue(issue)
+      else setToast({ tone: 'error', message: describeError(err, 'Не удалось отправить тестовое письмо') })
+    } finally {
+      setDiagnosticsBusy('')
+    }
+  }
+
+  const purgeExpired = async () => {
+    if (diagnosticsBusy) return
+    setDiagnosticsBusy('purge')
+    setToast(null)
+    try {
+      const result = await api.adminMaintenancePurge()
+      const counts = result?.counts && typeof result.counts === 'object' ? result.counts : result
+      const parts = Object.entries(counts || {})
+        .filter(([key, value]) => key !== 'ok' && (typeof value === 'number' || typeof value === 'boolean'))
+        .slice(0, 5)
+        .map(([key, value]) => `${key}: ${typeof value === 'number' ? num(value) : (value ? 'да' : 'нет')}`)
+      setToast({ tone: 'success', message: `Очистка выполнена${parts.length ? ` (${parts.join(', ')})` : ''}` })
+      await loadCurrentRef.current()
+      void loadDiagnostics()
+    } catch (err) {
+      const issue = resolveAccessIssue(err)
+      if (issue) setAccessIssue(issue)
+      else setToast({ tone: 'error', message: describeError(err, 'Не удалось выполнить очистку') })
+    } finally {
+      setDiagnosticsBusy('')
+    }
   }
 
   const openModelPreview = async (model) => {
@@ -717,6 +1375,64 @@ export default function Admin() {
     () => (adminsData?.admins || []).filter((item) => item.isOwner).map((item) => item.email).filter(Boolean),
     [adminsData],
   )
+  const ownerAdminRow = useMemo(
+    () => (adminsData?.admins || []).find((item) => item.isOwner) || null,
+    [adminsData],
+  )
+  const ownerActiveValue = ownerAdminRow && typeof ownerAdminRow.ownerActive === 'boolean'
+    ? ownerAdminRow.ownerActive
+    : (adminsData && typeof adminsData.ownerActive === 'boolean' ? adminsData.ownerActive : null)
+
+  const adminSessionExpiresAt = overview?.system?.adminSessionExpiresAt || ''
+  const visibleSelectableIds = (usersData?.users || []).filter((item) => !lockedUser(item)).map((item) => item.id)
+  const allVisibleSelected = visibleSelectableIds.length > 0 && visibleSelectableIds.every((id) => selectedUserIds.includes(id))
+  const adminSessionExpiresMs = adminSessionExpiresAt ? Date.parse(adminSessionExpiresAt) : 0
+  const adminSessionRemaining = Number.isFinite(adminSessionExpiresMs)
+    ? Math.max(0, Math.ceil((adminSessionExpiresMs - clockNow) / 1000))
+    : 0
+  const adminSessionExpired = Number.isFinite(adminSessionExpiresMs) && adminSessionExpiresMs > 0 && adminSessionExpiresMs <= clockNow
+  const adminSessionTime = adminSessionExpiresAt ? formatClockTime(adminSessionExpiresAt) : ''
+
+  const diagClean = diagnostics ? sanitizeDiagnostics(diagnostics) : null
+  const diagVersion = diagnostics ? diagnosticValue(diagnostics, ['version', 'appVersion', 'app.version', 'build.version', 'system.version']) : null
+  const diagCommit = diagnostics ? diagnosticValue(diagnostics, ['commit', 'gitCommit', 'build.commit', 'system.commit']) : null
+  const diagUptime = diagnostics ? diagnosticValue(diagnostics, ['uptimeSec', 'uptime', 'system.uptimeSec', 'process.uptimeSec']) : null
+  const diagDb = diagnostics ? diagnosticValue(diagnostics, ['db', 'db.status', 'system.db', 'database.status', 'database']) : null
+  const diagFiles = diagnostics ? diagnosticValue(diagnostics, ['files', 'files.backend', 'storage.files', 'system.files']) : null
+  const diagStorage = diagnostics ? diagnosticValue(diagnostics, ['storageBackend', 'storage.backend', 'system.integrations.storageBackend', 'storage.totalBytes']) : null
+  const diagPendingUploads = diagnostics ? diagnosticValue(diagnostics, ['pendingUploads', 'uploads.pending', 'uploads.pendingCount', 'pendingUploadsCount', 'uploads.pending.count']) : null
+  const diagDeletedDue = diagnostics ? diagnosticValue(diagnostics, ['deletedDue', 'deletedDueCount', 'models.deletedDue', 'storage.deletedDue', 'pendingDeletions', 'cleanup.deletedDue']) : null
+  const diagIntegrations = diagnostics ? diagnosticValue(diagnostics, ['integrations', 'system.integrations']) : null
+  const diagDbText = diagnostics?.db && typeof diagnostics.db === 'object'
+    ? (diagnostics.db.configured
+      ? (diagnostics.db.ok ? 'PostgreSQL: работает' : 'PostgreSQL: недоступна')
+      : 'Локальный режим')
+    : formatDiagnosticValue(diagDb)
+  const diagFilesText = diagnostics?.files && typeof diagnostics.files === 'object'
+    ? `${diagnostics.files.backend === 's3' ? 'S3/R2' : diagnostics.files.backend === 'postgres' ? 'PostgreSQL' : 'локальное хранилище'}${diagnostics.files.s3Configured ? ' · S3 настроен' : ''}`
+    : formatDiagnosticValue(diagFiles)
+  const diagStorageText = diagnostics?.storage && typeof diagnostics.storage === 'object'
+    ? formatBytes(Number(diagnostics.storage.totalBytes) || 0)
+    : formatDiagnosticValue(diagStorage)
+  const diagPendingText = diagnostics?.pendingUploads && typeof diagnostics.pendingUploads === 'object'
+    ? `${num(diagnostics.pendingUploads.count)} · ${formatBytes(Number(diagnostics.pendingUploads.bytes) || 0)}`
+    : formatDiagnosticValue(diagPendingUploads)
+  const adminEmailConfigured = Boolean(
+    overview?.system?.integrations?.emailConfigured
+    ?? (diagIntegrations && typeof diagIntegrations === 'object' ? diagIntegrations.emailConfigured : false),
+  )
+  const diagIntegrationsText = (() => {
+    const source = diagIntegrations && typeof diagIntegrations === 'object' ? diagIntegrations : overview?.system?.integrations
+    if (!source || typeof source !== 'object') return ''
+    const bits = []
+    bits.push(source.emailConfigured ? `email: да${source.emailProvider ? ` (${source.emailProvider})` : ''}` : 'email: нет')
+    bits.push(source.telegramConfigured ? 'Telegram: да' : 'Telegram: нет')
+    if (source.admin2faRequired) bits.push('2FA админов: обязательна')
+    if (source.registration2faRequired) bits.push('2FA регистрации: да')
+    if (source.demoReadonly) bits.push('демо: только чтение')
+    if (source.storageBackend) bits.push(`хранилище: ${source.storageBackend}`)
+    return bits.join(' · ')
+  })()
 
   if (accessIssue) {
     if (accessIssue === 'two_factor_setup_required') {
@@ -846,6 +1562,19 @@ export default function Admin() {
           </div>
           <div className="flex items-center gap-2">
             <span className="hidden md:inline text-[11px] text-muted truncate max-w-[220px]">{user?.email}</span>
+            {adminSessionExpiresAt && (
+              <span
+                className={`hidden sm:inline-flex items-center gap-1.5 h-9 px-2.5 rounded-lg border text-[11px] whitespace-nowrap ${
+                  adminSessionExpired ? 'border-danger/40 text-danger' : 'border-border text-muted'
+                }`}
+                title={adminSessionExpired ? 'Сессия администратора истекла — войдите заново' : `Осталось ${formatShortRemaining(adminSessionRemaining)}`}
+              >
+                <ClockIcon className="w-3.5 h-3.5" />
+                {adminSessionExpired
+                  ? 'Сессия истекла'
+                  : `Сессия до ${adminSessionTime}${adminSessionRemaining > 0 ? ` (${formatShortRemaining(adminSessionRemaining)})` : ''}`}
+              </span>
+            )}
             <button
               type="button"
               onClick={refreshAll}
@@ -924,8 +1653,13 @@ export default function Admin() {
         {tab === 'overview' && overview && (
           <div className="space-y-4">
             <SystemStatus system={overview.system} />
+            <IntegrationsStatus system={overview.system} />
             <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-              <Stat label="Пользователи" value={num(overview.users.total)} hint={`+${num(overview.users.new7d)} за 7 дней · ${num(overview.users.admins)} админ.`} />
+              <Stat
+                label="Пользователи"
+                value={num(overview.users.total)}
+                hint={`+${num(overview.users.new7d)} за 7 дн. · +${num(overview.users.new30d)} за 30 дн. · ${num(overview.users.telegram)} Telegram · ${num(overview.users.admins)} админ.`}
+              />
               <Stat label="Модели" value={num(overview.models.active)} hint={`${num(overview.models.deleted)} удалено · ${num(overview.models.portfolioWorks)} работ в портфолио`} />
               <Stat label="Хранилище" value={formatBytes(overview.models.storageBytes || 0)} hint="STL и детали активных моделей" />
               <Stat label="Активные ссылки" value={num(overview.models.publicLinks)} hint={`${num(overview.models.passwordLinks)} с паролем`} accent />
@@ -936,13 +1670,19 @@ export default function Admin() {
             </div>
 
             <div className="grid lg:grid-cols-2 gap-4">
-              <Card title="Последние пользователи" subtitle="Новые аккаунты дизайнеров">
+              <Card title="Последние пользователи" subtitle="Новые аккаунты дизайнеров — нажмите, чтобы открыть в разделе пользователей">
                 {overview.recentUsers.length === 0 ? (
                   <div className="text-xs text-muted">Пользователей пока нет.</div>
                 ) : (
                   <div className="space-y-2">
                     {overview.recentUsers.map((item) => (
-                      <div key={item.id} className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-bg/40 px-3 py-2.5">
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => openUserFromOverview(item)}
+                        aria-label={`Открыть пользователя ${item.email || item.name || ''} в разделе пользователей`}
+                        className="w-full min-h-11 text-left flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-bg/40 px-3 py-2.5 hover:border-silver/50 hover:bg-panelLight/40 transition"
+                      >
                         <div className="min-w-0">
                           <div className="text-xs text-silver font-medium truncate">{item.name || 'Без имени'}</div>
                           <div className="text-[10px] text-muted truncate">{item.email}</div>
@@ -952,18 +1692,24 @@ export default function Admin() {
                           {item.blocked && <Badge tone="danger">блок</Badge>}
                           <span className="text-[10px] text-muted whitespace-nowrap">{formatWhen(item.createdAt)}</span>
                         </div>
-                      </div>
+                      </button>
                     ))}
                   </div>
                 )}
               </Card>
-              <Card title="Последние модели" subtitle="Загруженные в сервис">
+              <Card title="Последние модели" subtitle="Загруженные в сервис — нажмите, чтобы открыть модели владельца">
                 {overview.recentModels.length === 0 ? (
                   <div className="text-xs text-muted">Моделей пока нет.</div>
                 ) : (
                   <div className="space-y-2">
                     {overview.recentModels.map((model) => (
-                      <div key={model.id} className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-bg/40 px-3 py-2.5">
+                      <button
+                        key={model.id}
+                        type="button"
+                        onClick={() => openModelsForOwner(model.ownerId, model.ownerName || model.ownerId)}
+                        aria-label={`Открыть модели владельца ${model.ownerName || model.ownerId || ''}`}
+                        className="w-full min-h-11 text-left flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-bg/40 px-3 py-2.5 hover:border-silver/50 hover:bg-panelLight/40 transition"
+                      >
                         <div className="min-w-0">
                           <div className="text-xs text-silver font-medium truncate">{model.name}</div>
                           <div className="text-[10px] text-muted truncate">{model.ownerName || '—'} · {formatBytes(model.size || 0)}</div>
@@ -972,12 +1718,124 @@ export default function Admin() {
                           {model.deletedAt && <Badge tone="danger">удалена</Badge>}
                           <span className="text-[10px] text-muted whitespace-nowrap">{formatWhen(model.createdAt)}</span>
                         </div>
-                      </div>
+                      </button>
                     ))}
                   </div>
                 )}
               </Card>
             </div>
+
+            <Card
+              title="Диагностика"
+              subtitle="Служебные сведения о сервере, хранилище и очередях без ключей и секретов"
+              action={
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDiagnosticsAttempt((value) => value + 1)}
+                    disabled={diagnosticsLoading}
+                    className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-2"
+                  >
+                    {diagnosticsLoading && <Spinner className="w-3.5 h-3.5" label="" />}
+                    Обновить
+                  </button>
+                  {adminEmailConfigured && (
+                    <button
+                      type="button"
+                      onClick={testAdminEmail}
+                      disabled={Boolean(diagnosticsBusy) || diagnosticsLoading}
+                      className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-2"
+                    >
+                      {diagnosticsBusy === 'test-email' && <Spinner className="w-3.5 h-3.5" label="" />}
+                      Тест письма
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => askConfirm({
+                      title: 'Очистить просроченные данные?',
+                      message: 'Удалить просроченные загрузки, временные файлы и записи с истёкшим сроком хранения? Действие необратимо.',
+                      confirmLabel: 'Очистить',
+                      tone: 'danger',
+                      onConfirm: () => { void purgeExpired() },
+                    })}
+                    disabled={Boolean(diagnosticsBusy)}
+                    className="h-11 desktop:h-9 px-3 rounded-lg border border-danger/40 text-xs text-danger hover:bg-danger/10 transition disabled:opacity-40 inline-flex items-center gap-2"
+                  >
+                    {diagnosticsBusy === 'purge' && <Spinner className="w-3.5 h-3.5" label="" />}
+                    Очистить просроченные
+                  </button>
+                </div>
+              }
+            >
+              {diagnosticsError && (
+                <div role="alert" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">
+                  <span className="min-w-0 flex-1">{diagnosticsError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setDiagnosticsAttempt((value) => value + 1)}
+                    disabled={diagnosticsLoading}
+                    className="h-11 desktop:h-8 px-3 rounded-lg border border-danger/40 text-danger hover:bg-danger/10 transition disabled:opacity-40"
+                  >
+                    Повторить
+                  </button>
+                </div>
+              )}
+              {diagnosticsLoading && !diagnostics ? (
+                <div className="flex items-center justify-center gap-2 py-6 text-xs text-muted" role="status">
+                  <Spinner className="w-4 h-4" label="" />
+                  Загружаем диагностику…
+                </div>
+              ) : diagnostics ? (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    <div className="rounded-xl border border-border bg-bg/40 px-3.5 py-3">
+                      <div className="text-[10px] uppercase tracking-wider text-muted">Версия / коммит</div>
+                      <div className="mt-1.5 text-xs text-silver font-semibold break-all">
+                        {formatDiagnosticValue(diagVersion)}
+                        {diagCommit ? <span className="text-muted font-normal"> · {formatDiagnosticValue(diagCommit)}</span> : null}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-border bg-bg/40 px-3.5 py-3">
+                      <div className="text-[10px] uppercase tracking-wider text-muted">Аптайм</div>
+                      <div className="mt-1.5 text-xs text-silver font-semibold">
+                        {typeof diagUptime === 'number' ? formatDuration(diagUptime) : formatDiagnosticValue(diagUptime)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-border bg-bg/40 px-3.5 py-3">
+                      <div className="text-[10px] uppercase tracking-wider text-muted">БД / файлы</div>
+                      <div className="mt-1.5 text-xs text-silver font-semibold break-words">
+                        {diagDbText} · {diagFilesText}
+                      </div>
+                      <div className="mt-1 text-[10px] text-muted break-words">данные: {diagStorageText}</div>
+                    </div>
+                    <div className="rounded-xl border border-border bg-bg/40 px-3.5 py-3">
+                      <div className="text-[10px] uppercase tracking-wider text-muted">Очереди и очистка</div>
+                      <div className="mt-1.5 text-xs text-silver font-semibold break-words">
+                        загрузки: {diagPendingText} · к удалению: {formatDiagnosticValue(diagDeletedDue)}
+                      </div>
+                    </div>
+                  </div>
+                  {diagIntegrationsText && (
+                    <div className="rounded-xl border border-border bg-bg/40 px-3.5 py-2.5 text-[11px] text-muted leading-relaxed">
+                      Интеграции: {diagIntegrationsText}
+                    </div>
+                  )}
+                  {diagClean && (
+                    <details className="rounded-xl border border-border bg-bg/40 px-3 py-2">
+                      <summary className="cursor-pointer text-xs text-silver min-h-11 desktop:min-h-0 inline-flex items-center">
+                        Технические детали
+                      </summary>
+                      <pre className="mt-2 max-h-64 overflow-auto rounded-lg bg-bg/60 p-3 text-[10px] text-muted whitespace-pre-wrap break-all">
+                        {JSON.stringify(diagClean, null, 2)}
+                      </pre>
+                    </details>
+                  )}
+                </div>
+              ) : (
+                <div className="text-xs text-muted">Диагностические данные пока недоступны.</div>
+              )}
+            </Card>
           </div>
         )}
 
@@ -1126,15 +1984,116 @@ export default function Admin() {
                       onChange={(event) => setUsersQueryInput(event.target.value)}
                       placeholder="Email, имя или ID"
                       aria-label="Поиск пользователей по email, имени или ID"
-                      className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg pl-9 pr-3 text-base desktop:text-xs text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
+                      className={`w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg pl-9 ${usersQueryInput ? 'pr-11' : 'pr-3'} text-base desktop:text-xs text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition`}
                     />
+                    {usersQueryInput && (
+                      <button
+                        type="button"
+                        onClick={() => setUsersQueryInput('')}
+                        aria-label="Очистить поле поиска пользователей"
+                        className="absolute right-0 top-1/2 -translate-y-1/2 w-11 h-11 desktop:w-9 desktop:h-9 rounded-lg text-muted hover:text-silver flex items-center justify-center"
+                      >
+                        <CloseIcon />
+                      </button>
+                    )}
                   </div>
                   <button type="submit" className="h-11 desktop:h-9 px-3.5 rounded-lg bg-silver text-bg text-xs font-semibold hover:opacity-90 transition shrink-0">
                     Найти
                   </button>
+                  {(usersQuery || usersQueryInput) && (
+                    <button
+                      type="button"
+                      onClick={clearUsersSearch}
+                      className="h-11 desktop:h-9 px-2.5 rounded-lg border border-border text-xs text-muted hover:text-silver hover:border-silver/50 transition shrink-0"
+                    >
+                      Сброс
+                    </button>
+                  )}
                 </form>
               }
             >
+              <div className="mb-3 flex flex-wrap gap-1.5" role="group" aria-label="Фильтр пользователей">
+                {USER_FILTERS.map((filter) => {
+                  const count = usersData?.segments?.[filter.key]
+                  const active = usersFilter === filter.key
+                  return (
+                    <button
+                      key={filter.key}
+                      type="button"
+                      onClick={() => selectUsersFilter(filter.key)}
+                      aria-pressed={active}
+                      className={`min-h-11 desktop:min-h-0 desktop:h-8 px-3 rounded-lg border text-xs font-medium transition-colors inline-flex items-center gap-1.5 ${
+                        active
+                          ? 'bg-silver text-bg border-silver'
+                          : 'border-border text-muted hover:text-silver hover:border-silver/40'
+                      }`}
+                    >
+                      {filter.label}
+                      {count !== undefined && count !== null && (
+                        <span className={`text-[10px] tabular-nums ${active ? 'text-bg/70' : 'text-muted/80'}`}>{num(count)}</span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+
+              {usersData && usersData.users.length > 0 && (
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2.5 min-h-11 cursor-pointer select-none text-xs text-muted">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleSelectAllVisible}
+                      disabled={loading || visibleSelectableIds.length === 0}
+                      className="w-6 h-6 accent-silver shrink-0"
+                    />
+                    Выбрать всех на странице
+                  </label>
+                  {selectedUserIds.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-silver/30 bg-silver/[0.06] px-3 py-2">
+                      <span className="text-[11px] text-silver whitespace-nowrap">
+                        Выбрано: <span className="font-semibold">{num(selectedUserIds.length)}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => confirmBulkAction('revoke_sessions')}
+                        disabled={Boolean(bulkBusy) || bulkEligibleUsers('revoke_sessions').length === 0}
+                        className="h-11 desktop:h-8 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-1.5"
+                      >
+                        {bulkBusy === 'revoke_sessions' && <Spinner className="w-3.5 h-3.5" label="" />}
+                        Завершить сессии
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => confirmBulkAction('block')}
+                        disabled={Boolean(bulkBusy) || bulkEligibleUsers('block').length === 0}
+                        className="h-11 desktop:h-8 px-3 rounded-lg border border-danger/40 text-xs text-danger hover:bg-danger/10 transition disabled:opacity-40 inline-flex items-center gap-1.5"
+                      >
+                        {bulkBusy === 'block' && <Spinner className="w-3.5 h-3.5" label="" />}
+                        Заблокировать
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => confirmBulkAction('unblock')}
+                        disabled={Boolean(bulkBusy) || bulkEligibleUsers('unblock').length === 0}
+                        className="h-11 desktop:h-8 px-3 rounded-lg border border-emerald-400/40 text-xs text-emerald-300 hover:bg-emerald-400/10 transition disabled:opacity-40 inline-flex items-center gap-1.5"
+                      >
+                        {bulkBusy === 'unblock' && <Spinner className="w-3.5 h-3.5" label="" />}
+                        Разблокировать
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedUserIds([])}
+                        disabled={Boolean(bulkBusy)}
+                        className="h-11 desktop:h-8 px-2 rounded-lg text-[11px] text-muted hover:text-silver transition disabled:opacity-40"
+                      >
+                        Снять выбор
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {!usersData ? (
                 loading ? (
                   <div className="flex justify-center py-10" role="status" aria-label="Загрузка пользователей"><Spinner className="w-5 h-5 text-silver" label="" /></div>
@@ -1149,9 +2108,19 @@ export default function Admin() {
                     const isSelf = item.id === user?.id
                     const locked = item.isAdmin || isSelf
                     return (
-                      <div key={item.id} className="rounded-xl border border-border bg-bg/40 p-3 space-y-2.5">
+                      <div key={item.id} className={`rounded-xl border bg-bg/40 p-3 space-y-2.5 ${selectedUserIds.includes(item.id) ? 'border-silver/50 bg-silver/[0.04]' : 'border-border'}`}>
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <div className="flex items-start gap-2.5 min-w-0">
+                            <label className="flex items-center justify-center w-11 h-11 -m-2 shrink-0 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={selectedUserIds.includes(item.id)}
+                                onChange={() => toggleUserSelected(item.id)}
+                                disabled={Boolean(bulkBusy) || locked}
+                                aria-label={`Выбрать пользователя ${item.email || item.name || item.id}`}
+                                className="w-6 h-6 accent-silver disabled:opacity-40"
+                              />
+                            </label>
                             <span className="w-9 h-9 rounded-full bg-panelLight border border-border flex items-center justify-center text-xs font-bold text-silver uppercase shrink-0">
                               {(item.name || item.email || '?').trim().charAt(0)}
                             </span>
@@ -1161,7 +2130,8 @@ export default function Admin() {
                                 {item.isAdmin && <Badge tone="silver">{item.isOwner ? 'владелец' : 'админ'}</Badge>}
                                 {item.isDemo && <Badge tone="gold">демо</Badge>}
                                 {item.blocked && <Badge tone="danger">заблокирован</Badge>}
-                                {item.emailVerified && <Badge tone="green">email ✓</Badge>}
+                                {item.emailVerified ? <Badge tone="green">email ✓</Badge> : <Badge tone="muted">email не подтв.</Badge>}
+                                {item.twoFactorEnabled ? <Badge tone="green">2FA</Badge> : <Badge tone="muted">без 2FA</Badge>}
                                 {item.telegramLinked && <Badge tone="gold">Telegram</Badge>}
                                 {isSelf && <Badge tone="muted">это вы</Badge>}
                               </div>
@@ -1169,14 +2139,17 @@ export default function Admin() {
                               <div className="text-[10px] text-muted mt-1 leading-relaxed">
                                 Моделей: {num(item.modelsCount)} · {formatBytes(item.storageBytes || 0)} · просмотров: {num(item.views)} · правок: {num(item.comments)} · сессий: {num(item.sessionsCount)} · создан: {formatWhen(item.createdAt)}
                               </div>
-                              {item.blocked && item.blockedReason && (
-                                <div className="text-[10px] text-danger/90 mt-1">Причина: {item.blockedReason}</div>
+                              {item.blocked && (
+                                <div className="text-[10px] text-danger/90 mt-1 leading-relaxed">
+                                  Заблокирован: {formatWhen(item.blockedAt)}
+                                  {item.blockedReason ? ` · Причина: ${item.blockedReason}` : ''}
+                                </div>
                               )}
                             </div>
                           </div>
                           <div className="flex flex-wrap items-center gap-2">
                             <a
-                              href={`#/p/${item.id}`}
+                              href={`/p/${encodeURIComponent(item.id)}`}
                               target="_blank"
                               rel="noreferrer"
                               title={`Открыть профиль ${item.email}`}
@@ -1185,10 +2158,21 @@ export default function Admin() {
                             >
                               Профиль
                             </a>
-                            {!item.isAdmin && !item.isDemo && (
+                            <button
+                              type="button"
+                              onClick={() => openModelsForOwner(item.id, item.name ? `${item.name} · ${item.email}` : item.email)}
+                              aria-label={`Открыть модели пользователя ${item.email}`}
+                              className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center"
+                            >
+                              Модели ({num(item.modelsCount)})
+                            </button>
+                            {!item.isAdmin && (
                               <button
                                 type="button"
-                                disabled={Boolean(busy) || item.blocked}
+                                disabled={Boolean(busy) || item.blocked || item.isDemo || !item.emailVerified}
+                                title={item.isDemo
+                                  ? 'Демо-аккаунт защищён'
+                                  : (!item.emailVerified ? 'Сначала подтвердите email пользователя' : undefined)}
                                 onClick={() => addAdminByEmail(item.email, 'user')}
                                 aria-label={`Назначить администратором ${item.email}`}
                                 className="h-11 desktop:h-9 px-3 rounded-lg border border-silver/40 bg-silver/10 text-xs desktop:text-[11px] text-silver hover:bg-silver/20 hover:border-silver/70 transition disabled:opacity-40"
@@ -1215,20 +2199,21 @@ export default function Admin() {
                               disabled={Boolean(busy) || locked || item.isDemo}
                               title={item.isDemo ? 'Демо-аккаунт защищён от блокировки' : undefined}
                               onClick={() => {
-                                const next = !item.blocked
-                                askConfirm({
-                                  title: next ? 'Заблокировать пользователя?' : 'Разблокировать пользователя?',
-                                  message: next
-                                    ? `Заблокировать ${item.email}? Пользователь потеряет доступ к аккаунту, все его сессии будут завершены, а публичные ссылки этого пользователя перестанут открываться.`
-                                    : `Разблокировать ${item.email}? Пользователь снова сможет входить в аккаунт и открывать свои публичные ссылки.`,
-                                  confirmLabel: next ? 'Заблокировать' : 'Разблокировать',
-                                  tone: next ? 'danger' : 'silver',
-                                  onConfirm: () => runAction(
-                                    `block:${item.id}`,
-                                    () => api.adminBlockUser(item.id, { blocked: next, reason: next ? 'Заблокирован администратором' : '' }),
-                                    next ? `Пользователь ${item.email} заблокирован` : `Пользователь ${item.email} разблокирован`,
-                                  ),
-                                })
+                                if (item.blocked) {
+                                  askConfirm({
+                                    title: 'Разблокировать пользователя?',
+                                    message: `Разблокировать ${item.email}? Пользователь снова сможет входить в аккаунт и открывать свои публичные ссылки.`,
+                                    confirmLabel: 'Разблокировать',
+                                    tone: 'silver',
+                                    onConfirm: () => runAction(
+                                      `block:${item.id}`,
+                                      () => api.adminBlockUser(item.id, { blocked: false, reason: '' }),
+                                      `Пользователь ${item.email} разблокирован`,
+                                    ),
+                                  })
+                                } else {
+                                  openBlockDialogForUser(item)
+                                }
                               }}
                               aria-label={item.blocked ? `Разблокировать ${item.email}` : `Заблокировать ${item.email}`}
                               className={`h-11 desktop:h-9 px-3 rounded-lg border text-xs desktop:text-[11px] transition disabled:opacity-40 ${
@@ -1278,6 +2263,24 @@ export default function Admin() {
                 </form>
               }
             >
+              {modelsOwnerFilter && (
+                <div className="mb-3 flex flex-wrap items-center gap-2">
+                  <span className="inline-flex flex-wrap items-center gap-2 rounded-full border border-silver/40 bg-silver/10 px-3 py-1 text-[11px] text-silver max-w-full">
+                    <span className="break-all">Владелец: {modelsOwnerFilter.label}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setModelsOwnerFilter(null)
+                        setModelsPage(1)
+                      }}
+                      aria-label="Сбросить фильтр по владельцу"
+                      className="min-h-11 desktop:min-h-6 px-2 rounded-full border border-border text-[10px] text-muted hover:text-silver transition-colors"
+                    >
+                      × Сбросить
+                    </button>
+                  </span>
+                </div>
+              )}
               <label className="mb-3 inline-flex items-center gap-2.5 min-h-11 desktop:min-h-0 cursor-pointer select-none text-xs text-muted">
                 <input
                   type="checkbox"
@@ -1309,6 +2312,10 @@ export default function Admin() {
                             {model.shareAlive && model.shareDownloadsDisabled && <Badge tone="muted">без скачивания</Badge>}
                             {model.demoProtected && <Badge tone="gold">демо</Badge>}
                             {model.deletedAt && <Badge tone="danger">удалена</Badge>}
+                            {Array.isArray(model.tags) && model.tags.slice(0, 6).map((tag, index) => {
+                              const label = typeof tag === 'string' ? tag : (tag?.name || tag?.label || '')
+                              return label ? <Badge key={`${label}-${index}`} tone="muted">{label}</Badge> : null
+                            })}
                           </div>
                           <div className="text-[11px] text-muted mt-1 break-all">
                             {model.ownerName || '—'} · {model.ownerEmail || '—'}
@@ -1388,10 +2395,13 @@ export default function Admin() {
               <div className="flex items-start gap-3 rounded-lg border border-silver/20 bg-silver/[0.04] px-3 py-2.5 text-[11px] text-muted leading-relaxed mb-4">
                 <ShieldIcon className="w-4 h-4 text-silver shrink-0 mt-0.5" />
                 <span>
-                  Добавить можно только зарегистрированного пользователя; владельца и себя снять нельзя.{' '}
+                  Добавить можно только зарегистрированного пользователя с подтверждённым email; владельца и себя снять нельзя.{' '}
                   {ownerAdminEmails.length > 0
                     ? `Владелец: ${ownerAdminEmails.join(', ')}.`
                     : 'Владелец задаётся в настройках сервера.'}
+                  {ownerActiveValue !== null && (
+                    <> Статус владельца: {ownerActiveValue ? 'активен' : 'неактивен'}.</>
+                  )}
                 </span>
               </div>
 
@@ -1445,6 +2455,13 @@ export default function Admin() {
                             {item.isOwner && <Badge tone="gold">владелец</Badge>}
                             {!item.isOwner && <Badge tone="silver">админ</Badge>}
                             {item.isSelf && <Badge tone="muted">это вы</Badge>}
+                            {item.twoFactorEnabled ? <Badge tone="green">2FA</Badge> : <Badge tone="danger">без 2FA</Badge>}
+                            <Badge tone="muted">сессий: {num(item.sessionsCount)}</Badge>
+                            {item.isOwner && typeof item.ownerActive === 'boolean' && (
+                              <Badge tone={item.ownerActive ? 'green' : 'muted'}>
+                                {item.ownerActive ? 'активен' : 'неактивен'}
+                              </Badge>
+                            )}
                           </div>
                           <div className="text-[11px] text-muted break-all mt-0.5">{item.email}</div>
                           <div className="text-[10px] text-muted mt-1">В аккаунте с {formatWhen(item.createdAt)}</div>
@@ -1496,7 +2513,85 @@ export default function Admin() {
                 <span>Каждое изменяющее действие записывается в журнал: кто, что, когда и IP-адрес. Блокировка пользователя сразу завершает его сессии и закрывает живые подключения.</span>
               </div>
             </Card>
-            <Card title="Журнал действий администраторов">
+            <Card
+              title="Журнал действий администраторов и события безопасности"
+              subtitle="Фильтры применяются к списку и экспорту CSV. В журнале хранятся последние 5000 записей."
+              action={
+                <button
+                  type="button"
+                  onClick={exportAuditCsv}
+                  disabled={auditExportBusy || loading}
+                  className="h-11 desktop:h-9 px-3.5 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-2"
+                >
+                  {auditExportBusy ? <Spinner className="w-3.5 h-3.5" label="" /> : <DownloadIcon className="w-3.5 h-3.5" />}
+                  Экспорт CSV
+                </button>
+              }
+            >
+              <form onSubmit={applyAuditFilters} className="mb-4 space-y-2.5">
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                  <label className="block">
+                    <span className="block text-[10px] text-muted mb-1">Действие</span>
+                    <select
+                      value={auditActionInput}
+                      onChange={(event) => setAuditActionInput(event.target.value)}
+                      className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-3 text-base desktop:text-xs text-text outline-none focus:border-silver/60"
+                    >
+                      <option value="">Все действия</option>
+                      {Object.entries(ACTION_LABELS).map(([value, label]) => (
+                        <option key={value} value={value}>{label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block">
+                    <span className="block text-[10px] text-muted mb-1">Поиск</span>
+                    <input
+                      value={auditQueryInput}
+                      onChange={(event) => setAuditQueryInput(event.target.value)}
+                      placeholder="Email, объект или действие"
+                      aria-label="Поиск по журналу"
+                      className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-3 text-base desktop:text-xs text-text placeholder:text-muted/60 outline-none focus:border-silver/60"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="block text-[10px] text-muted mb-1">С даты</span>
+                    <input
+                      type="date"
+                      value={auditFromInput}
+                      onChange={(event) => setAuditFromInput(event.target.value)}
+                      className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-3 text-base desktop:text-xs text-text outline-none focus:border-silver/60"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="block text-[10px] text-muted mb-1">По дату</span>
+                    <input
+                      type="date"
+                      value={auditToInput}
+                      onChange={(event) => setAuditToInput(event.target.value)}
+                      className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-3 text-base desktop:text-xs text-text outline-none focus:border-silver/60"
+                    />
+                  </label>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="submit"
+                    className="h-11 desktop:h-9 px-3.5 rounded-lg bg-silver text-bg text-xs font-semibold hover:opacity-90 transition"
+                  >
+                    Применить
+                  </button>
+                  <button
+                    type="button"
+                    onClick={resetAuditFilters}
+                    disabled={!auditActionInput && !auditQueryInput && !auditFromInput && !auditToInput && !auditFilters.action && !auditFilters.q && !auditFilters.from && !auditFilters.to}
+                    className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs text-muted hover:text-silver hover:border-silver/50 transition disabled:opacity-40"
+                  >
+                    Сбросить
+                  </button>
+                  <span className="text-[10px] text-muted leading-relaxed">
+                    Экспорт учитывает выбранные фильтры. Записи старше лимита журнала не сохраняются.
+                  </span>
+                </div>
+              </form>
               {!auditData ? (
                 loading ? (
                   <div className="flex justify-center py-10" role="status" aria-label="Загрузка журнала"><Spinner className="w-5 h-5 text-silver" label="" /></div>
@@ -1504,7 +2599,7 @@ export default function Admin() {
                   <div className="text-xs text-muted py-6 text-center" role="alert">Не удалось загрузить журнал. Нажмите «Повторить» выше.</div>
                 )
               ) : auditData.entries.length === 0 ? (
-                <div className="text-xs text-muted py-6 text-center">Пока нет записей — здесь появятся действия модерации.</div>
+                <div className="text-xs text-muted py-6 text-center">Записей нет — измените фильтры или дождитесь действий пользователей и администраторов.</div>
               ) : (
                 <div className="space-y-2">
                   {auditData.entries.map((entry) => {
@@ -1512,14 +2607,15 @@ export default function Admin() {
                     const targetLabel = entry.targetType
                       ? `${TARGET_TYPE_LABELS[entry.targetType] || 'Объект'}${entry.targetLabel ? `: ${entry.targetLabel}` : entry.targetId ? `: ${entry.targetId}` : ''}`
                       : (entry.targetLabel || entry.targetId || '')
+                    const actor = entry.adminEmail || (String(entry.action || '').startsWith('auth.') || entry.targetType === 'user' ? 'Пользователь' : 'Система')
                     return (
                       <div key={entry.id} className="rounded-lg border border-border/70 bg-bg/40 px-3 py-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="text-xs text-silver font-medium">{ACTION_LABELS[entry.action] || 'Действие администратора'}</div>
+                          <div className="text-xs text-silver font-medium">{actionLabel(entry.action)}</div>
                           <div className="text-[10px] text-muted whitespace-nowrap">{formatWhen(entry.at)}</div>
                         </div>
                         <div className="text-[10px] text-muted mt-1 break-all">
-                          {entry.adminEmail}
+                          {actor}
                           {targetLabel ? ` · ${targetLabel}` : ''}
                           {entry.ip ? ` · IP-адрес ${entry.ip}` : ''}
                         </div>
@@ -1559,6 +2655,66 @@ export default function Admin() {
         }}
         onClose={() => setConfirmDialog(null)}
       />
+      <Modal
+        open={Boolean(blockDialog)}
+        onClose={blockSubmitting || bulkBusy === 'block' ? undefined : closeBlockDialog}
+        title={blockDialog?.mode === 'bulk' ? 'Заблокировать выбранных пользователей?' : 'Заблокировать пользователя?'}
+        width="max-w-md"
+        busy={blockSubmitting || bulkBusy === 'block'}
+        footer={
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={submitBlockDialog}
+              disabled={blockSubmitting || bulkBusy === 'block'}
+              className="flex-1 h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+            >
+              {(blockSubmitting || bulkBusy === 'block') && <Spinner className="w-4 h-4" label="" />}
+              {blockDialog?.mode === 'bulk'
+                ? `Заблокировать (${blockDialog?.ids?.length || 0})`
+                : 'Заблокировать'}
+            </button>
+            <button
+              type="button"
+              onClick={closeBlockDialog}
+              disabled={blockSubmitting || bulkBusy === 'block'}
+              className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
+            >
+              Отмена
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          <p className="text-sm text-muted leading-relaxed">
+            {blockDialog?.mode === 'bulk'
+              ? `${userCountLabel(blockDialog?.ids?.length || 0)} будут заблокированы. Все их сессии завершатся, а публичные ссылки перестанут открываться.`
+              : `Заблокировать ${blockDialog?.email || 'пользователя'}? Пользователь потеряет доступ к аккаунту, все его сессии будут завершены, а публичные ссылки этого пользователя перестанут открываться.`}
+          </p>
+          <label className="block">
+            <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">
+              Причина блокировки (необязательно)
+            </span>
+            <textarea
+              value={blockReason}
+              onChange={(event) => {
+                setBlockReason(event.target.value.slice(0, 200))
+                if (blockError) setBlockError('')
+              }}
+              rows={3}
+              maxLength={200}
+              placeholder="Например: нарушение правил сервиса"
+              className="w-full bg-bg border border-border rounded-lg px-3.5 py-2.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-danger/60 focus:ring-1 focus:ring-danger/20 transition resize-y"
+            />
+            <span className="block text-[10px] text-muted mt-1 text-right">{blockReason.length}/200</span>
+          </label>
+          {blockError && (
+            <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
+              {blockError}
+            </div>
+          )}
+        </div>
+      </Modal>
       <Toast toast={toast} onClose={() => setToast(null)} />
       <div className="safe-bottom-spacer" aria-hidden="true" />
     </div>

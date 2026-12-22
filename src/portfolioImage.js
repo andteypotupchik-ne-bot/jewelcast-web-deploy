@@ -270,4 +270,22 @@ export async function preparePortfolioImage(file) {
   return lastResult
 }
 
+/**
+ * Добавляет к URL изображения работы версию (?v=updatedAt|createdAt), чтобы
+ * браузер не показывал старый кэш после замены изображения.
+ * @param {{ imageUrl?: string, updatedAt?: string, createdAt?: string } | null | undefined} work
+ * @returns {string}
+ */
+export function workImageSrc(work) {
+  const raw = typeof work?.imageUrl === 'string' ? work.imageUrl.trim() : ''
+  if (!raw) return ''
+  const version = work?.updatedAt || work?.createdAt || ''
+  if (!version) return raw
+  const hashIndex = raw.indexOf('#')
+  const base = hashIndex === -1 ? raw : raw.slice(0, hashIndex)
+  const hash = hashIndex === -1 ? '' : raw.slice(hashIndex)
+  const separator = base.includes('?') ? '&' : '?'
+  return `${base}${separator}v=${encodeURIComponent(String(version))}${hash}`
+}
+
 export default preparePortfolioImage

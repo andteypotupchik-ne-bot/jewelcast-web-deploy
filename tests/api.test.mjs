@@ -7,6 +7,7 @@ import path from 'node:path'
 import net from 'node:net'
 import crypto from 'node:crypto'
 import { generateTotp } from '../server/twofactor.js'
+import { crc32 } from '../server/archive.js'
 import { decodePreviewBuffer } from '../src/previewCodec.js'
 import { fileURLToPath } from 'node:url'
 
@@ -34,6 +35,48 @@ function assertPublicWatermark(headers, bytes, visitor, token) {
 }
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+function readStoredZipEntries(buffer) {
+  let eocd = -1
+  for (let i = buffer.length - 22; i >= Math.max(0, buffer.length - 22 - 0xffff); i -= 1) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) { eocd = i; break }
+  }
+  assert.ok(eocd >= 0, 'ZIP EOCD not found')
+  const total = buffer.readUInt16LE(eocd + 10)
+  const centralSize = buffer.readUInt32LE(eocd + 12)
+  const centralOffset = buffer.readUInt32LE(eocd + 16)
+  assert.equal(centralOffset + centralSize, eocd)
+  const entries = new Map()
+  let ptr = centralOffset
+  for (let index = 0; index < total; index += 1) {
+    assert.equal(buffer.readUInt32LE(ptr), 0x02014b50)
+    const flags = buffer.readUInt16LE(ptr + 8)
+    const method = buffer.readUInt16LE(ptr + 10)
+    const crc = buffer.readUInt32LE(ptr + 16)
+    const compressedSize = buffer.readUInt32LE(ptr + 20)
+    const size = buffer.readUInt32LE(ptr + 24)
+    const nameLen = buffer.readUInt16LE(ptr + 28)
+    const extraLen = buffer.readUInt16LE(ptr + 30)
+    const commentLen = buffer.readUInt16LE(ptr + 32)
+    const localOffset = buffer.readUInt32LE(ptr + 42)
+    const name = buffer.subarray(ptr + 46, ptr + 46 + nameLen).toString('utf8')
+    assert.equal(method, 0)
+    assert.equal(flags & 0x0800, 0x0800)
+    assert.equal(buffer.readUInt32LE(localOffset), 0x04034b50)
+    const localNameLen = buffer.readUInt16LE(localOffset + 26)
+    const localExtraLen = buffer.readUInt16LE(localOffset + 28)
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen
+    const data = buffer.subarray(dataStart, dataStart + compressedSize)
+    assert.equal(data.length, size)
+    assert.equal(compressedSize, size)
+    assert.equal(crc32(data), crc)
+    entries.set(name, data)
+    ptr += 46 + nameLen + extraLen + commentLen
+  }
+  assert.equal(ptr, eocd)
+  return entries
+}
+
 const rawFetch = globalThis.fetch
 const viewCookieJar = new Map()
 
@@ -281,7 +324,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.match(health.headers.get('content-security-policy'), /default-src 'self'/)
     const cspHeader = health.headers.get('content-security-policy') || ''
     if (fs.existsSync(path.join(ROOT, 'dist', 'index.html'))) {
-      assert.match(cspHeader, /script-src 'self' 'sha256-/)
+      assert.match(cspHeader, /script-src 'self'/)
       assert.equal(/'unsafe-inline'/.test(cspHeader), false, 'production CSP must not allow unsafe-inline')
     }
     assert.equal(health.headers.get('x-frame-options'), 'DENY')
@@ -1014,16 +1057,61 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     finishOwnerStream.close()
   })
 
-  await t.test('deleting a model removes its uploaded files', async () => {
+  await t.test('model archive export packs source files, sketches and metadata', async () => {
+    const archive = await fetch(`${base}/api/models/${modelId}/export/archive`, {
+      headers: { Cookie: owner.cookie },
+    })
+    assert.equal(archive.status, 200)
+    assert.equal(archive.headers.get('content-type'), 'application/zip')
+    assert.match(archive.headers.get('content-disposition'), /^attachment; filename="JewelCast_/)
+    assert.equal(archive.headers.get('cache-control'), 'no-store')
+    const entries = readStoredZipEntries(Buffer.from(await archive.arrayBuffer()))
+    assert.equal(entries.has('README.txt'), true)
+    assert.equal(entries.has('files/qa ring.stl'), true)
+    assert.deepEqual(entries.get('files/qa ring.stl'), Buffer.from(tinyBinaryStl()))
+    assert.equal(entries.has('stones/stones-final.stl'), true)
+    const meta = JSON.parse(entries.get('model.json').toString('utf8'))
+    assert.equal(meta.format, 'jewelcast-model-archive')
+    assert.equal(meta.model.name, 'QA Кольцо')
+    assert.equal(meta.model.fileName, 'qa ring.stl')
+    assert.equal(meta.model.stones.archivePath, 'stones/stones-final.stl')
+    assert.equal(meta.model.share.hasLink, true)
+    assert.equal(meta.model.share.alive, true)
+    assert.equal(meta.model.comments.length, 1)
+    assert.equal(meta.model.comments[0].authorType, 'client')
+    assert.equal(typeof meta.model.comments[0].text, 'string')
+    assert.match(meta.model.comments[0].sketchFile, /^comments\/[A-Za-z0-9_-]+\.png$/)
+    assert.equal(entries.has(meta.model.comments[0].sketchFile), true)
+    assert.equal(JSON.stringify(meta).includes('shareToken'), false)
+    assert.equal(JSON.stringify(meta).includes('visitorId'), false)
+
+    const anonymous = await fetch(`${base}/api/models/${modelId}/export/archive`)
+    assert.equal(anonymous.status, 401)
+    const stranger = createClient(base)
+    const registered = await stranger.request('/api/auth/register', {
+      method: 'POST',
+      json: { email: 'archive-stranger@example.test', name: 'Чужой', password: 'stranger-pass-1' },
+    })
+    assert.equal(registered.status, 200)
+    const foreign = await stranger.request(`/api/models/${modelId}/export/archive`)
+    assert.equal(foreign.status, 404)
+  })
+
+  await t.test('deleting a model moves it to trash and keeps its files until retention ends', async () => {
     const storedFile = path.join(server.dataDir, 'uploads', `${modelId}.stl`)
     const stonesBefore = fs.readdirSync(path.join(server.dataDir, 'uploads')).filter((name) => name.startsWith(`${modelId}-stones-`))
     assert.equal(fs.existsSync(storedFile), true)
     assert.equal(stonesBefore.length, 1)
     const deleted = await owner.request(`/api/models/${modelId}`, { method: 'DELETE' })
     assert.equal(deleted.status, 200)
-    assert.equal(fs.existsSync(storedFile), false)
+    assert.match(deleted.data.restoreUntil || '', /^\d{4}-\d{2}-\d{2}T/)
+    // Файлы сохраняются в корзине до истечения срока хранения, чтобы работало восстановление.
+    assert.equal(fs.existsSync(storedFile), true)
     const stonesAfter = fs.readdirSync(path.join(server.dataDir, 'uploads')).filter((name) => name.startsWith(`${modelId}-stones-`))
-    assert.equal(stonesAfter.length, 0)
+    assert.equal(stonesAfter.length, 1)
+    const trash = await owner.request('/api/models?trash=1')
+    assert.equal(trash.status, 200)
+    assert.equal(trash.data.models.some((model) => model.id === modelId), true)
     const missing = await owner.request(`/api/models/${modelId}`)
     assert.equal(missing.status, 404)
   })
@@ -2111,6 +2199,69 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
     json: { downloadsDisabled: false },
   })
   assert.equal(foreignPatch.status, 404)
+})
+
+test('link expiry reminders email the owner once for expiring and expired links', async (t) => {
+  const server = await startServer({
+    LINK_EXPIRY_REMINDER_ENABLED: '1',
+    LINK_EXPIRY_INITIAL_DELAY_SEC: '0',
+    LINK_EXPIRY_CHECK_SEC: '1',
+  })
+  t.after(() => server.stop())
+  const { base } = server
+  const client = createClient(base)
+  const email = 'expiry-owner@example.test'
+  const registered = await client.request('/api/auth/register', {
+    method: 'POST',
+    json: { email, name: 'Владелец ссылки', password: 'expiry-pass-1' },
+  })
+  assert.equal(registered.status, 200)
+  await verifyEmailFor(server, client, email)
+  const upload = await client.request('/api/models', {
+    method: 'POST',
+    json: { name: 'Срочное кольцо', fileName: 'exp.stl', dataBase64: tinyBinaryStl().toString('base64') },
+  })
+  assert.equal(upload.status, 200)
+  const modelId = upload.data.model.id
+  const share = await client.request(`/api/models/${modelId}/share`, { method: 'POST' })
+  assert.equal(share.status, 200)
+  const expiringPatch = await client.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString() },
+  })
+  assert.equal(expiringPatch.status, 200)
+
+  const waitForLog = async (needle, timeoutMs = 6000) => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (server.logs().includes(needle)) return true
+      await new Promise((resolve) => setTimeout(resolve, 120))
+    }
+    return false
+  }
+  const expiringMarker = `to=${email} subject=JewelCast — ссылка на «Срочное кольцо» скоро истекает`
+  assert.equal(await waitForLog(expiringMarker), true, server.logs().slice(-1500))
+  assert.equal(server.logs().split(expiringMarker).length - 1, 1)
+  const notifyLog = await client.request('/api/me/notify-log?limit=10')
+  assert.equal(notifyLog.status, 200)
+  assert.equal(notifyLog.data.entries.some((entry) => entry.event === 'link.expiring' && entry.channel === 'email' && entry.status === 'sent'), true)
+  // Повторные тики фоновой проверки не дублируют письмо.
+  await new Promise((resolve) => setTimeout(resolve, 1600))
+  assert.equal(server.logs().split(expiringMarker).length - 1, 1)
+
+  // Новая ссылка с уже истёкшим сроком — уведомление об истечении один раз.
+  const renewed = await client.request(`/api/models/${modelId}/share`, { method: 'POST' })
+  assert.equal(renewed.status, 200)
+  const expiredPatch = await client.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { expiresAt: new Date(Date.now() - 60 * 1000).toISOString() },
+  })
+  assert.equal(expiredPatch.status, 200)
+  const expiredMarker = `to=${email} subject=JewelCast — срок ссылки на «Срочное кольцо» истёк`
+  assert.equal(await waitForLog(expiredMarker), true, server.logs().slice(-1500))
+  assert.equal(server.logs().split(expiredMarker).length - 1, 1)
+  await new Promise((resolve) => setTimeout(resolve, 1600))
+  assert.equal(server.logs().split(expiredMarker).length - 1, 1)
 })
 
 test('existing unverified owner account is approved once by startup migration', async (t) => {

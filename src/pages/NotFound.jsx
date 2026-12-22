@@ -2,8 +2,24 @@ import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import Logo from '../components/ui/Logo'
 import {
-  ArrowLeftIcon, CubeIcon, HomeIcon, LinkIcon,
+  ArrowLeftIcon, CubeIcon, HomeIcon, LinkIcon, ShieldIcon,
 } from '../components/ui/icons'
+
+const SENSITIVE_QUERY_KEY = /token|code|password|passwd|key|secret/i
+
+function maskSensitivePath(value) {
+  return String(value || '').replace(/([?&])([^=&#?\s]+)=([^&#]*)/g, (match, separator, rawKey, rawValue) => {
+    let key = rawKey
+    try {
+      key = decodeURIComponent(rawKey)
+    } catch {
+      // оставляем исходный ключ
+    }
+    if (!SENSITIVE_QUERY_KEY.test(key)) return match
+    if (!rawValue) return `${separator}${rawKey}=`
+    return `${separator}${rawKey}=***`
+  })
+}
 
 function MissingGemArt() {
   return (
@@ -126,6 +142,7 @@ export default function NotFound() {
     }
   }
   if (!requestedPath || requestedPath === '/') requestedPath = '/404'
+  const displayPath = maskSensitivePath(requestedPath)
 
   const goBack = () => {
     if (typeof window !== 'undefined' && window.history.length > 1) {
@@ -156,7 +173,7 @@ export default function NotFound() {
         </div>
       </header>
 
-      <main className="relative z-10 mx-auto w-full max-w-6xl flex-1 px-5 py-8 md:px-8 md:py-14">
+      <main id="main-content" className="relative z-10 mx-auto w-full max-w-6xl flex-1 px-5 py-8 md:px-8 md:py-14">
         <div className="grid items-center gap-8 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,0.9fr)] lg:gap-14">
           <section className="animate-fade-in">
             <div className="brand-kicker">Ошибка 404 · JewelCast</div>
@@ -188,7 +205,7 @@ export default function NotFound() {
 
             <div className="mt-5 inline-flex max-w-full items-center gap-2 rounded-xl border border-border bg-panel/70 px-3 py-2 text-[11px] text-muted">
               <span className="shrink-0 uppercase tracking-[0.14em] text-muted/70">Адрес</span>
-              <code className="min-w-0 break-all font-mono text-[11px] text-silver/90">{requestedPath}</code>
+              <code className="min-w-0 break-all font-mono text-[11px] text-silver/90">{displayPath}</code>
             </div>
 
             <div className="mt-6 flex flex-col gap-2.5 xs:flex-row xs:flex-wrap">
@@ -206,6 +223,15 @@ export default function NotFound() {
                 >
                   <CubeIcon className="h-4 w-4" />
                   В кабинет
+                </Link>
+              )}
+              {user?.isAdmin && (
+                <Link
+                  to="/admin"
+                  className="inline-flex h-12 items-center justify-center gap-2 rounded-xl border border-silver/35 bg-silver/10 px-5 text-sm font-semibold text-silver transition hover:border-silver/60 hover:bg-silver/15 active:scale-[0.99]"
+                >
+                  <ShieldIcon className="h-4 w-4" />
+                  Админ-панель
                 </Link>
               )}
               <button
