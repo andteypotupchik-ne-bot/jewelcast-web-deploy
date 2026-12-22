@@ -127,6 +127,14 @@ export default function NotFound() {
   }
   if (!requestedPath || requestedPath === '/') requestedPath = '/404'
 
+  const goBack = () => {
+    if (typeof window !== 'undefined' && window.history.length > 1) {
+      navigate(-1)
+    } else {
+      navigate('/')
+    }
+  }
+
   return (
     <div className="brand-bg relative flex min-h-screen flex-col overflow-hidden bg-bg text-text">
       <div className="pointer-events-none absolute inset-0 opacity-[0.05] [background-image:linear-gradient(rgba(255,255,255,0.6)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.6)_1px,transparent_1px)] [background-size:56px_56px]" />
@@ -135,7 +143,7 @@ export default function NotFound() {
 
       <header className="safe-header relative z-10 border-b border-border">
         <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-4 px-5 py-3 md:px-8">
-          <Link to="/" className="inline-flex min-h-11 min-w-11 justify-center items-center gap-2 rounded-lg text-silver hover:text-white transition-colors">
+          <Link to="/" aria-label="JewelCast — на главную" className="inline-flex min-h-11 min-w-11 justify-center items-center gap-2 rounded-lg text-silver hover:text-white transition-colors">
             <Logo compact />
             <span className="brand-metal-text hidden text-sm font-bold tracking-[0.15em] xs:inline">JEWELCAST</span>
           </Link>
@@ -202,7 +210,7 @@ export default function NotFound() {
               )}
               <button
                 type="button"
-                onClick={() => navigate(-1)}
+                onClick={goBack}
                 className="inline-flex h-12 items-center justify-center gap-2 rounded-xl border border-border bg-panel/50 px-5 text-sm font-medium text-muted transition hover:border-silver/40 hover:text-silver active:scale-[0.99]"
               >
                 <ArrowLeftIcon className="h-4 w-4" />

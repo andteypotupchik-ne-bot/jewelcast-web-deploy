@@ -31,12 +31,22 @@ export function isEmailProviderConfigured() {
   return isSmtpConfigured() || isResendConfigured()
 }
 
+function isProductionLikeDeploy() {
+  return process.env.NODE_ENV === 'production'
+    || Boolean(process.env.RENDER)
+    || Boolean(process.env.RENDER_EXTERNAL_URL)
+}
+
+function isDevEmailLoggingAllowed() {
+  return process.env.EMAIL_DEV_MODE === '1' && !isProductionLikeDeploy()
+}
+
 export function canDeliverEmail() {
   if (isEmailDisabled()) return false
   if (isEmailProviderConfigured()) return true
-  // Dev-лог с токенами внутри писем запрещён в production, даже если забыли EMAIL_DEV_MODE=1
-  if (process.env.EMAIL_DEV_MODE === '1' && process.env.NODE_ENV !== 'production') return true
-  return process.env.NODE_ENV !== 'production'
+  // Печать писем с токенами в лог разрешена только при явном EMAIL_DEV_MODE=1
+  // и только вне production-like окружения.
+  return isDevEmailLoggingAllowed()
 }
 
 export function getEmailAppUrl() {
@@ -98,6 +108,7 @@ export async function sendEmail({ to, subject, text, html }) {
     }
   }
   if (isResendConfigured()) {
+    const replyTo = String(process.env.EMAIL_REPLY_TO || process.env.SUPPORT_EMAIL || '').trim() || undefined
     const response = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
@@ -107,6 +118,7 @@ export async function sendEmail({ to, subject, text, html }) {
       body: JSON.stringify({
         from: process.env.EMAIL_FROM,
         to: [to],
+        ...(replyTo ? { reply_to: replyTo } : {}),
         subject: cleanSubject(subject),
         text,
         html: html || undefined,

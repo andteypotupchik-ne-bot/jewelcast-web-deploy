@@ -64,7 +64,7 @@ function KeyedPublicViewer() {
 function GlobalShortcuts() {
   useEffect(() => {
     const handleKeyDown = (event) => {
-      if (event.key !== 'Escape') return
+      if (event.key !== 'Escape' || event.defaultPrevented) return
       // Не сбрасываем инструменты и сечения, если Esc закрывает модалку или поле ввода.
       const target = event.target
       if (target && typeof target.closest === 'function' && (

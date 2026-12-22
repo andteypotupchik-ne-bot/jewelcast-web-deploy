@@ -7,7 +7,12 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 3001
-      DATABASE_URL: postgres://jewelcast:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/jewelcast
+      # Сервис слушает порт напрямую (без reverse proxy), поэтому X-Forwarded-For не доверяем.
+      TRUST_PROXY: "0"
+      # DATABASE_URL задаётся в .env; пароль в URL должен быть URL-encoded (encodeURIComponent):
+      # например @ -> %40, : -> %3A, / -> %2F, # -> %23, % -> %25.
+      # Пример: postgres://jewelcast:%3Cencoded-password%3E@db:5432/jewelcast
+      DATABASE_URL: "${DATABASE_URL:?set DATABASE_URL in .env with URL-encoded POSTGRES_PASSWORD (see comment above)}"
       DATABASE_SSL: "false"
     ports:
       - "3001:3001"

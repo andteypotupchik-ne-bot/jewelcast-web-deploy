@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Navigate, useNavigate } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import { api } from '../api'
@@ -7,11 +7,28 @@ import { Spinner } from '../components/ui/Bits'
 import { EyeIcon, EyeOffIcon } from '../components/ui/icons'
 
 const bullets = [
-  'Хранение всех ваших проектов в одном месте',
-  'Простая передача 3D моделей клиенту',
-  'Просмотр всех параметров и подготовка тех. карты в один клик',
-  'Интерактивные правки',
+  'Хранение всех проектов в одном месте',
+  'Пароль и 2FA: код на email или приложение-аутентификатор',
+  'Ссылка клиенту без регистрации: 3D-просмотр и правки',
+  'Параметры модели, вес по металлу и техкарта',
+  'Пароль и срок действия ссылки; скачивание STL и техкарты по умолчанию запрещено и включается в настройках',
+  'Портфолио дизайнера: авторские рендеры и фото работ с водяным знаком JewelCast, а не 3D-модели',
 ]
+
+function friendlyError(error, fallback) {
+  const message = typeof error?.message === 'string' ? error.message.trim() : ''
+  if (!error?.status && (error?.name === 'TypeError' || /failed to fetch|networkerror|network request failed|load failed/i.test(message))) {
+    return 'Нет связи с сервером. Проверьте подключение и попробуйте ещё раз.'
+  }
+  return message || fallback
+}
+
+function fieldForError(code) {
+  if (code === 'bad_name') return 'name'
+  if (code === 'bad_email' || code === 'email_taken') return 'email'
+  if (code === 'bad_password' || code === 'bad_credentials') return 'password'
+  return 'form'
+}
 
 export default function Landing() {
   const { user, loading, login, verifyTwoFactor, register, refresh } = useAuth()
@@ -31,8 +48,16 @@ export default function Landing() {
   const [twoFactorCode, setTwoFactorCode] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [errorField, setErrorField] = useState('')
   const [notice, setNotice] = useState('')
   const [emailConfigured, setEmailConfigured] = useState(false)
+  const [supportEmail, setSupportEmail] = useState('')
+  const [configLoaded, setConfigLoaded] = useState(false)
+  const errorRef = useRef(null)
+  const nameRef = useRef(null)
+  const emailRef = useRef(null)
+  const passwordRef = useRef(null)
+  const codeRef = useRef(null)
 
   useEffect(() => {
     let alive = true
@@ -45,12 +70,33 @@ export default function Landing() {
       .then((data) => {
         if (!alive || !data) return
         setEmailConfigured(Boolean(data.email?.configured))
+        const support = typeof data.supportEmail === 'string' ? data.supportEmail.trim() : ''
+        setSupportEmail(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(support) ? support : '')
       })
       .catch(() => {})
+      .finally(() => {
+        if (alive) setConfigLoaded(true)
+      })
     return () => {
       alive = false
     }
   }, [])
+
+  useEffect(() => {
+    if (!error) return
+    const target =
+      (errorField === 'name' && nameRef.current)
+      || (errorField === 'email' && emailRef.current)
+      || (errorField === 'password' && passwordRef.current)
+      || (errorField === 'code' && codeRef.current)
+      || errorRef.current
+    if (!target) return
+    try {
+      target.focus()
+    } catch {
+      // ignore
+    }
+  }, [error, errorField])
 
   if (loading) {
     return (
@@ -65,16 +111,53 @@ export default function Landing() {
   const isEmailVerification = Boolean(registrationChallenge) || twoFactorChallenge?.method === 'email'
   const isRegistrationVerification = Boolean(registrationChallenge)
 
+  const clearError = () => {
+    setError('')
+    setErrorField('')
+  }
+
+  const showError = (message, field = 'form') => {
+    setError(message)
+    setErrorField(field)
+  }
+
+  const updateField = (key, value) => {
+    setForm((current) => ({ ...current, [key]: value }))
+    if (error && errorField === key) clearError()
+  }
+
+  const updateCode = (value) => {
+    setTwoFactorCode(value)
+    if (error && errorField === 'code') clearError()
+  }
+
+  const switchMode = (nextMode) => {
+    clearError()
+    setNotice('')
+    setMode(nextMode)
+  }
+
+  const fillDemo = () => {
+    clearError()
+    setNotice('')
+    setTwoFactorChallenge(null)
+    setRegistrationChallenge(null)
+    setTwoFactorCode('')
+    setMode('login')
+    setForm((current) => ({ ...current, name: '', email: 'demo@jewelcast.local', password: 'jewelcast' }))
+  }
+
   const submit = async (event) => {
     event.preventDefault()
-    setError('')
+    if (busy) return
+    clearError()
     setNotice('')
     setBusy(true)
     try {
       if (registrationChallenge) {
         const code = twoFactorCode.trim()
         if (!/^\d{6}$/.test(code)) {
-          setError('Введите 6-значный код из письма')
+          showError('Введите 6-значный код из письма', 'code')
           return
         }
         await api.verifyRegistration({ pendingToken: registrationChallenge.pendingToken, code })
@@ -87,7 +170,7 @@ export default function Landing() {
       if (twoFactorChallenge) {
         const code = twoFactorCode.trim()
         if (!code) {
-          setError(twoFactorChallenge.method === 'email' ? 'Введите 6-значный код из письма' : 'Введите код из приложения-аутентификатора или резервный код')
+          showError(twoFactorChallenge.method === 'email' ? 'Введите 6-значный код из письма' : 'Введите код из приложения-аутентификатора или резервный код', 'code')
           return
         }
         const result = await verifyTwoFactor({ challengeToken: twoFactorChallenge.challengeToken, code })
@@ -104,12 +187,25 @@ export default function Landing() {
         return
       }
       if (mode === 'forgot') {
+        if (!emailConfigured) return
+        if (!form.email.trim()) {
+          showError('Укажите email', 'email')
+          return
+        }
         const data = await api.forgotPassword(form.email)
         setNotice(data?.message || 'Если аккаунт с таким email существует, мы отправили ссылку для сброса пароля.')
         setForm({ ...form, password: '' })
         return
       }
       if (mode === 'login') {
+        if (!form.email.trim()) {
+          showError('Укажите email', 'email')
+          return
+        }
+        if (!form.password) {
+          showError('Введите пароль', 'password')
+          return
+        }
         const result = await login(form.email, form.password)
         if (result?.twoFactorRequired) {
           setTwoFactorChallenge(result)
@@ -118,7 +214,19 @@ export default function Landing() {
           return
         }
       } else {
-        const result = await register(form)
+        if (form.name.trim().length < 2) {
+          showError('Укажите имя (минимум 2 символа)', 'name')
+          return
+        }
+        if (!form.email.trim()) {
+          showError('Укажите email', 'email')
+          return
+        }
+        if (form.password.length < 8) {
+          showError('Пароль минимум 8 символов', 'password')
+          return
+        }
+        const result = await register({ ...form, name: form.name.trim() })
         if (result?.registrationVerificationRequired) {
           setRegistrationChallenge(result)
           setTwoFactorCode('')
@@ -128,12 +236,30 @@ export default function Landing() {
       }
       navigate('/library', { replace: true })
     } catch (err) {
-      if (err?.data?.error === 'challenge_expired' || err?.data?.error === 'too_many_attempts') {
+      const code = err?.data?.error
+      const wasChallenge = Boolean(registrationChallenge || twoFactorChallenge)
+      if (code === 'challenge_expired' || code === 'too_many_attempts') {
         setTwoFactorChallenge(null)
         setRegistrationChallenge(null)
         setTwoFactorCode('')
       }
-      setError(err.message || 'Не получилось. Попробуйте ещё раз.')
+      if (code === 'email_not_configured') {
+        setEmailConfigured(false)
+        if (mode === 'forgot') return
+      }
+      let message = friendlyError(err, 'Не получилось. Попробуйте ещё раз.')
+      if (code === 'email_not_configured' && mode === 'register') {
+        message = supportEmail
+          ? `Регистрация временно недоступна: отправка писем не настроена. Напишите на ${supportEmail}.`
+          : 'Регистрация временно недоступна: отправка писем не настроена. Попробуйте позже.'
+      }
+      let field = 'form'
+      if (wasChallenge) {
+        field = code === 'bad_two_factor_code' || code === 'rate_limited' ? 'code' : 'form'
+      } else {
+        field = fieldForError(code)
+      }
+      showError(message, field)
     } finally {
       setBusy(false)
     }
@@ -143,19 +269,28 @@ export default function Landing() {
     setTwoFactorChallenge(null)
     setRegistrationChallenge(null)
     setTwoFactorCode('')
-    setError('')
+    clearError()
     setNotice('')
   }
 
   const openForgot = () => {
-    setError('')
+    clearError()
     setNotice('')
-    if (!emailConfigured) {
-      setNotice('Восстановление пароля по почте пока не подключено — сервис писем настраивается. Если вы вошли в аккаунт, смените пароль в профиле.')
-      return
-    }
     setMode('forgot')
   }
+
+  const forgotUnavailable = !verificationChallenge && mode === 'forgot' && configLoaded && !emailConfigured
+  const forgotChecking = !verificationChallenge && mode === 'forgot' && !configLoaded
+  const visibleFieldKeys = verificationChallenge
+    ? ['code']
+    : mode === 'forgot'
+      ? (emailConfigured ? ['email'] : [])
+      : mode === 'register'
+        ? ['name', 'email', 'password']
+        : ['email', 'password']
+  const showFormAlert = Boolean(error) && !visibleFieldKeys.includes(errorField)
+  const fieldError = (key) => (error && errorField === key ? error : '')
+  const formErrorDescribedBy = showFormAlert ? 'landing-form-error' : undefined
 
   return (
     <div className="brand-bg min-h-screen bg-bg text-text relative overflow-hidden">
@@ -200,16 +335,18 @@ export default function Landing() {
               <div className="grid grid-cols-2 text-sm font-semibold">
                 <button
                   type="button"
-                  disabled={Boolean(verificationChallenge)}
-                  onClick={() => { setMode('login'); setError(''); setNotice('') }}
+                  disabled={busy || Boolean(verificationChallenge)}
+                  aria-pressed={mode === 'login'}
+                  onClick={() => switchMode('login')}
                   className={`py-3.5 transition-colors disabled:opacity-50 ${mode === 'login' ? 'brand-tab-active bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
                 >
                   Вход
                 </button>
                 <button
                   type="button"
-                  disabled={Boolean(verificationChallenge)}
-                  onClick={() => { setMode('register'); setError(''); setNotice('') }}
+                  disabled={busy || Boolean(verificationChallenge)}
+                  aria-pressed={mode === 'register'}
+                  onClick={() => switchMode('register')}
                   className={`py-3.5 transition-colors disabled:opacity-50 ${mode === 'register' ? 'brand-tab-active bg-panelLight text-white' : 'text-muted hover:text-silver'}`}
                 >
                   Регистрация
@@ -223,7 +360,7 @@ export default function Landing() {
                       <div className="text-sm font-semibold text-white">
                         {isRegistrationVerification ? 'Подтверждение регистрации' : 'Подтверждение входа'}
                       </div>
-                      <p className="text-xs text-muted mt-1.5 leading-relaxed">
+                      <p id="landing-code-hint" className="text-xs text-muted mt-1.5 leading-relaxed">
                         {isRegistrationVerification ? (
                           <>Мы отправили 6-значный код на <span className="text-silver break-all">{registrationChallenge.email || form.email}</span>. Введите его, чтобы завершить регистрацию и включить обязательную 2FA по коду на email.</>
                         ) : isEmailVerification ? (
@@ -234,13 +371,15 @@ export default function Landing() {
                         )}
                       </p>
                     </div>
-                    <label className="block">
-                      <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">
+                    <div>
+                      <label htmlFor="landing-code" className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">
                         {isEmailVerification ? 'Код из письма' : 'Код подтверждения'}
-                      </span>
+                      </label>
                       <input
+                        id="landing-code"
+                        ref={codeRef}
                         value={twoFactorCode}
-                        onChange={(event) => setTwoFactorCode(event.target.value)}
+                        onChange={(event) => updateCode(event.target.value)}
                         placeholder={isEmailVerification ? '6 цифр' : '123456 или резервный код'}
                         inputMode={isEmailVerification ? 'numeric' : 'text'}
                         autoComplete="one-time-code"
@@ -248,61 +387,111 @@ export default function Landing() {
                         spellCheck={false}
                         maxLength={isEmailVerification ? 6 : 32}
                         autoFocus
-                        className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition tracking-[0.08em]"
+                        aria-invalid={error && errorField === 'code' ? 'true' : undefined}
+                        aria-describedby={
+                          error && errorField === 'code'
+                            ? 'landing-code-error'
+                            : showFormAlert
+                              ? 'landing-form-error'
+                              : 'landing-code-hint'
+                        }
+                        className={`w-full h-11 bg-bg border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:ring-1 transition tracking-[0.08em] ${
+                          error && errorField === 'code'
+                            ? 'border-danger/60 focus:border-danger focus:ring-danger/20'
+                            : 'border-border focus:border-silver/60 focus:ring-silver/20'
+                        }`}
                       />
-                    </label>
+                      {error && errorField === 'code' && (
+                        <p id="landing-code-error" className="mt-1.5 text-xs text-danger leading-relaxed">{error}</p>
+                      )}
+                    </div>
                   </>
+                ) : forgotChecking ? (
+                  <div className="flex items-center justify-center gap-2 py-4 text-xs text-muted" role="status">
+                    <Spinner className="w-4 h-4" label="" />
+                    Проверяем доступность восстановления пароля…
+                  </div>
+                ) : forgotUnavailable ? (
+                  <div role="status" className="rounded-xl border border-border bg-bg/60 px-3.5 py-3 space-y-2">
+                    <div className="text-sm font-semibold text-white">Восстановление пароля по почте пока недоступно</div>
+                    <p className="text-xs text-muted leading-relaxed">
+                      Отправка писем на сервере ещё не настроена, поэтому ссылка для сброса пароля не придёт. Если вы помните пароль — вернитесь ко входу.
+                    </p>
+                    <p className="text-xs text-muted leading-relaxed">
+                      {supportEmail ? (
+                        <>Если войти не получается, напишите в поддержку:{' '}
+                          <a href={`mailto:${supportEmail}`} className="min-h-11 desktop:min-h-6 inline-flex items-center text-silver underline underline-offset-2 break-all">
+                            {supportEmail}
+                          </a>
+                          .
+                        </>
+                      ) : (
+                        'Если войти не получается, обратитесь к администратору сервиса — он поможет восстановить доступ.'
+                      )}
+                    </p>
+                  </div>
                 ) : (
                   <>
-                {mode === 'register' && (
-                  <Field
-                    label="Как вас зовут"
-                    value={form.name}
-                    onChange={(v) => setForm({ ...form, name: v })}
-                    placeholder="Анна Ювелир"
-                    autoComplete="name"
-                    required
-                  />
-                )}
-                <Field
-                  label="Email"
-                  type="email"
-                  value={form.email}
-                  onChange={(v) => setForm({ ...form, email: v })}
-                  placeholder="designer@jewelcast.ru"
-                  autoComplete="email"
-                  required
-                />
-                {mode !== 'forgot' && (
-                  <Field
-                    label="Пароль"
-                    type="password"
-                    value={form.password}
-                    onChange={(v) => setForm({ ...form, password: v })}
-                    placeholder={mode === 'register' ? 'Минимум 8 символов' : '••••••'}
-                    minLength={mode === 'register' ? 8 : undefined}
-                    autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                    required
-                  />
-                )}
+                    {mode === 'register' && (
+                      <Field
+                        label="Как вас зовут"
+                        value={form.name}
+                        onChange={(value) => updateField('name', value)}
+                        placeholder="Анна Ювелир"
+                        autoComplete="name"
+                        required
+                        minLength={2}
+                        inputRef={nameRef}
+                        error={fieldError('name')}
+                        describedBy={formErrorDescribedBy}
+                      />
+                    )}
+                    <Field
+                      label="Email"
+                      type="email"
+                      value={form.email}
+                      onChange={(value) => updateField('email', value)}
+                      placeholder="designer@jewelcast.ru"
+                      autoComplete="email"
+                      required
+                      inputRef={emailRef}
+                      error={fieldError('email')}
+                      describedBy={formErrorDescribedBy}
+                    />
+                    {mode !== 'forgot' && (
+                      <Field
+                        label="Пароль"
+                        type="password"
+                        value={form.password}
+                        onChange={(value) => updateField('password', value)}
+                        placeholder={mode === 'register' ? 'Минимум 8 символов' : '••••••'}
+                        minLength={mode === 'register' ? 8 : undefined}
+                        autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                        required
+                        inputRef={passwordRef}
+                        error={fieldError('password')}
+                        describedBy={formErrorDescribedBy}
+                        hint={mode === 'register' ? 'Минимум 8 символов.' : undefined}
+                      />
+                    )}
 
-                {mode === 'forgot' && (
-                  <p className="text-xs text-muted leading-relaxed">
-                    Укажите email аккаунта — пришлём ссылку для смены пароля. Она действует 30 минут.
-                  </p>
-                )}
+                    {mode === 'forgot' && (
+                      <p className="text-xs text-muted leading-relaxed">
+                        Укажите email аккаунта — пришлём ссылку для смены пароля. Она действует 30 минут.
+                      </p>
+                    )}
 
-                {mode === 'login' && (
-                  <div className="flex justify-end -mt-1">
-                    <button
-                      type="button"
-                      onClick={openForgot}
-                      className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center text-xs text-silver/75 hover:text-silver underline underline-offset-2"
-                    >
-                      Забыли пароль?
-                    </button>
-                  </div>
-                )}
+                    {mode === 'login' && (
+                      <div className="flex justify-end -mt-1">
+                        <button
+                          type="button"
+                          onClick={openForgot}
+                          className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center text-xs text-silver/75 hover:text-silver underline underline-offset-2"
+                        >
+                          Забыли пароль?
+                        </button>
+                      </div>
+                    )}
                   </>
                 )}
 
@@ -311,20 +500,28 @@ export default function Landing() {
                     {notice}
                   </div>
                 )}
-                {error && (
-                  <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">
+                {showFormAlert && (
+                  <div
+                    id="landing-form-error"
+                    ref={errorRef}
+                    tabIndex={-1}
+                    role="alert"
+                    className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2.5 leading-relaxed focus-visible:ring-2 focus-visible:ring-danger/50"
+                  >
                     {error}
                   </div>
                 )}
 
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="w-full h-11 rounded-lg bg-silver text-bg font-semibold text-sm hover:opacity-90 transition disabled:opacity-50 flex items-center justify-center gap-2"
-                >
-                  {busy && <Spinner className="w-4 h-4" />}
-                  {verificationChallenge ? 'Подтвердить код' : mode === 'forgot' ? 'Отправить ссылку' : mode === 'login' ? 'Войти в кабинет' : 'Создать кабинет дизайнера'}
-                </button>
+                {!forgotUnavailable && !forgotChecking && (
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="w-full h-11 rounded-lg bg-silver text-bg font-semibold text-sm hover:opacity-90 transition disabled:opacity-50 flex items-center justify-center gap-2"
+                  >
+                    {busy && <Spinner className="w-4 h-4" label="" />}
+                    {verificationChallenge ? 'Подтвердить код' : mode === 'forgot' ? 'Отправить ссылку' : mode === 'login' ? 'Войти в кабинет' : 'Создать кабинет дизайнера'}
+                  </button>
+                )}
 
                 {verificationChallenge ? (
                   <button
@@ -338,7 +535,7 @@ export default function Landing() {
                 ) : mode === 'forgot' && (
                   <button
                     type="button"
-                    onClick={() => { setMode('login'); setError(''); setNotice('') }}
+                    onClick={() => switchMode('login')}
                     className="w-full min-h-11 desktop:min-h-6 rounded-lg text-xs text-muted hover:text-silver transition-colors inline-flex items-center justify-center"
                   >
                     ← Вернуться ко входу
@@ -354,31 +551,38 @@ export default function Landing() {
                   </p>
                 )}
 
-                {!verificationChallenge && (
-                <div className="flex items-center justify-between gap-3">
-                  <p className="text-[11px] text-muted leading-relaxed">
-                    Клиенту регистрация не нужна — он получает ссылку на просмотр и скачивание.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('login')
-                      setError('')
-                      setNotice('')
-                      setForm({ name: '', email: 'demo@jewelcast.local', password: 'jewelcast' })
-                    }}
-                    className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center text-[11px] desktop:text-xs text-silver/70 hover:text-silver hover:bg-panelLight desktop:hover:bg-transparent underline underline-offset-2 shrink-0"
-                  >
-                    Демо-доступ
-                  </button>
-                </div>
+                {!verificationChallenge && mode !== 'forgot' && (
+                  <div className="rounded-xl border border-border/70 bg-bg/30 px-3 py-2.5 space-y-2">
+                    <p className="text-[11px] text-muted leading-relaxed">
+                      Клиенту регистрация не нужна: он получает ссылку на 3D-просмотр и правки. Скачивание STL и техкарты дизайнер включает в настройках ссылки — по умолчанию оно запрещено.
+                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-muted leading-snug">
+                        Демо-доступ: кнопка заполнит поля входа демо-email и паролем.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={fillDemo}
+                        disabled={busy}
+                        aria-label="Заполнить поля входа демо-данными"
+                        className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center text-[11px] desktop:text-xs text-silver/80 hover:text-silver hover:bg-panelLight desktop:hover:bg-transparent underline underline-offset-2 shrink-0 disabled:opacity-40"
+                      >
+                        Заполнить демо-данные
+                      </button>
+                    </div>
+                  </div>
                 )}
               </form>
             </div>
 
-            <div className="flex items-center justify-center gap-2 mt-5 text-xs text-muted">
-              <span className="w-1 h-1 rounded-full bg-muted" />
-              STL · вес по металлу · техкарта · усадка
+            <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 mt-5 text-[11px] text-muted">
+              <span>STL · вес по металлу · техкарта · усадка</span>
+              <span aria-hidden="true">·</span>
+              <span>пароль и срок ссылки</span>
+              <span aria-hidden="true">·</span>
+              <span>скачивание по умолчанию запрещено</span>
+              <span aria-hidden="true">·</span>
+              <span>вход с 2FA</span>
             </div>
           </section>
 
@@ -416,27 +620,52 @@ export default function Landing() {
   )
 }
 
-function Field({ label, value, onChange, type = 'text', placeholder, autoComplete, required }) {
+function Field({
+  label,
+  value,
+  onChange,
+  type = 'text',
+  error,
+  hint,
+  describedBy,
+  inputRef,
+  id,
+  ...inputProps
+}) {
+  const autoId = useId()
+  const fieldId = id || autoId
   const [visible, setVisible] = useState(false)
   const isPassword = type === 'password'
+  const errorId = error ? `${fieldId}-error` : ''
+  const hintId = hint ? `${fieldId}-hint` : ''
+  const describedByIds = [describedBy, hintId, errorId].filter(Boolean).join(' ') || undefined
   return (
-    <label className="block">
-      <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">{label}</span>
+    <div className="block">
+      <label htmlFor={fieldId} className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">
+        {label}
+      </label>
       <div className="relative">
         <input
+          {...inputProps}
+          id={fieldId}
+          ref={inputRef}
           type={isPassword && visible ? 'text' : type}
           value={value}
           onChange={(event) => onChange(event.target.value)}
-          placeholder={placeholder}
-          autoComplete={autoComplete}
-          required={required}
-          className={`w-full h-11 bg-bg border border-border rounded-lg px-3.5 ${isPassword ? 'pr-12' : ''} text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition`}
+          aria-invalid={error ? 'true' : undefined}
+          aria-describedby={describedByIds}
+          className={`w-full h-11 bg-bg border rounded-lg px-3.5 ${isPassword ? 'pr-12' : ''} text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:ring-1 transition ${
+            error
+              ? 'border-danger/60 focus:border-danger focus:ring-danger/20'
+              : 'border-border focus:border-silver/60 focus:ring-silver/20'
+          }`}
         />
         {isPassword && (
           <button
             type="button"
             onClick={() => setVisible((current) => !current)}
             aria-label={visible ? 'Скрыть пароль' : 'Показать пароль'}
+            aria-pressed={visible}
             title={visible ? 'Скрыть пароль' : 'Показать пароль'}
             className="absolute right-0 top-1/2 -translate-y-1/2 w-11 h-11 rounded-lg text-muted hover:text-silver hover:bg-panelLight flex items-center justify-center transition-colors"
           >
@@ -444,6 +673,8 @@ function Field({ label, value, onChange, type = 'text', placeholder, autoComplet
           </button>
         )}
       </div>
-    </label>
+      {hint && <p id={hintId} className="mt-1 text-[11px] text-muted leading-relaxed">{hint}</p>}
+      {error && <p id={errorId} className="mt-1.5 text-xs text-danger leading-relaxed">{error}</p>}
+    </div>
   )
 }

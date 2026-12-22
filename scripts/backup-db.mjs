@@ -1,8 +1,14 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import pg from 'pg'
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3'
+import {
+  S3Client,
+  PutObjectCommand,
+  ListObjectsV2Command,
+  GetObjectCommand,
+} from '@aws-sdk/client-s3'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
@@ -15,7 +21,125 @@ const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '')
 const outDir = path.resolve(argValue('--out') || path.join(ROOT, 'backups', `jewelcast-${stamp}`))
 const connectionString = process.env.DATABASE_URL || ''
 
+function envBoolean(name, fallback) {
+  const raw = String(process.env[name] ?? '').trim().toLowerCase()
+  if (!raw) return fallback
+  if (['1', 'true', 'yes', 'on'].includes(raw)) return true
+  if (['0', 'false', 'no', 'off'].includes(raw)) return false
+  return fallback
+}
+
+function readS3Config() {
+  const bucket = String(process.env.S3_BUCKET || '').trim()
+  const accessKeyId = String(process.env.S3_ACCESS_KEY_ID || '').trim()
+  const secretAccessKey = String(process.env.S3_SECRET_ACCESS_KEY || '').trim()
+  const endpoint = String(process.env.S3_ENDPOINT || '').trim()
+  const region = String(process.env.S3_REGION || (endpoint ? 'auto' : 'us-east-1')).trim()
+  const forcePathStyle = envBoolean('S3_FORCE_PATH_STYLE', Boolean(endpoint))
+  const keyPrefix = String(process.env.S3_KEY_PREFIX || 'uploads/').replace(/^\/+/, '').replace(/\/?$/, '/')
+  return {
+    bucket,
+    accessKeyId,
+    secretAccessKey,
+    endpoint,
+    region,
+    forcePathStyle,
+    keyPrefix,
+    configured: Boolean(bucket && accessKeyId && secretAccessKey),
+  }
+}
+
+function createS3Client(config) {
+  return new S3Client({
+    region: config.region,
+    credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey },
+    requestChecksumCalculation: 'WHEN_REQUIRED',
+    responseChecksumValidation: 'WHEN_REQUIRED',
+    ...(config.endpoint ? { endpoint: config.endpoint, forcePathStyle: config.forcePathStyle } : {}),
+  })
+}
+
+function sha256(buffer) {
+  return crypto.createHash('sha256').update(buffer).digest('hex')
+}
+
+function normalizeRelativePath(value, label = 'путь') {
+  const raw = String(value ?? '')
+  if (!raw || raw.includes('\0')) throw new Error(`Некорректный ${label}: пустое имя`)
+  const unified = raw.replace(/\\/g, '/')
+  if (unified.startsWith('/')) throw new Error(`Некорректный ${label}: абсолютный путь`)
+  const parts = unified.split('/')
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..' || part.includes(':') || part.includes('\0')) {
+      throw new Error(`Некорректный ${label}: ${raw}`)
+    }
+  }
+  return parts.join('/')
+}
+
+function resolveInside(baseDir, relativePath, label = 'путь') {
+  const relative = normalizeRelativePath(relativePath, label)
+  const base = path.resolve(baseDir)
+  const resolved = path.resolve(base, ...relative.split('/'))
+  const rel = path.relative(base, resolved)
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`Некорректный ${label}: выход за пределы каталога`)
+  }
+  return resolved
+}
+
+async function listS3Objects(client, config) {
+  const objects = []
+  const seen = new Set()
+  let continuationToken
+  do {
+    const listed = await client.send(new ListObjectsV2Command({
+      Bucket: config.bucket,
+      Prefix: config.keyPrefix,
+      ContinuationToken: continuationToken,
+    }))
+    for (const item of listed.Contents || []) {
+      const key = String(item.Key || '')
+      if (!key || key.endsWith('/') || !key.startsWith(config.keyPrefix)) continue
+      let relative
+      try {
+        relative = normalizeRelativePath(key.slice(config.keyPrefix.length), `ключ S3 ${key}`)
+      } catch (error) {
+        console.warn(`Пропущен объект S3: ${error.message}`)
+        continue
+      }
+      if (seen.has(relative)) continue
+      seen.add(relative)
+      objects.push({
+        key,
+        relative,
+        lastModified: item.LastModified ? new Date(item.LastModified).toISOString() : null,
+      })
+    }
+    continuationToken = listed.IsTruncated ? listed.NextContinuationToken : undefined
+  } while (continuationToken)
+  return objects
+}
+
+async function downloadS3Object(client, config, object, filesDir) {
+  const response = await client.send(new GetObjectCommand({ Bucket: config.bucket, Key: object.key }))
+  if (!response.Body) return null
+  const buffer = Buffer.from(await response.Body.transformToByteArray())
+  const target = resolveInside(filesDir, object.relative, 'путь объекта S3')
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  fs.writeFileSync(target, buffer)
+  return {
+    name: object.relative,
+    path: `files/${object.relative}`,
+    storage: 's3',
+    size: buffer.length,
+    sha256: sha256(buffer),
+    updatedAt: object.lastModified,
+  }
+}
+
 fs.mkdirSync(outDir, { recursive: true })
+const s3Config = readS3Config()
 
 if (connectionString) {
   const useSsl = process.env.DATABASE_SSL !== 'false'
@@ -27,37 +151,78 @@ if (connectionString) {
     statement_timeout: 60_000,
     application_name: 'jewelcast-backup',
   })
+  let sourceClient = null
   try {
     const stateResult = await pool.query("select data, updated_at from jewelcast_state where id = 'main'")
     const stateRow = stateResult.rows[0]
     if (!stateRow) throw new Error('В Postgres нет состояния jewelcast_state (id=main)')
-    fs.writeFileSync(path.join(outDir, 'state.json'), JSON.stringify(stateRow.data, null, 2))
+    const stateBuffer = Buffer.from(JSON.stringify(stateRow.data, null, 2))
+    fs.writeFileSync(path.join(outDir, 'state.json'), stateBuffer)
 
     const filesResult = await pool.query('select name, data, updated_at from jewelcast_files order by name')
     const filesDir = path.join(outDir, 'files')
     fs.mkdirSync(filesDir, { recursive: true })
+
+    let s3Objects = []
+    if (s3Config.configured) {
+      sourceClient = createS3Client(s3Config)
+      s3Objects = await listS3Objects(sourceClient, s3Config)
+    }
+    const s3Names = new Set(s3Objects.map((object) => object.relative))
     const files = []
+    const savedNames = new Set()
+
     for (const row of filesResult.rows) {
       const safeName = path.basename(String(row.name || ''))
       if (!safeName || safeName === '.' || safeName === '..') continue
+      // Не дублируем объект, если его актуальная копия уже лежит в S3.
+      if (s3Names.has(safeName) || savedNames.has(safeName)) continue
+      let target
+      try {
+        target = resolveInside(filesDir, safeName, 'имя файла')
+      } catch {
+        continue
+      }
       const buffer = Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data)
-      fs.writeFileSync(path.join(filesDir, safeName), buffer)
-      files.push({ name: safeName, size: buffer.length, updatedAt: row.updated_at })
+      fs.writeFileSync(target, buffer)
+      savedNames.add(safeName)
+      files.push({
+        name: safeName,
+        path: `files/${safeName}`,
+        storage: 'postgres',
+        size: buffer.length,
+        sha256: sha256(buffer),
+        updatedAt: row.updated_at,
+      })
     }
+
+    if (sourceClient) {
+      for (const object of s3Objects) {
+        const entry = await downloadS3Object(sourceClient, s3Config, object, filesDir)
+        if (entry) files.push(entry)
+      }
+    }
+
+    const stateSha256 = sha256(stateBuffer)
     fs.writeFileSync(
       path.join(outDir, 'manifest.json'),
       JSON.stringify({
-        format: 1,
+        format: 2,
         createdAt: new Date().toISOString(),
         source: 'postgres',
         stateUpdatedAt: stateRow.updated_at,
-        stateBytes: fs.statSync(path.join(outDir, 'state.json')).size,
+        stateBytes: stateBuffer.length,
+        stateSha256,
+        state: { file: 'state.json', size: stateBuffer.length, sha256: stateSha256 },
         files,
+        ...(s3Config.configured ? { s3KeyPrefix: s3Config.keyPrefix } : {}),
       }, null, 2),
     )
+    const fromS3 = files.filter((file) => file.storage === 's3').length
     console.log(`Бэкап Postgres сохранён: ${outDir}`)
-    console.log(`Файлов: ${files.length}, размер состояния: ${fs.statSync(path.join(outDir, 'state.json')).size} байт`)
+    console.log(`Файлов: ${files.length} (из S3: ${fromS3}), размер состояния: ${stateBuffer.length} байт`)
   } finally {
+    sourceClient?.destroy()
     await pool.end()
   }
 } else {
@@ -66,47 +231,87 @@ if (connectionString) {
     : path.join(ROOT, 'server', 'data')
   const dbFile = path.join(dataDir, 'db.json')
   if (!fs.existsSync(dbFile)) throw new Error(`Локальная база не найдена: ${dbFile}`)
-  fs.copyFileSync(dbFile, path.join(outDir, 'db.json'))
+  const dbBuffer = fs.readFileSync(dbFile)
+  fs.writeFileSync(path.join(outDir, 'db.json'), dbBuffer)
   const uploadsSource = path.join(dataDir, 'uploads')
-  let fileCount = 0
+  const uploadsTarget = path.join(outDir, 'uploads')
+  const files = []
+  const localNames = new Set()
   if (fs.existsSync(uploadsSource)) {
-    const uploadsTarget = path.join(outDir, 'uploads')
     fs.mkdirSync(uploadsTarget, { recursive: true })
     for (const entry of fs.readdirSync(uploadsSource, { withFileTypes: true })) {
       if (!entry.isFile()) continue
-      fs.copyFileSync(path.join(uploadsSource, entry.name), path.join(uploadsTarget, entry.name))
-      fileCount += 1
+      let relative
+      try {
+        relative = normalizeRelativePath(entry.name, 'имя файла')
+      } catch {
+        continue
+      }
+      const source = resolveInside(uploadsSource, relative, 'имя файла')
+      const buffer = fs.readFileSync(source)
+      const target = resolveInside(uploadsTarget, relative, 'имя файла')
+      fs.writeFileSync(target, buffer)
+      localNames.add(relative)
+      files.push({
+        name: relative,
+        path: `uploads/${relative}`,
+        storage: 'local',
+        size: buffer.length,
+        sha256: sha256(buffer),
+      })
     }
   }
+  let fromS3 = 0
+  if (s3Config.configured) {
+    const client = createS3Client(s3Config)
+    const filesDir = path.join(outDir, 'files')
+    fs.mkdirSync(filesDir, { recursive: true })
+    try {
+      const s3Objects = await listS3Objects(client, s3Config)
+      for (const object of s3Objects) {
+        // Уже сохранённая локальная копия с тем же именем не дублируется.
+        if (localNames.has(object.relative)) continue
+        const entry = await downloadS3Object(client, s3Config, object, filesDir)
+        if (!entry) continue
+        files.push(entry)
+        fromS3 += 1
+      }
+    } finally {
+      client.destroy()
+    }
+  }
+  const dbSha256 = sha256(dbBuffer)
   fs.writeFileSync(
     path.join(outDir, 'manifest.json'),
-    JSON.stringify({ format: 1, createdAt: new Date().toISOString(), source: 'local', files: fileCount }, null, 2),
+    JSON.stringify({
+      format: 2,
+      createdAt: new Date().toISOString(),
+      source: 'local',
+      dbBytes: dbBuffer.length,
+      dbSha256,
+      db: { file: 'db.json', size: dbBuffer.length, sha256: dbSha256 },
+      fileCount: files.length,
+      files,
+      ...(s3Config.configured ? { s3KeyPrefix: s3Config.keyPrefix } : {}),
+    }, null, 2),
   )
   console.log(`Локальный бэкап сохранён: ${outDir}`)
-  console.log(`Файлов: ${fileCount}`)
+  console.log(`Файлов: ${files.length}${fromS3 ? ` (из S3: ${fromS3})` : ''}`)
 }
 
 async function uploadBackupToS3(dir) {
-  const bucket = String(process.env.S3_BUCKET || '').trim()
-  const accessKeyId = String(process.env.S3_ACCESS_KEY_ID || '').trim()
-  const secretAccessKey = String(process.env.S3_SECRET_ACCESS_KEY || '').trim()
-  if (!bucket || !accessKeyId || !secretAccessKey) {
+  const config = readS3Config()
+  if (!config.configured) {
     throw new Error('Для --s3 задайте S3_BUCKET, S3_ACCESS_KEY_ID и S3_SECRET_ACCESS_KEY')
   }
-  const endpoint = String(process.env.S3_ENDPOINT || '').trim()
-  const region = String(process.env.S3_REGION || (endpoint ? 'auto' : 'us-east-1')).trim()
-  const forcePathStyle = process.env.S3_FORCE_PATH_STYLE
-    ? process.env.S3_FORCE_PATH_STYLE !== 'false'
-    : Boolean(endpoint)
   const prefix = String(process.env.BACKUP_S3_PREFIX || 'backups/').replace(/^\/+/, '').replace(/\/?$/, '/')
-  const runPrefix = `${prefix}${path.basename(dir)}/`
-  const client = new S3Client({
-    region,
-    credentials: { accessKeyId, secretAccessKey },
-    requestChecksumCalculation: 'WHEN_REQUIRED',
-    responseChecksumValidation: 'WHEN_REQUIRED',
-    ...(endpoint ? { endpoint, forcePathStyle } : {}),
-  })
+  // Уникальный префикс на каждый запуск: backups/<timestamp с миллисекундами>/
+  const runStamp = new Date().toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.(\d{3})Z$/, '$1')
+    .replace('T', '-')
+  const runPrefix = `${prefix}${runStamp}/`
+  const client = createS3Client(config)
   let uploaded = 0
   async function walk(currentDir, relative = '') {
     for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
@@ -117,7 +322,7 @@ async function uploadBackupToS3(dir) {
         continue
       }
       await client.send(new PutObjectCommand({
-        Bucket: bucket,
+        Bucket: config.bucket,
         Key: `${runPrefix}${relPath}`,
         Body: fs.readFileSync(fullPath),
         ContentType: entry.name.endsWith('.json') ? 'application/json' : 'application/octet-stream',
@@ -127,7 +332,8 @@ async function uploadBackupToS3(dir) {
   }
   try {
     await walk(dir)
-    console.log(`Бэкап загружен в S3: s3://${bucket}/${runPrefix} (${uploaded} файлов)`)
+    console.log(`Бэкап загружен в S3: s3://${config.bucket}/${runPrefix} (${uploaded} файлов)`)
+    return runPrefix
   } finally {
     client.destroy()
   }

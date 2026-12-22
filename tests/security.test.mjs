@@ -122,7 +122,7 @@ import {
   verifyUserTwoFactor,
 } from '../server/twofactor.js'
 
-test('email dev logging is disabled in production even with EMAIL_DEV_MODE', () => {
+test('email dev logging requires explicit EMAIL_DEV_MODE and is disabled in production', () => {
   const previous = {
     NODE_ENV: process.env.NODE_ENV,
     EMAIL_DEV_MODE: process.env.EMAIL_DEV_MODE,
@@ -138,6 +138,9 @@ test('email dev logging is disabled in production even with EMAIL_DEV_MODE', () 
     delete process.env.EMAIL_FROM
     assert.equal(canDeliverEmail(), false)
     process.env.NODE_ENV = 'test'
+    delete process.env.EMAIL_DEV_MODE
+    assert.equal(canDeliverEmail(), false)
+    process.env.EMAIL_DEV_MODE = '1'
     assert.equal(canDeliverEmail(), true)
   } finally {
     for (const [key, value] of Object.entries(previous)) {
@@ -182,14 +185,33 @@ test('STL detection accepts binary and ASCII, rejects arbitrary payload', () => 
   const binary = Buffer.alloc(84 + 50)
   binary.writeUInt32LE(1, 80)
   assert.equal(looksLikeStl(binary), true)
-  const ascii = Buffer.from('solid cube\nfacet normal 0 0 1\nouter loop\nendsolid cube\n')
+  const ascii = Buffer.from([
+    'solid cube',
+    'facet normal 0 0 1',
+    'outer loop',
+    'vertex 0 0 0',
+    'vertex 1 0 0',
+    'vertex 0 1 0',
+    'endloop',
+    'endfacet',
+    'endsolid cube',
+    '',
+  ].join('\n'))
   assert.equal(looksLikeStl(ascii), true)
   assert.equal(looksLikeStl(Buffer.from('<html><script>alert(1)</script></html>')), false)
   assert.equal(looksLikeStl(Buffer.alloc(0)), false)
-  assert.equal(looksLikeStlPrefix(ascii.subarray(0, 30), ascii.length), true)
+  assert.equal(looksLikeStlPrefix(ascii.subarray(0, 100), ascii.length), true)
   assert.equal(looksLikeStlPrefix(binary.subarray(0, 100), binary.length), true)
   assert.equal(looksLikeStlPrefix(binary.subarray(0, 100), 100), false)
   assert.equal(looksLikeStlPrefix(Buffer.from('hello'), 100), false)
   assert.equal(looksLikeStlPrefix(binary.subarray(0, 100), Number.NaN), false)
   assert.equal(looksLikeStlPrefix(Buffer.alloc(0), 100), false)
+  // Неканонический бинарный STL с хвостом и битый ASCII отклоняются
+  const binaryWithTail = Buffer.concat([binary, Buffer.from([1])])
+  assert.equal(looksLikeStl(binaryWithTail), false)
+  assert.equal(looksLikeStlPrefix(binary, binary.length + 1), false)
+  const asciiBroken = Buffer.from('solid x\nfacet normal 0 0 1\n' + 'A'.repeat(5000))
+  assert.equal(looksLikeStl(asciiBroken), false)
+  const asciiNoEnd = Buffer.from('solid cube\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\n')
+  assert.equal(looksLikeStl(asciiNoEnd), false)
 })

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useStore } from '../../store'
 import { MATERIAL_GROUPS } from '../../materials'
 import {
@@ -38,7 +38,22 @@ export default function ViewerDock({
   const [materialOpen, setMaterialOpen] = useState(false)
   const [materialQuery, setMaterialQuery] = useState('')
   const materialSearchRef = useRef(null)
+  const materialTriggerRef = useRef(null)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
+
+  useEffect(() => {
+    if (!materialOpen) return undefined
+    const onKeyDown = (event) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      setMaterialOpen(false)
+      setMaterialQuery('')
+      window.requestAnimationFrame(() => materialTriggerRef.current?.focus?.())
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [materialOpen])
   const mode = VIEW_MODES.find((m) => m.id === viewMode) || VIEW_MODES[0]
   const materialTokens = materialQuery.trim().toLowerCase().replace(/ё/g, 'е').split(/\s+/).filter(Boolean)
   const materialGroups = MATERIAL_GROUPS
@@ -54,15 +69,27 @@ export default function ViewerDock({
     .filter((group) => group.items.length > 0)
   const materialMatches = materialGroups.flatMap((group) => group.items)
 
-  const toggleMaterialMenu = () => {
+  const closeMaterialMenu = (restoreFocus = false) => {
+    setMaterialOpen(false)
     setMaterialQuery('')
-    setMaterialOpen((open) => !open)
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => materialTriggerRef.current?.focus?.())
+    }
+  }
+
+  const toggleMaterialMenu = (event) => {
+    if (materialOpen) {
+      closeMaterialMenu(false)
+      return
+    }
+    materialTriggerRef.current = event?.currentTarget || null
+    setMaterialQuery('')
+    setMaterialOpen(true)
   }
 
   const chooseMaterial = (id) => {
     setActiveMaterial(id)
-    setMaterialOpen(false)
-    setMaterialQuery('')
+    closeMaterialMenu(true)
   }
   const activeMaterialShort = (() => {
     const name = activeMaterial?.name || ''
@@ -106,11 +133,16 @@ export default function ViewerDock({
     <>
       <button
         type="button"
+        tabIndex={-1}
         aria-label="Закрыть выбор материала"
         className="fixed inset-0 z-30 cursor-default"
-        onClick={() => { setMaterialOpen(false); setMaterialQuery('') }}
+        onClick={() => closeMaterialMenu(true)}
       />
-      <div className="brand-glass absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-80 max-w-[calc(100vw-24px)] max-h-[min(68dvh,460px)] bg-panel border border-border rounded-xl shadow-2xl overflow-hidden z-40 flex flex-col">
+      <div
+        role="dialog"
+        aria-label="Выбор материала"
+        className="brand-glass absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-80 max-w-[calc(100vw-24px)] max-h-[min(68dvh,460px)] bg-panel border border-border rounded-xl shadow-2xl overflow-hidden z-40 flex flex-col"
+      >
         <div className="p-2 border-b border-border shrink-0">
           <form
             className="relative"
@@ -128,13 +160,6 @@ export default function ViewerDock({
               autoFocus={typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: fine)').matches)}
               value={materialQuery}
               onChange={(event) => setMaterialQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape') {
-                  event.stopPropagation()
-                  setMaterialOpen(false)
-                  setMaterialQuery('')
-                }
-              }}
               placeholder="Поиск: золото 585, серебро, pd950"
               aria-label="Поиск материала"
               className="w-full h-11 bg-bg border border-border rounded-lg pl-3 pr-11 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 focus:ring-1 focus:ring-silver/20 transition"
@@ -173,6 +198,7 @@ export default function ViewerDock({
                   key={material.id}
                   type="button"
                   title={`${material.name}: плотность ${material.density} г/см³, усадка ${material.shrinkage}%`}
+                  aria-pressed={material.id === activeMaterialId}
                   onClick={() => chooseMaterial(material.id)}
                   className={`w-full text-left px-3 py-2.5 min-h-12 text-xs flex items-center gap-2.5 transition-colors ${
                     material.id === activeMaterialId ? 'bg-panelLight text-white' : 'text-muted hover:text-silver'
@@ -199,7 +225,8 @@ export default function ViewerDock({
             type="button"
             onClick={() => { setClippingAxis(axis); setClippingHeight(0) }}
             aria-label={`Сечение по оси ${axis.toUpperCase()}`}
-            className={`w-9 h-9 desktop:w-7 desktop:h-7 flex items-center justify-center rounded-md text-xs desktop:text-[11px] uppercase font-bold ${
+            aria-pressed={clippingAxis === axis}
+            className={`w-11 h-11 desktop:w-7 desktop:h-7 flex items-center justify-center rounded-md text-xs desktop:text-[11px] uppercase font-bold ${
               clippingAxis === axis ? 'bg-silver text-bg' : 'text-muted hover:text-silver'
             }`}
           >
@@ -215,9 +242,9 @@ export default function ViewerDock({
         step="0.5"
         value={clippingHeight}
         onChange={(event) => setClippingHeight(Number(event.target.value))}
-        className="flex-1 min-w-0 h-9 desktop:h-auto accent-silver cursor-pointer"
+        className="flex-1 min-w-0 h-11 desktop:h-auto accent-silver cursor-pointer"
       />
-      <span className="text-xs text-silver w-10 desktop:w-9 text-right shrink-0">{clippingHeight.toFixed(1)}</span>
+      <span className="text-xs text-silver w-10 desktop:w-9 text-right shrink-0">{Number(clippingHeight || 0).toFixed(1)}</span>
     </div>
   )
 
@@ -237,7 +264,7 @@ export default function ViewerDock({
         <button
           type="button"
           onClick={clearMeasurements}
-          className="shrink-0 h-8 -my-1 px-2 rounded-lg text-silver hover:text-white hover:bg-panelLight transition-colors"
+          className="shrink-0 h-11 desktop:h-8 -my-2.5 desktop:-my-1 px-2.5 desktop:px-2 rounded-lg text-silver hover:text-white hover:bg-panelLight transition-colors"
         >
           очистить
         </button>
@@ -268,7 +295,7 @@ export default function ViewerDock({
 
       {/* Мобильная панель: крупные кнопки 48–54 px с подписями, удобно для пальца */}
       <div className="viewer-dock-mobile brand-glass desktop:hidden w-full bg-panel/95 border border-border rounded-2xl shadow-2xl px-1.5 py-1.5 flex items-stretch justify-between gap-0.5">
-        <button type="button" onClick={toggleMeasure} className={mobileToolClass(activeTool === 'measure')} title="Линейка" aria-label="Линейка">
+        <button type="button" onClick={toggleMeasure} className={mobileToolClass(activeTool === 'measure')} title="Линейка" aria-label="Линейка" aria-pressed={activeTool === 'measure'}>
           <RulerIcon className="w-5 h-5" />
           <span className={mobileLabel}>Линейка</span>
           {measurements.length > 0 && (
@@ -279,7 +306,7 @@ export default function ViewerDock({
         </button>
 
         {canComment && (
-          <button type="button" data-tour={commentTourId || undefined} onClick={toggleComment} className={mobileToolClass(activeTool === 'comment')} title="Правка на модели" aria-label="Правка на модели">
+          <button type="button" data-tour={commentTourId || undefined} onClick={toggleComment} className={mobileToolClass(activeTool === 'comment')} title="Правка на модели" aria-label="Правка на модели" aria-pressed={activeTool === 'comment'}>
             <MessageIcon className="w-5 h-5" />
             <span className={mobileLabel}>Правка</span>
           </button>
@@ -291,6 +318,7 @@ export default function ViewerDock({
           className={mobileToolClass(clippingEnabled)}
           title="Сечение"
           aria-label="Сечение"
+          aria-pressed={clippingEnabled}
         >
           <ScissorsIcon className="w-5 h-5" />
           <span className={mobileLabel}>Сечение</span>
@@ -311,8 +339,10 @@ export default function ViewerDock({
           type="button"
           onClick={toggleMaterialMenu}
           className={mobileToolClass(materialOpen)}
-          title={`Материал: ${activeMaterial?.name || ''}`}
-          aria-label={`Материал: ${activeMaterial?.name || ''}`}
+          title={`Материал: ${activeMaterial?.name || 'Металл'}`}
+          aria-label={`Материал: ${activeMaterial?.name || 'Металл'}`}
+          aria-haspopup="dialog"
+          aria-expanded={materialOpen}
         >
           <span className="w-4 h-4 rounded-full border border-white/20 shrink-0" style={{ backgroundColor: activeMaterial?.color }} />
           <span className={mobileLabel}>{activeMaterialShort}</span>
@@ -326,13 +356,13 @@ export default function ViewerDock({
 
       {/* Десктопная панель */}
       <div className="brand-glass hidden desktop:flex w-full bg-panel/95 border border-border rounded-xl shadow-2xl px-2.5 py-2 items-center gap-1.5">
-        <button type="button" onClick={() => setActiveTool('select')} className={toolClass(activeTool === 'select')} title="Выбор" aria-label="Выбор">
+        <button type="button" onClick={() => setActiveTool('select')} className={toolClass(activeTool === 'select')} title="Выбор" aria-label="Выбор" aria-pressed={activeTool === 'select'}>
           <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
             <path d="m5 3 6.5 17 2.5-6.5 6.5-2.5L5 3Z" />
           </svg>
         </button>
 
-        <button type="button" onClick={toggleMeasure} className={`${toolClass(activeTool === 'measure')} relative`} title="Линейка" aria-label="Линейка">
+        <button type="button" onClick={toggleMeasure} className={`${toolClass(activeTool === 'measure')} relative`} title="Линейка" aria-label="Линейка" aria-pressed={activeTool === 'measure'}>
           <RulerIcon className="w-4 h-4" />
           {measurements.length > 0 && (
             <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-white text-[9px] font-bold flex items-center justify-center">
@@ -342,7 +372,7 @@ export default function ViewerDock({
         </button>
 
         {canComment && (
-          <button type="button" data-tour={commentTourId || undefined} onClick={toggleComment} className={toolClass(activeTool === 'comment')} title="Правка на модели" aria-label="Правка на модели">
+          <button type="button" data-tour={commentTourId || undefined} onClick={toggleComment} className={toolClass(activeTool === 'comment')} title="Правка на модели" aria-label="Правка на модели" aria-pressed={activeTool === 'comment'}>
             <MessageIcon className="w-4 h-4" />
           </button>
         )}
@@ -353,6 +383,7 @@ export default function ViewerDock({
           className={toolClass(clippingEnabled)}
           title="Сечение"
           aria-label="Сечение"
+          aria-pressed={clippingEnabled}
         >
           <ScissorsIcon className="w-4 h-4" />
         </button>
@@ -367,6 +398,7 @@ export default function ViewerDock({
               onClick={() => setViewMode(item.id)}
               title={item.label}
               aria-label={`Режим: ${item.label}`}
+              aria-pressed={viewMode === item.id}
               className={`w-8 h-8 rounded-md text-xs flex items-center justify-center transition-colors ${
                 viewMode === item.id ? 'bg-silver text-bg' : 'text-muted hover:text-silver'
               }`}
@@ -380,6 +412,10 @@ export default function ViewerDock({
           <button
             type="button"
             onClick={toggleMaterialMenu}
+            aria-label={`Материал: ${activeMaterial?.name || 'Металл'}`}
+            title={`Материал: ${activeMaterial?.name || 'Металл'}`}
+            aria-haspopup="dialog"
+            aria-expanded={materialOpen}
             className="h-9 px-2.5 rounded-lg border border-border bg-bg text-[11px] text-silver inline-flex items-center gap-1.5 max-w-full"
           >
             <span className="w-2.5 h-2.5 rounded-full border border-white/10 shrink-0" style={{ backgroundColor: activeMaterial?.color }} />

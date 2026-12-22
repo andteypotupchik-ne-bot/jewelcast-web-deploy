@@ -73,18 +73,24 @@ export function generateTotp(secret, { timestamp = Date.now(), period = 30, digi
   return hotp(secret, counter, digits)
 }
 
-export function verifyTotp(secret, code, { timestamp = Date.now(), period = 30, digits = 6, window = 1 } = {}) {
+export function findValidTotpStep(secret, code, { timestamp = Date.now(), period = 30, digits = 6, window = 1 } = {}) {
   const clean = String(code || '').replace(/\s+/g, '')
-  if (!new RegExp(`^\\d{${digits}}$`).test(clean)) return false
-  if (!decodeBase32(secret)) return false
+  if (!new RegExp(`^\\d{${digits}}$`).test(clean)) return null
+  if (!decodeBase32(secret)) return null
   const provided = Buffer.from(clean, 'utf8')
+  const baseCounter = Math.floor(timestamp / 1000 / period)
   for (let offset = -window; offset <= window; offset += 1) {
-    const expected = generateTotp(secret, { timestamp, period, digits, offset })
+    const counter = baseCounter + offset
+    const expected = hotp(secret, counter, digits)
     if (!expected) continue
     const target = Buffer.from(expected, 'utf8')
-    if (provided.length === target.length && crypto.timingSafeEqual(provided, target)) return true
+    if (provided.length === target.length && crypto.timingSafeEqual(provided, target)) return counter
   }
-  return false
+  return null
+}
+
+export function verifyTotp(secret, code, options = {}) {
+  return findValidTotpStep(secret, code, options) !== null
 }
 
 function randomRecoveryCode() {
@@ -133,7 +139,14 @@ export function verifyUserTwoFactor(user, code) {
   const raw = String(code || '').trim()
   if (!raw) return { ok: false }
   if (/^\d{6}$/.test(raw.replace(/\s+/g, '')) && user?.twoFactorSecret) {
-    if (verifyTotp(user.twoFactorSecret, raw)) return { ok: true, kind: 'totp' }
+    const step = findValidTotpStep(user.twoFactorSecret, raw)
+    if (step !== null) {
+      const lastUsed = Number(user.twoFactorLastUsedStep)
+      if (Number.isFinite(lastUsed) && lastUsed > 0 && step <= lastUsed) {
+        return { ok: false, replay: true }
+      }
+      return { ok: true, kind: 'totp', step }
+    }
   }
   const recoveryHash = findRecoveryCodeHash(user, raw)
   if (recoveryHash) return { ok: true, kind: 'recovery', recoveryHash }

@@ -122,6 +122,7 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
     DATABASE_URL: '',
     TELEGRAM_BOT_TOKEN: '',
     TELEGRAM_AUTO_WEBHOOK: 'false',
+    EMAIL_DEV_MODE: '1',
     S3_BUCKET: 'test-bucket',
     S3_ENDPOINT: `http://127.0.0.1:${fake.port}`,
     S3_REGION: 'auto',
@@ -210,9 +211,11 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
   const publicDownload = await fetch(`${base}/api/public/${share.data.token}/model?download=1`, { headers: publicHeaders })
   assert.equal(publicDownload.status, 200)
   const publicBytes = Buffer.from(await publicDownload.arrayBuffer())
+  const downloadId = publicDownload.headers.get('x-jewelcast-download-id') || ''
+  assert.match(downloadId, /^[a-f0-9]{12}$/)
   assert.equal(
     publicBytes.subarray(0, 80).toString('ascii').trim(),
-    `JewelCast STL | visitor:${'s3-test-visitor-0001'.slice(0, 16)} | link:${share.data.token.slice(0, 8)} | allowed download`,
+    `JewelCast STL | visitor:${'s3-test-visitor-0001'.slice(0, 16)} | link:${share.data.token.slice(0, 8)} | dl:${downloadId}`,
   )
   assert.deepEqual(publicBytes.subarray(80), stl.subarray(80))
 
@@ -375,7 +378,12 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
     proc.on('exit', (code) => resolve({ status: code, stdout: out, stderr: err }))
   })
   assert.equal(backupResult.status, 0, backupResult.stderr || backupResult.stdout)
-  const backupKeyPrefix = `backups/${path.basename(backupOut)}/`
+  const backupKeyPrefix = [...fake.objects.keys()]
+    .filter((key) => /^backups\/[^/]+\/manifest\.json$/.test(key))
+    .map((key) => key.slice(0, -'manifest.json'.length))
+    .sort()
+    .at(-1)
+  assert.ok(backupKeyPrefix, 'backup must be uploaded to a unique timestamped prefix')
   assert.equal(fake.objects.has(`${backupKeyPrefix}db.json`), true)
   assert.equal(fake.objects.has(`${backupKeyPrefix}manifest.json`), true)
   assert.equal([...fake.objects.keys()].some((key) => key.startsWith(`${backupKeyPrefix}uploads/`)), true)
@@ -385,7 +393,7 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
   const restoreResult = await new Promise((resolve) => {
     const proc = spawn(
       process.execPath,
-      ['scripts/restore-db.mjs', '--from-s3', `backups/${path.basename(backupOut)}`, '--yes'],
+      ['scripts/restore-db.mjs', '--from-s3', backupKeyPrefix.replace(/\/$/, ''), '--yes'],
       {
         cwd: ROOT,
         env: { ...env, JEWELCAST_DATA_DIR: restoreTarget, DATABASE_URL: '' },

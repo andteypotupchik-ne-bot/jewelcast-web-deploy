@@ -1,3 +1,17 @@
+export function isValidEmailAddress(value) {
+  const email = String(value || '').trim()
+  if (!email || email.length > 254) return false
+  const at = email.indexOf('@')
+  if (at <= 0 || at !== email.lastIndexOf('@')) return false
+  const local = email.slice(0, at)
+  const domain = email.slice(at + 1)
+  if (local.length > 64 || domain.length > 253) return false
+  if (!/^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$/.test(local)) return false
+  if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/.test(domain)) return false
+  return true
+}
+
 export function sanitizeVisitorId(value) {
   const raw = String(value || '').trim()
   if (!raw || ['__proto__', 'prototype', 'constructor'].includes(raw)) return null
@@ -100,9 +114,108 @@ export function decodeBase64Strict(value, maxBytes) {
   return { buffer }
 }
 
+const MAX_STL_TRIANGLES = 3_000_000
+
+function parseFiniteNumber(token) {
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(token)) return null
+  const value = Number(token)
+  return Number.isFinite(value) ? value : null
+}
+
+function validateAsciiStl(buffer, complete = true) {
+  let index = 0
+  let sawSolid = false
+  let ended = false
+  let state = 0 // 0 outside facet, 1 expect outer loop, 2 expect vertex/endloop, 3 expect endloop, 4 expect endfacet
+  let vertices = 0
+  let facets = 0
+  let solidOpen = false
+  while (index < buffer.length) {
+    let end = buffer.indexOf(0x0a, index)
+    const lineIncomplete = end === -1
+    if (lineIncomplete) end = buffer.length
+    if (end - index > 2048) return false
+    let lineEnd = end
+    if (lineEnd > index && buffer[lineEnd - 1] === 0x0d) lineEnd -= 1
+    const raw = buffer.toString('latin1', index, lineEnd).trim()
+    index = lineIncomplete ? buffer.length : end + 1
+    if (!raw) continue
+    if (lineIncomplete && !complete) break
+    if (state === 0) {
+      const solidMatch = /^solid(?:\s+(.*))?$/i.exec(raw)
+      if (solidMatch) {
+        if (solidOpen) return false
+        solidOpen = true
+        sawSolid = true
+        ended = false
+        continue
+      }
+      const endSolidMatch = /^endsolid(?:\s+(.*))?$/i.exec(raw)
+      if (endSolidMatch) {
+        if (!solidOpen) return false
+        solidOpen = false
+        ended = true
+        continue
+      }
+      if (!solidOpen) return false
+      const facetMatch = /^facet\s+normal\s+(\S+)\s+(\S+)\s+(\S+)$/i.exec(raw)
+      if (facetMatch) {
+        const values = [facetMatch[1], facetMatch[2], facetMatch[3]].map(parseFiniteNumber)
+        if (values.some((value) => value === null)) return false
+        facets += 1
+        if (facets > MAX_STL_TRIANGLES) return false
+        state = 1
+        continue
+      }
+      // Прочие строки внутри solid допускаем только как комментарии/атрибуты, но не произвольный мусор
+      if (/^(?:#|\/\/)/.test(raw)) continue
+      return false
+    }
+    if (state === 1) {
+      if (!/^outer\s+loop$/i.test(raw)) return false
+      state = 2
+      vertices = 0
+      continue
+    }
+    if (state === 2) {
+      const vertexMatch = /^vertex\s+(\S+)\s+(\S+)\s+(\S+)$/i.exec(raw)
+      if (vertexMatch) {
+        const values = [vertexMatch[1], vertexMatch[2], vertexMatch[3]].map(parseFiniteNumber)
+        if (values.some((value) => value === null)) return false
+        vertices += 1
+        if (vertices > 3) return false
+        if (vertices === 3) state = 3
+        continue
+      }
+      if (/^endloop$/i.test(raw) && vertices === 3) {
+        state = 4
+        continue
+      }
+      return false
+    }
+    if (state === 3) {
+      if (!/^endloop$/i.test(raw)) return false
+      state = 4
+      continue
+    }
+    if (state === 4) {
+      if (!/^endfacet$/i.test(raw)) return false
+      state = 0
+      continue
+    }
+    return false
+  }
+  if (!complete) return sawSolid && facets > 0 && state === 0
+  return sawSolid && ended && !solidOpen && state === 0 && facets > 0
+}
+
 export function looksLikeStl(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 15) return false
-  return looksLikeStlPrefix(buffer, buffer.length)
+  if (buffer.length >= 84) {
+    const triangles = buffer.readUInt32LE(80)
+    if (triangles > 0 && triangles <= MAX_STL_TRIANGLES && 84 + triangles * 50 === buffer.length) return true
+  }
+  return validateAsciiStl(buffer, true)
 }
 
 // Проверка STL по первым байтам и полному размеру объекта (для прямой загрузки в S3)
@@ -111,8 +224,9 @@ export function looksLikeStlPrefix(head, totalSize) {
   if (!Number.isFinite(totalSize) || totalSize < 15) return false
   if (head.length >= 84 && totalSize >= 84) {
     const triangles = head.readUInt32LE(80)
-    if (triangles > 0 && triangles <= 20_000_000 && 84 + triangles * 50 <= totalSize) return true
+    if (triangles > 0 && triangles <= MAX_STL_TRIANGLES && 84 + triangles * 50 === totalSize) return true
   }
   const text = head.subarray(0, Math.min(head.length, 4096)).toString('utf8')
-  return /^\s*solid\b/i.test(text) && /\bfacet\s+normal\b/i.test(text)
+  if (!/^\s*solid\b/i.test(text)) return false
+  return /\bfacet\s+normal\b/i.test(text) && /\bouter\s+loop\b/i.test(text) && /\bvertex\b/i.test(text)
 }

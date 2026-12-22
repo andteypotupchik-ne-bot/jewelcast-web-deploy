@@ -1,7 +1,9 @@
 import { create } from 'zustand'
 import { MATERIALS, DEFAULT_MATERIAL_ID } from './materials'
 
-export const useStore = create((set) => ({
+// Дефолты пользовательской/вьюерной сессии. Должны совпадать с начальным
+// состоянием стора; каталог материалов сюда не входит и не сбрасывается.
+const VIEWER_SESSION_DEFAULTS = {
   modelUrl: null,
   modelName: null,
   modelStats: null,
@@ -12,6 +14,32 @@ export const useStore = create((set) => ({
   stonesUrl: null,
   stonesTable: [],
   stonesVolume: null,
+  measureStart: null,
+  viewMode: 'solid',
+  activeMaterialId: DEFAULT_MATERIAL_ID,
+  activeTool: 'select',
+  measurements: [],
+  clippingEnabled: false,
+  clippingHeight: 0,
+  clippingAxis: 'y',
+  isExporting: false,
+  exportShrink: 0,
+  exportFormat: 'png',
+  exportInkSaver: false,
+  isCalcOpen: false,
+}
+
+function createViewerSessionState() {
+  return {
+    ...VIEWER_SESSION_DEFAULTS,
+    // Новые массивы на каждую сессию, чтобы не делить ссылки между сбросами.
+    stonesTable: [],
+    measurements: [],
+  }
+}
+
+export const useStore = create((set) => ({
+  ...createViewerSessionState(),
   setStonesTable: (stonesTable) => set({ stonesTable: Array.isArray(stonesTable) ? stonesTable : [] }),
   setStonesUrl: (stonesUrl) => set({ stonesUrl: stonesUrl || null }),
   setStonesVolume: (value) => {
@@ -19,7 +47,6 @@ export const useStore = create((set) => ({
     set({ stonesVolume: value == null || !Number.isFinite(number) ? null : number })
   },
   // Для линейки
-  measureStart: null,
   setMeasureStart: (p) => set({ measureStart: p }),
   setModel: (url, name, stats, meshCheck, meta = {}) =>
     set({
@@ -52,24 +79,16 @@ export const useStore = create((set) => ({
 
   materials: MATERIALS,
 
-  activeMaterialId: DEFAULT_MATERIAL_ID,
   setActiveMaterial: (id) => set({ activeMaterialId: id }),
-
-  viewMode: 'solid',
   setViewMode: (mode) => set({ viewMode: mode }),
-
-  activeTool: 'select',
   setActiveTool: (tool) => set({ activeTool: tool }),
 
-  measurements: [],
   addMeasurement: (m) => set((state) => ({ measurements: [...state.measurements, m] })),
   clearMeasurements: () => set({ measurements: [], measureStart: null }),
 
   // Новые настройки для сечений
   // Новые настройки для сечений
-  clippingEnabled: false,
   setClippingEnabled: (v) => set({ clippingEnabled: v }),
-  clippingHeight: 0,
   setClippingHeight: (v) => set({ clippingHeight: v }),
   clippingAxis: 'y', // 'x' | 'y' | 'z'
   setClippingAxis: (axis) => set({ clippingAxis: axis }),
@@ -78,15 +97,18 @@ export const useStore = create((set) => ({
   cameraResetTrigger: 0,
   resetCamera: () => set((state) => ({ cameraResetTrigger: state.cameraResetTrigger + 1 })),
     // Экспорт
-  isExporting: false,
   setIsExporting: (val) => set({ isExporting: val }),
-  exportShrink: 0,
   setExportShrink: (val) => set({ exportShrink: val }),
-  exportFormat: 'png',
   setExportFormat: (val) => set({ exportFormat: val }),
-  exportInkSaver: false,
   setExportInkSaver: (val) => set({ exportInkSaver: Boolean(val) }),
     // Модальное окно расчетов
-  isCalcOpen: false,
   setIsCalcOpen: (val) => set({ isCalcOpen: val }),
+  // Дублирует именованный экспорт ниже для вызова через useStore.getState().
+  resetViewerSessionState: () => set(createViewerSessionState()),
 }))
+
+// Сброс пользовательских/вьюерных данных при logout или смене аккаунта.
+// Действия и каталог materials сохраняются.
+export function resetViewerSessionState() {
+  useStore.setState(createViewerSessionState())
+}

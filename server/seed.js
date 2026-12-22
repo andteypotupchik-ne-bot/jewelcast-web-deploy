@@ -40,6 +40,7 @@ function ensureDemoUser() {
       portfolio: '',
       portfolioLink: '',
       portfolioLinks: [],
+      portfolioWorks: [],
       ...access,
       emailVerified: true,
       notifyEmail: false,
@@ -54,6 +55,7 @@ function ensureDemoUser() {
     user.portfolio = ''
     user.portfolioLink = ''
     user.portfolioLinks = []
+    user.portfolioWorks = []
     user.notifyEmail = false
     user.emailVerified = true
     user.salt = access.salt
@@ -63,10 +65,16 @@ function ensureDemoUser() {
     delete user.blockedAt
     delete user.blockedReason
     delete user.twoFactorSecret
+    delete user.twoFactorMethod
     delete user.twoFactorEnabledAt
+    delete user.twoFactorLastUsedStep
     delete user.twoFactorRecoveryHashes
     delete user.twoFactorPendingSecret
     delete user.twoFactorPendingExpiresAt
+    delete user.twoFactorEmailPendingHash
+    delete user.twoFactorEmailPendingExpiresAt
+    delete user.twoFactorEmailDisableHash
+    delete user.twoFactorEmailDisableExpiresAt
     user.telegramChatId = null
     user.telegramLinkCode = null
     user.telegramLinkCodeExpiresAt = null
@@ -180,6 +188,18 @@ export async function seedDemo() {
     if (!Array.isArray(model.events)) model.events = []
     if (!model.visitors || typeof model.visitors !== 'object') model.visitors = {}
     if (!model.deletedFor || typeof model.deletedFor !== 'object') model.deletedFor = {}
+    // У публичного демо-аккаунта не должно быть других активных моделей: всё лишнее закрываем.
+    let extrasChanged = false
+    for (const extra of db.models) {
+      if (extra === model || extra.ownerId !== user.id) continue
+      if (!extra.deletedAt) {
+        extra.deletedAt = new Date().toISOString()
+        extra.shareRevokedAt = extra.shareRevokedAt || extra.deletedAt
+        extra.updatedAt = extra.deletedAt
+        extrasChanged = true
+      }
+    }
+    if (extrasChanged) save()
   }
   save()
   if (created) console.log(`Демо-доступ: ${DEMO_USER_EMAIL} / ${DEMO_PASSWORD}`)

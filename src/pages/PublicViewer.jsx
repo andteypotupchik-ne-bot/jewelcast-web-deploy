@@ -17,7 +17,7 @@ import ModelInfoPanel from '../components/viewer/ModelInfoPanel'
 import ViewerDock from '../components/viewer/ViewerDock'
 import PartSwitcher from '../components/viewer/PartSwitcher'
 import { Spinner } from '../components/ui/Bits'
-import { downloadSTL, shrinkFactor } from '../utils'
+import { downloadBlob, downloadSTL, shrinkFactor } from '../utils'
 import {
   DownloadIcon, TrashIcon, MessageIcon, RulerIcon, HomeIcon, CloseIcon, CheckIcon, LinkIcon,
   MoreIcon, FullscreenIcon, ArrowLeftIcon,
@@ -30,7 +30,37 @@ const TABS = [
 
 const PUBLIC_TOUR_KEY = 'jewelcast_public_tour_v1'
 const TOUCH_HINT_KEY = 'jewelcast_public_touch_hint_v1'
-const WATERMARK_TILES = Array.from({ length: 12 }, (_, index) => index)
+const PASSWORD_KEY_PREFIX = 'jc_link_pw_'
+
+function readStoredPassword(token) {
+  try {
+    return sessionStorage.getItem(`${PASSWORD_KEY_PREFIX}${token}`) || ''
+  } catch {
+    return ''
+  }
+}
+
+function storeStoredPassword(token, password) {
+  if (!password) return
+  try {
+    sessionStorage.setItem(`${PASSWORD_KEY_PREFIX}${token}`, password)
+  } catch {
+    // sessionStorage недоступен (приватный режим/запрет) — пароль живёт только в памяти
+  }
+}
+
+function clearStoredPassword(token) {
+  try {
+    sessionStorage.removeItem(`${PASSWORD_KEY_PREFIX}${token}`)
+  } catch {
+    // ignore
+  }
+}
+
+function describeLoadError(err, fallback) {
+  return err?.data?.message || err?.message || fallback
+}
+
 const PUBLIC_TOUR_STEPS = [
   {
     target: 'client-view',
@@ -88,7 +118,6 @@ const MOBILE_PUBLIC_TOUR_STEPS = [
 
 export default function PublicViewer() {
   const { token } = useParams()
-  const copyMark = useMemo(() => `${getVisitorId().slice(0, 8)} · ${token.slice(0, 8)}`, [token])
   const setModel = useStore((s) => s.setModel)
   const clearModel = useStore((s) => s.clearModel)
   const setStonesTable = useStore((s) => s.setStonesTable)
@@ -117,7 +146,7 @@ export default function PublicViewer() {
   const focusHistoryRef = useRef(false)
   const viewerTokenRef = useRef('')
   const stonesTokenRef = useRef('')
-  const tokenUsedRef = useRef({ model: false, stones: false })
+  const tokenUsedRef = useRef({ model: '', stones: '' })
   const [showGestureHint, setShowGestureHint] = useState(false)
   const [download, setDownload] = useState({ open: false, kind: 'model' })
   const [downloading, setDownloading] = useState(false)
@@ -131,18 +160,31 @@ export default function PublicViewer() {
   const [deletingComment, setDeletingComment] = useState(false)
   const [error, setError] = useState('')
   const [toast, setToast] = useState('')
-  const [password, setPassword] = useState(() => {
-    try {
-      return sessionStorage.getItem(`jc_link_pw_${token}`) || ''
-    } catch {
-      return ''
-    }
-  })
   const [passwordInput, setPasswordInput] = useState('')
   const [passwordError, setPasswordError] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
+  const [unlocking, setUnlocking] = useState(false)
+  const [reloadKey, setReloadKey] = useState(0)
+  const [fileError, setFileError] = useState('')
+  const [fileLoading, setFileLoading] = useState(false)
+  const [stonesError, setStonesError] = useState('')
+  const [syncError, setSyncError] = useState('')
+  const [syncRetryKey, setSyncRetryKey] = useState(0)
+  const [fileRetryKey, setFileRetryKey] = useState(0)
   const [tourOpen, setTourOpen] = useState(false)
   const [finishOpen, setFinishOpen] = useState(false)
   const [finishing, setFinishing] = useState(false)
+
+  const passwordRef = useRef('')
+  const passwordTokenRef = useRef('')
+  const stateRef = useRef(state)
+  stateRef.current = state
+  const mountedRef = useRef(true)
+  const metaSeqRef = useRef(0)
+  const metaLockRef = useRef(Promise.resolve())
+  const localCommentsVersionRef = useRef(0)
+  const modelObjectUrlRef = useRef(null)
+  const stonesObjectUrlRef = useRef(null)
 
   const visitorLabel = meta?.visitor?.label || ''
   const adminPreview = Boolean(meta?.adminPreview)
@@ -152,7 +194,7 @@ export default function PublicViewer() {
   const canFinish = !readOnlyView && !demoLink
   const model = meta?.model
   const downloadsDisabled = Boolean(model?.downloadsDisabled)
-  const canDownload = !portfolioView && !downloadsDisabled
+  const canDownload = !readOnlyView && !downloadsDisabled
   const parts = model?.parts || []
   const stonesVersion = model?.stones ? String(model.stones.createdAt || model.stones.size || '') : ''
   const activePart = selectedPart === 'assembly' ? null : parts.find((part) => part.id === selectedPart) || null
@@ -173,40 +215,146 @@ export default function PublicViewer() {
     return counts
   }, [comments])
 
-  const load = useCallback(async () => {
-    setLinkPassword(password)
+  const forgetPassword = useCallback(() => {
+    passwordRef.current = ''
+    setLinkPassword('')
+    clearStoredPassword(token)
+  }, [token])
+
+  const requestPublicMeta = useCallback(async () => {
+    // Публичный meta выдаёт одноразовые токены и обновляет view-cookie.
+    // Параллельные запросы могут перетереть cookie друг друга, поэтому
+    // выстраиваем их в очередь.
+    let release
+    const previous = metaLockRef.current
+    metaLockRef.current = new Promise((resolve) => { release = resolve })
     try {
-      const result = await api.publicMeta(token)
-      if (result.deleted) {
-        setState('deleted')
+      await previous.catch(() => {})
+      return await api.publicMeta(token)
+    } finally {
+      release()
+    }
+  }, [token])
+
+  const loadMeta = useCallback(async ({ mode = 'foreground', pwd } = {}) => {
+    const isBackground = mode === 'background'
+    const attemptPassword = pwd !== undefined ? pwd : passwordRef.current
+    const seq = ++metaSeqRef.current
+    const commentsVersion = localCommentsVersionRef.current
+    if (!isBackground || attemptPassword) setLinkPassword(isBackground ? passwordRef.current : attemptPassword)
+    const stale = () => seq !== metaSeqRef.current || !mountedRef.current
+
+    try {
+      const result = await requestPublicMeta()
+      if (stale()) return { ok: false, stale: true }
+      if (result?.deleted) {
+        forgetPassword()
         setMeta(result)
         setError('')
-        return
+        setPasswordError('')
+        setPasswordInput('')
+        setSyncError('')
+        setState('deleted')
+        return { ok: false, status: 410, deleted: true }
+      }
+      if (isBackground) {
+        if (result?.viewerToken) {
+          viewerTokenRef.current = result.viewerToken
+          stonesTokenRef.current = result.stonesToken || result.viewerToken
+          tokenUsedRef.current = { model: '', stones: '' }
+        }
+        setMeta(result)
+        // Локальные правки, отправленные/удалённые во время запроса, не
+        // перетираем устаревшим ответом сервера.
+        if (commentsVersion === localCommentsVersionRef.current) {
+          setComments(result.model?.comments || [])
+        }
+        setStonesTable(result.model?.stonesTable || [])
+        setSyncError('')
+        return { ok: true }
       }
       viewerTokenRef.current = result.viewerToken || ''
       stonesTokenRef.current = result.stonesToken || result.viewerToken || ''
-      tokenUsedRef.current = { model: false, stones: false }
+      tokenUsedRef.current = { model: '', stones: '' }
+      passwordRef.current = attemptPassword
+      if (attemptPassword) storeStoredPassword(token, attemptPassword)
       setMeta(result)
-      setComments(result.model.comments || [])
+      if (commentsVersion === localCommentsVersionRef.current) {
+        setComments(result.model.comments || [])
+      }
       setStonesTable(result.model.stonesTable || [])
       setError('')
       setPasswordError('')
+      setPasswordInput('')
+      setShowPassword(false)
+      setSyncError('')
       setState('ready')
+      return { ok: true }
     } catch (err) {
-      if (err.status === 401) {
-        setState('locked')
-        setPasswordError(err.data?.error === 'bad_password' ? 'Неверный пароль' : '')
-        try {
-          sessionStorage.removeItem(`jc_link_pw_${token}`)
-        } catch {
-          // ignore
-        }
-        return
+      if (stale()) return { ok: false, stale: true }
+      const status = Number(err?.status || 0)
+      const serverMessage = describeLoadError(err, '')
+
+      if (isBackground) {
+        // Фоновое обновление не должно ломать уже открытую страницу:
+        // показываем мягкий статус с кнопкой «Повторить» и оставляем state='ready'.
+        const message = status === 429
+          ? (serverMessage || 'Слишком много запросов — обновление приостановлено')
+          : status === 0
+            ? (serverMessage || 'Нет связи с сервером — данные могли устареть')
+            : (serverMessage || 'Не удалось обновить данные')
+        setSyncError(message)
+        return { ok: false, status, error: serverMessage, rateLimited: status === 429 }
       }
-      setError(err.message || 'Ссылка недействительна')
-      setState(err.status === 404 ? 'missing' : 'error')
+
+      if (status === 401) {
+        forgetPassword()
+        setError('')
+        setPasswordInput('')
+        setPasswordError(err?.data?.error === 'bad_password' ? 'Неверный пароль' : '')
+        setState('locked')
+        return { ok: false, status: 401 }
+      }
+
+      if (status === 429) {
+        const message = serverMessage || 'Слишком много попыток. Попробуйте позже.'
+        // Фоновое обновление уже открытой страницы не должно превращать её в фатальный экран.
+        forgetPassword()
+        if (mode === 'unlock' || stateRef.current === 'locked' || attemptPassword) {
+          // Форму пароля не убираем: пользователь должен увидеть сообщение и повторить позже.
+          setError('')
+          setPasswordError(message)
+          setState('locked')
+          return { ok: false, status: 429, rateLimited: true, error: message }
+        }
+        setError(message)
+        setPasswordError('')
+        setState('rate_limited')
+        return { ok: false, status: 429, rateLimited: true, error: message }
+      }
+
+      if (status === 404 || status === 410) {
+        forgetPassword()
+        setPasswordError('')
+        setError(serverMessage || '')
+        setState('missing')
+        return { ok: false, status, error: serverMessage }
+      }
+
+      forgetPassword()
+      setPasswordError('')
+      setError(serverMessage || 'Не удалось подключиться к серверу. Проверьте соединение и попробуйте ещё раз.')
+      setState('error')
+      return { ok: false, status, error: serverMessage }
     }
-  }, [token, password, setStonesTable])
+  }, [token, forgetPassword, setStonesTable, requestPublicMeta])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     // Публичные страницы моделей не должны попадать в поиск и кэш роботов.
@@ -217,7 +365,21 @@ export default function PublicViewer() {
     return () => meta.remove()
   }, [])
 
+  // При реальном уходе со страницы/смене токена не держим пароль в sessionStorage.
+  useEffect(() => () => {
+    clearStoredPassword(token)
+  }, [token])
+
   useEffect(() => {
+    let stored = ''
+    if (passwordTokenRef.current !== token) {
+      stored = readStoredPassword(token)
+      passwordTokenRef.current = token
+      passwordRef.current = stored
+    } else {
+      stored = passwordRef.current
+    }
+    localCommentsVersionRef.current += 1
     setState('loading')
     setMeta(null)
     setComments([])
@@ -225,86 +387,170 @@ export default function PublicViewer() {
     setSelectedComment(null)
     setError('')
     setPasswordError('')
+    setPasswordInput('')
+    setShowPassword(false)
+    setUnlocking(false)
+    setFileError('')
+    setFileLoading(false)
+    setStonesError('')
+    setSyncError('')
+    setFileRetryKey(0)
     setFinishOpen(false)
     setFinishing(false)
+    setDownload({ open: false, kind: 'model' })
     setStonesTable([])
-    load()
-  }, [load, token, setStonesTable])
+    loadMeta({ mode: 'foreground', pwd: stored })
+    return () => {
+      metaSeqRef.current += 1
+      setLinkPassword('')
+      if (modelObjectUrlRef.current) {
+        URL.revokeObjectURL(modelObjectUrlRef.current)
+        modelObjectUrlRef.current = null
+      }
+      if (stonesObjectUrlRef.current) {
+        URL.revokeObjectURL(stonesObjectUrlRef.current)
+        stonesObjectUrlRef.current = null
+      }
+      clearModel()
+      setStonesUrl(null)
+      clearMeasurements()
+      setActiveTool('select')
+      setIsExporting(false)
+      setClippingEnabled(false)
+      setFileLoading(false)
+      setFileError('')
+      setStonesError('')
+      setSyncError('')
+    }
+  }, [token, reloadKey, loadMeta, setStonesTable, clearModel, setStonesUrl, clearMeasurements, setActiveTool, setIsExporting, setClippingEnabled])
 
-  const unlockLink = (event) => {
+  const unlockLink = async (event) => {
     event.preventDefault()
+    if (unlocking) return
     const next = passwordInput.trim()
     if (!next) {
       setPasswordError('Введите пароль')
       return
     }
-    try {
-      sessionStorage.setItem(`jc_link_pw_${token}`, next)
-    } catch {
-      // ignore
-    }
+    setUnlocking(true)
+    setPasswordError('')
+    const result = await loadMeta({ mode: 'unlock', pwd: next })
+    if (!mountedRef.current) return
+    if (result?.ok) setPasswordInput('')
+    else if (result?.status !== 429) setPasswordInput('')
+    setUnlocking(false)
+  }
+
+  const retryLoad = () => {
+    if (stateRef.current === 'loading') return
+    setReloadKey((value) => value + 1)
+  }
+
+  const showPasswordForm = () => {
+    setError('')
+    setPasswordError('')
     setPasswordInput('')
-    if (next === password) load()
-    else setPassword(next)
+    setShowPassword(false)
+    setState('locked')
   }
 
   useEffect(() => {
-    if (!model?.fileUrl) return undefined
+    if (state !== 'ready' || !model?.fileUrl) return undefined
+    const controller = new AbortController()
+    const { signal } = controller
     let cancelled = false
-    let objectUrl = null
-    let stonesObjectUrl = null
+    let refreshGeneration = 0
     const part = selectedPart === 'assembly' ? null : (model.parts || []).find((item) => item.id === selectedPart)
     const baseUrl = part
       ? `/api/public/${token}/model?part=${encodeURIComponent(part.id)}`
       : `/api/public/${token}/model`
 
+    const isActive = () => !cancelled && !signal.aborted
+    const abortError = () => {
+      const error = new Error('Загрузка отменена')
+      error.name = 'AbortError'
+      return error
+    }
+
+    setFileError('')
+    setStonesError('')
+    setFileLoading(true)
+
+    const tokenFor = (kind) => (kind === 'stones' ? stonesTokenRef.current : viewerTokenRef.current)
+
     const refreshTokens = async () => {
+      const generation = ++refreshGeneration
+      const commentsVersion = localCommentsVersionRef.current
       try {
-        const fresh = await api.publicMeta(token)
-        if (!fresh?.viewerToken) return false
+        const fresh = await requestPublicMeta()
+        // Устаревший ответ (отменённый эффект или более новый refresh) не должен
+        // перетирать токены, meta и comments.
+        if (!isActive() || generation !== refreshGeneration) return false
+        if (fresh?.deleted || !fresh?.viewerToken) return false
         viewerTokenRef.current = fresh.viewerToken
         stonesTokenRef.current = fresh.stonesToken || fresh.viewerToken
-        tokenUsedRef.current = { model: false, stones: false }
-        if (!fresh.deleted) {
-          setMeta(fresh)
+        tokenUsedRef.current = { model: '', stones: '' }
+        setMeta(fresh)
+        if (commentsVersion === localCommentsVersionRef.current) {
           setComments(fresh.model?.comments || [])
         }
+        setStonesTable(fresh.model?.stonesTable || [])
         return true
       } catch {
         return false
       }
     }
 
-    const tokenFor = (kind) => (kind === 'stones' ? stonesTokenRef.current : viewerTokenRef.current)
-
     const fetchPreviewBlob = async (url, kind = 'model') => {
-      const request = () => {
+      const request = async (tokenValue) => {
         const headers = getVisitorHeaders()
-        const tokenValue = tokenFor(kind)
         if (tokenValue) headers['x-jewelcast-view'] = tokenValue
-        return fetch(url, { credentials: 'include', headers })
+        const response = await fetch(url, { credentials: 'include', headers, signal })
+        return { response, tokenUsed: tokenValue }
       }
-      let response = await request()
+      let { response, tokenUsed } = await request(tokenFor(kind))
+      if (!isActive()) throw abortError()
       if (response.status === 403) {
         // Сессия просмотра одноразовая/могла истечь: обновляем метаданные и пробуем снова.
-        if (await refreshTokens()) response = await request()
+        if (await refreshTokens()) {
+          if (!isActive()) throw abortError()
+          ;({ response, tokenUsed } = await request(tokenFor(kind)))
+        }
       }
-      if (!response.ok) throw new Error('Не удалось загрузить файл модели')
-      tokenUsedRef.current[kind] = true
+      if (!response.ok) {
+        let message = 'Не удалось загрузить файл модели'
+        try {
+          const data = await response.json()
+          if (data?.message) message = data.message
+        } catch {
+          // ответ не JSON — оставляем общий текст
+        }
+        const error = new Error(message)
+        error.status = response.status
+        throw error
+      }
+      if (tokenUsed && tokenFor(kind) === tokenUsed) tokenUsedRef.current[kind] = tokenUsed
       const encoding = response.headers.get('x-jewelcast-encoding') || ''
       const raw = await response.arrayBuffer()
-      const decoded = decodePreviewBuffer(raw, tokenFor(kind), encoding, `visitor:${getVisitorId().slice(0, 16)}`)
+      if (!isActive()) throw abortError()
+      const decoded = decodePreviewBuffer(raw, tokenUsed, encoding, `visitor:${getVisitorId().slice(0, 16)}`)
       return new Blob([decoded], { type: 'model/stl' })
     }
 
     const loadPart = async () => {
       try {
-        if (tokenUsedRef.current.model) await refreshTokens()
+        const currentModelToken = tokenFor('model')
+        if (currentModelToken && tokenUsedRef.current.model === currentModelToken) {
+          await refreshTokens()
+          if (!isActive()) return
+        }
         const blob = await fetchPreviewBlob(baseUrl, 'model')
-        if (cancelled) return
-        objectUrl = URL.createObjectURL(blob)
+        if (!isActive()) return
+        const nextUrl = URL.createObjectURL(blob)
+        const previousUrl = modelObjectUrlRef.current
+        modelObjectUrlRef.current = nextUrl
         setModel(
-          objectUrl,
+          nextUrl,
           part ? `${model.name} · ${part.name}` : model.name,
           part?.stats || model.stats,
           part?.meshCheck || model.meshCheck,
@@ -316,78 +562,304 @@ export default function PublicViewer() {
             stonesTable: model.stonesTable || [],
           },
         )
+        if (previousUrl && previousUrl !== nextUrl) URL.revokeObjectURL(previousUrl)
+        setFileError('')
+        setFileLoading(false)
+        if (part || !model.stones) {
+          if (stonesObjectUrlRef.current) {
+            URL.revokeObjectURL(stonesObjectUrlRef.current)
+            stonesObjectUrlRef.current = null
+          }
+          setStonesError('')
+          setStonesUrl(null)
+        }
         if (!part && model.stones) {
           try {
-            if (tokenUsedRef.current.stones) await refreshTokens()
+            const currentStonesToken = tokenFor('stones')
+            if (currentStonesToken && tokenUsedRef.current.stones === currentStonesToken) {
+              await refreshTokens()
+              if (!isActive()) return
+            }
             const stonesBlob = await fetchPreviewBlob(`/api/public/${token}/stones?v=${encodeURIComponent(stonesVersion)}`, 'stones')
-            if (cancelled || stonesObjectUrl) return
-            stonesObjectUrl = URL.createObjectURL(stonesBlob)
-            setStonesUrl(stonesObjectUrl)
-          } catch {
-            // Слой камней необязателен — модель уже показана
+            if (!isActive()) return
+            const nextStonesUrl = URL.createObjectURL(stonesBlob)
+            const previousStonesUrl = stonesObjectUrlRef.current
+            stonesObjectUrlRef.current = nextStonesUrl
+            setStonesUrl(nextStonesUrl)
+            if (previousStonesUrl && previousStonesUrl !== nextStonesUrl) {
+              URL.revokeObjectURL(previousStonesUrl)
+            }
+          } catch (err) {
+            if (isActive() && err?.name !== 'AbortError') {
+              setStonesError(describeLoadError(err, 'Не удалось загрузить камни'))
+            }
           }
         }
       } catch (err) {
-        if (!cancelled) setError(err?.message || 'Не удалось загрузить файл модели')
+        if (isActive() && err?.name !== 'AbortError') {
+          setFileError(err?.message || 'Не удалось загрузить файл модели')
+          setFileLoading(false)
+        }
       }
     }
     loadPart()
     return () => {
       cancelled = true
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
-      if (stonesObjectUrl) URL.revokeObjectURL(stonesObjectUrl)
-      clearModel()
+      controller.abort()
+      // Текущую модель не очищаем: при смене детали/ошибке старая модель
+      // остаётся на экране, а оверлей загрузки снимается по завершении запроса.
       clearMeasurements()
       setActiveTool('select')
       setIsExporting(false)
       setClippingEnabled(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model?.fileUrl, stonesVersion, selectedPart, token, password])
+  }, [
+    state, model?.fileUrl, stonesVersion, selectedPart, token, fileRetryKey,
+    requestPublicMeta, setModel, setStonesTable, setStonesUrl, clearMeasurements,
+    setActiveTool, setIsExporting, setClippingEnabled,
+  ])
 
   useEffect(() => {
-    if (state !== 'ready' || !model?.fileUrl || readOnlyView) return
+    if (state !== 'ready' || !model?.fileUrl || readOnlyView) return undefined
     const controller = new AbortController()
+    const { signal } = controller
     let refreshTimer = null
+    let refreshRetryTimer = null
+    let streamCleanup = null
+    let attempt = 0
+    let refreshAttempt = 0
+    let refreshStopped = false
+    let disposed = false
+    const relevantEvents = new Set(['model-updated', 'comment-added', 'comment-updated', 'comment-deleted'])
+
+    const wait = (ms) => new Promise((resolve) => {
+      if (signal.aborted) {
+        resolve()
+        return
+      }
+      let timer = null
+      const done = () => {
+        if (timer) clearTimeout(timer)
+        signal.removeEventListener('abort', done)
+        resolve()
+      }
+      timer = setTimeout(done, ms)
+      signal.addEventListener('abort', done, { once: true })
+    })
+
+    const waitUntilOnline = () => new Promise((resolve) => {
+      if (signal.aborted || typeof navigator === 'undefined' || navigator.onLine !== false) {
+        resolve()
+        return
+      }
+      const done = () => {
+        if (typeof window !== 'undefined') window.removeEventListener('online', done)
+        signal.removeEventListener('abort', done)
+        resolve()
+      }
+      if (typeof window !== 'undefined') window.addEventListener('online', done, { once: true })
+      signal.addEventListener('abort', done, { once: true })
+    })
+
+    const clearRefreshTimers = () => {
+      if (refreshTimer) clearTimeout(refreshTimer)
+      refreshTimer = null
+      if (refreshRetryTimer) clearTimeout(refreshRetryTimer)
+      refreshRetryTimer = null
+    }
+
+    const runBackgroundRefresh = async () => {
+      if (signal.aborted || disposed || refreshStopped) return
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSyncError('Нет сети — обновление приостановлено')
+        refreshStopped = true
+        return
+      }
+      const result = await loadMeta({ mode: 'background' })
+      if (signal.aborted || disposed) return
+      if (result?.ok || result?.stale) {
+        if (result?.ok) refreshAttempt = 0
+        return
+      }
+      const status = Number(result?.status || 0)
+      if (status === 429) {
+        refreshStopped = true
+        return
+      }
+      if (status === 0 || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        setSyncError('Нет связи с сервером — обновление приостановлено')
+        refreshStopped = true
+        return
+      }
+      if ([401, 403, 404, 410].includes(status)) return
+      refreshAttempt = Math.min(refreshAttempt + 1, 6)
+      const delay = Math.min(30_000, 1000 * (2 ** (refreshAttempt - 1)))
+      const jitter = 0.75 + Math.random() * 0.5
+      refreshRetryTimer = setTimeout(() => {
+        refreshRetryTimer = null
+        if (!signal.aborted && !disposed && !refreshStopped) runBackgroundRefresh()
+      }, Math.round(delay * jitter))
+    }
+
+    const scheduleRefresh = () => {
+      if (refreshStopped) return
+      clearRefreshTimers()
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null
+        if (!signal.aborted && !disposed) runBackgroundRefresh()
+      }, 220)
+    }
+
     const handlePayload = (payload) => {
-      if (!payload || payload.kind === 'connected') return
-      clearTimeout(refreshTimer)
-      refreshTimer = setTimeout(() => load(), 220)
-      if (payload.kind === 'comment-updated' && payload.authorType === 'designer') {
-        setToast('Дизайнер обновил правку')
-      } else if (payload.kind === 'comment-added' && payload.authorType === 'designer') {
+      if (!payload || signal.aborted) return
+      const kind = payload.kind
+      if (kind === 'connected') {
+        attempt = 0
+        return
+      }
+      if (kind === 'comment-added' && payload.authorType === 'designer') {
         setToast('Дизайнер оставил правку')
-      } else if (payload.kind === 'event' && payload.event?.type === 'comment' && payload.event?.meta?.kind === 'designer') {
+      } else if (kind === 'comment-updated' && payload.authorType === 'designer') {
+        setToast('Дизайнер обновил правку')
+      } else if (kind === 'comment-deleted' && payload.authorType === 'designer') {
+        setToast('Дизайнер удалил правку')
+      } else if (kind === 'event' && payload.event?.type === 'comment' && payload.event?.meta?.kind === 'designer') {
         setToast('Дизайнер оставил правку')
       }
+      const isCommentEvent = kind === 'event' && payload.event?.type === 'comment'
+      // measure/view/download и прочие события не должны перечитывать метаданные.
+      if (relevantEvents.has(kind) || isCommentEvent) scheduleRefresh()
     }
+
+    const runStreamCleanup = () => {
+      if (!streamCleanup) return
+      const cleanup = streamCleanup
+      streamCleanup = null
+      try {
+        cleanup()
+      } catch {
+        // ignore
+      }
+    }
+
+    const captureStreamReturn = (result) => {
+      if (typeof result === 'function') {
+        streamCleanup = result
+      } else if (result && typeof result.abort === 'function') {
+        streamCleanup = () => result.abort()
+      } else if (result && typeof result.cancel === 'function') {
+        streamCleanup = () => result.cancel()
+      }
+    }
+
+    const backoffDelay = (errors) => {
+      const exp = Math.min(15_000, 1000 * (2 ** Math.min(Math.max(errors - 1, 0), 5)))
+      const jitter = 0.75 + Math.random() * 0.5
+      return Math.max(500, Math.round(exp * jitter))
+    }
+
+    const onOffline = () => {
+      if (signal.aborted || disposed) return
+      setSyncError('Нет сети — обновление приостановлено')
+      refreshStopped = true
+      clearRefreshTimers()
+    }
+    const onOnline = () => {
+      if (signal.aborted || disposed) return
+      refreshStopped = false
+      refreshAttempt = 0
+      setSyncError('')
+      runBackgroundRefresh()
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('offline', onOffline)
+      window.addEventListener('online', onOnline)
+    }
+
     const connect = async () => {
-      while (!controller.signal.aborted) {
+      while (!signal.aborted && !disposed) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          setSyncError('Нет сети — обновление приостановлено')
+          refreshStopped = true
+          await waitUntilOnline()
+          if (signal.aborted || disposed) break
+          refreshStopped = false
+          setSyncError('')
+          continue
+        }
+        let streamError = null
+        const onError = (err) => {
+          if (!streamError) streamError = err || new Error('SSE error')
+        }
         try {
-          await streamSSE(`/api/public/${token}/stream`, {
+          const result = await streamSSE(`/api/public/${token}/stream`, {
             headers: getVisitorHeaders(),
-            signal: controller.signal,
+            signal,
             onMessage: handlePayload,
+            onError,
           })
-          // Сервер мог закрыть поток после смены условий ссылки — перечитываем метаданные
-          if (!controller.signal.aborted) load()
+          if (!signal.aborted) captureStreamReturn(result)
         } catch (err) {
-          if (controller.signal.aborted) break
-          if ([401, 403, 404, 410].includes(err?.status)) {
-            load()
+          if (!streamError) streamError = err
+        }
+        if (signal.aborted || disposed) break
+
+        const status = Number(streamError?.status || 0)
+        // Поток закрылся (в т.ч. после отзыва/завершения ссылки) — тихо перечитываем
+        // метаданные фоном, не переводя готовую страницу в loading.
+        if (!streamError || [401, 403, 404, 410].includes(status)) {
+          const result = await loadMeta({ mode: 'background' })
+          if (signal.aborted || disposed) break
+          if (result?.status === 429) {
+            refreshStopped = true
             break
           }
+          if (result?.status === 0 || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+            refreshStopped = true
+            await waitUntilOnline()
+            if (signal.aborted || disposed) break
+            refreshStopped = false
+            setSyncError('')
+            continue
+          }
+          if (!result?.ok) break
         }
-        if (controller.signal.aborted) break
-        await new Promise((resolve) => setTimeout(resolve, 2000))
+        runStreamCleanup()
+        if (signal.aborted || disposed) break
+
+        if (status === 429) {
+          // При 429 не устраиваем бесконечный reconnect-шторм: останавливаемся
+          // до ручного «Повторить».
+          setSyncError('Слишком много запросов — обновление приостановлено')
+          refreshStopped = true
+          break
+        }
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          setSyncError('Нет сети — обновление приостановлено')
+          refreshStopped = true
+          await waitUntilOnline()
+          if (signal.aborted || disposed) break
+          refreshStopped = false
+          setSyncError('')
+          continue
+        }
+        attempt = Math.min(attempt + 1, 10)
+        await wait(backoffDelay(attempt))
       }
     }
     connect()
     return () => {
-      clearTimeout(refreshTimer)
+      disposed = true
+      clearRefreshTimers()
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('offline', onOffline)
+        window.removeEventListener('online', onOnline)
+      }
       controller.abort()
+      runStreamCleanup()
     }
-  }, [state, model?.fileUrl, token, password, load, readOnlyView])
+  }, [state, model?.fileUrl, token, readOnlyView, loadMeta, syncRetryKey])
 
   useEffect(() => {
     if (state !== 'ready' || !model || readOnlyView) return
@@ -590,15 +1062,22 @@ export default function PublicViewer() {
 
   const saveComment = async ({ text, sketch, point }) => {
     setSavingComment(true)
+    setError('')
     try {
       const result = await api.publicComment(token, { text, sketch, point, partId: selectedPart })
-      setComments((prev) => [...prev, result.comment])
+      localCommentsVersionRef.current += 1
+      setComments((prev) => (
+        prev.some((comment) => comment.id === result.comment.id)
+          ? prev.map((comment) => (comment.id === result.comment.id ? result.comment : comment))
+          : [...prev, result.comment]
+      ))
       setSelectedComment(result.comment)
       setCommentOpen(false)
       setCommentPoint(null)
       setActiveTool('select')
       setTab('comments')
       setPanelOpen(true)
+      setError('')
       setToast('Правка отправлена дизайнеру')
     } catch (err) {
       setError(err.message || 'Не удалось отправить правку')
@@ -611,11 +1090,14 @@ export default function PublicViewer() {
     if (!commentToDelete) return
     const target = commentToDelete
     setDeletingComment(true)
+    setError('')
     try {
       await api.publicDeleteComment(token, target.id)
+      localCommentsVersionRef.current += 1
       setComments((prev) => prev.filter((comment) => comment.id !== target.id))
       if (selectedComment?.id === target.id) setSelectedComment(null)
       setCommentToDelete(null)
+      setError('')
       setToast('Правка удалена')
     } catch (err) {
       setError(err.message || 'Не удалось удалить правку')
@@ -627,6 +1109,7 @@ export default function PublicViewer() {
   const downloadModel = async ({ shrinkPct }) => {
     if (!canDownload) return
     setDownloading(true)
+    setError('')
     try {
       const params = new URLSearchParams({ download: '1' })
       if (selectedPart !== 'assembly') params.set('part', selectedPart)
@@ -644,19 +1127,32 @@ export default function PublicViewer() {
         }
         throw new Error(message)
       }
-      const buffer = await response.arrayBuffer()
-      const geometry = new STLLoader().parse(buffer)
       const factor = shrinkFactor(shrinkPct)
-      const suffix = shrinkPct > 0 ? `_cast_${shrinkPct}pct` : ''
+      const suffix = factor !== 1 ? `_cast_${shrinkPct}pct` : ''
       const sourceName = activePart?.fileName || model.fileName || 'model.stl'
       const partSuffix = activePart
         ? `_${activePart.name.replace(/[\\/:*?"<>|«»]/g, '').trim().replace(/\s+/g, '_')}`
         : ''
       const base = sourceName.replace(/\.stl$/i, '')
-      const watermark = `JewelCast STL | visitor:${getVisitorId().slice(0, 16)} | link:${token.slice(0, 8)}`
-      downloadSTL(geometry, factor, `${base}${partSuffix}${suffix}.stl`, watermark)
+      const fileName = `${base}${partSuffix}${suffix}.stl`
+      if (factor === 1) {
+        // Сервер уже отдал файл с водяным знаком и неизменённой геометрией —
+        // скачиваем его как есть, без парсинга и перекодирования на главном потоке.
+        const blob = await response.blob()
+        downloadBlob(blob, fileName)
+      } else {
+        const buffer = await response.arrayBuffer()
+        const geometry = new STLLoader().parse(buffer)
+        try {
+          const watermark = `JewelCast STL | visitor:${getVisitorId().slice(0, 16)} | link:${token.slice(0, 8)}`
+          downloadSTL(geometry, factor, fileName, watermark)
+        } finally {
+          geometry?.dispose?.()
+        }
+      }
       await api.publicEvent(token, { type: 'download-model', shrinkPct }).catch(() => {})
       setDownload({ open: false, kind: 'model' })
+      setError('')
       setToast('Модель скачана')
     } catch (err) {
       setError(err.message || 'Ошибка скачивания')
@@ -667,6 +1163,7 @@ export default function PublicViewer() {
 
   const downloadCard = ({ format = 'png', inkSaver = false } = {}) => {
     if (!canDownload) return
+    setError('')
     setExportInkSaver(Boolean(inkSaver))
     setExportShrink(0)
     setExportFormat(format)
@@ -690,10 +1187,11 @@ export default function PublicViewer() {
     setError('')
     try {
       await api.publicEvent(token, { type: 'no-edits' })
+      forgetPassword()
       setFinishOpen(false)
+      setError('')
       setState('finished')
     } catch (err) {
-      setFinishOpen(false)
       setError(err.message || 'Не удалось закрыть ссылку')
     } finally {
       setFinishing(false)
@@ -702,8 +1200,11 @@ export default function PublicViewer() {
 
   const deleteForMe = async () => {
     setDeleting(true)
+    setError('')
     try {
       await api.publicDelete(token)
+      forgetPassword()
+      setError('')
       setState('deleted')
       setDeleteOpen(false)
     } catch (err) {
@@ -711,6 +1212,25 @@ export default function PublicViewer() {
       setDeleting(false)
     }
   }
+
+  const retryModelLoad = () => {
+    setFileError('')
+    setStonesError('')
+    setFileLoading(true)
+    setSelectedComment(null)
+    setFileRetryKey((value) => value + 1)
+  }
+
+  const retrySync = () => {
+    setSyncError('')
+    setSyncRetryKey((value) => value + 1)
+    loadMeta({ mode: 'background' })
+  }
+
+  const handleExportError = useCallback((message) => {
+    setIsExporting(false)
+    setError(message || 'Не удалось сформировать техкарту')
+  }, [setIsExporting])
 
   if (state === 'loading') {
     return (
@@ -733,10 +1253,10 @@ export default function PublicViewer() {
             </div>
             <h1 className="text-xl font-bold text-white mt-5">Модель удалена у вас</h1>
             <p className="text-sm text-muted mt-3 leading-relaxed">
-              Ссылка больше не открывает модель в этом браузере. У дизайнера копия осталась в библиотеке —
-              если изделие понадобится снова, он пришлёт новую ссылку.
+              В этом браузере модель больше не откроется, даже по новой ссылке. Чтобы посмотреть снова,
+              откройте ссылку в другом браузере или очистите данные сайта.
             </p>
-            <Link to="/" className="inline-flex mt-6 h-10 px-4 items-center rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition">
+            <Link to="/" className="inline-flex mt-6 min-h-11 h-11 px-4 items-center justify-center rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition">
               На главную JewelCast
             </Link>
           </div>
@@ -756,12 +1276,13 @@ export default function PublicViewer() {
             </div>
             <h1 className="text-xl font-bold text-white mt-5">Всё готово!</h1>
             <p className="text-sm text-muted mt-3 leading-relaxed">
-              Дизайнер получил уведомление, что правки не нужны. Ссылка закрыта и больше не открывается.
+              Ссылка закрыта и больше не открывается. Дизайнер увидит отметку «Всё готово» в кабинете и аналитике;
+              уведомление придёт, если у него подключён Telegram.
             </p>
             <p className="text-xs text-amber-200/80 mt-2 leading-relaxed">
-              Если позже понадобятся изменения, попросите у дизайнера новую ссылку — эта восстановиться не сможет.
+              Если позже понадобятся изменения, попросите у дизайнера новую ссылку — эта уже не восстановится.
             </p>
-            <Link to="/" className="inline-flex mt-6 h-11 px-4 items-center rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition">
+            <Link to="/" className="inline-flex mt-6 min-h-11 h-11 px-4 items-center justify-center rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition">
               На главную JewelCast
             </Link>
           </div>
@@ -778,7 +1299,7 @@ export default function PublicViewer() {
           <Logo compact />
         </header>
         <div className="flex-1 flex items-center justify-center px-6">
-          <form onSubmit={unlockLink} className="w-full max-w-sm bg-panel border border-border rounded-2xl p-6 shadow-2xl">
+          <form onSubmit={unlockLink} className="w-full max-w-sm bg-panel border border-border rounded-2xl p-6 shadow-2xl" aria-busy={unlocking || undefined}>
             <div className="w-12 h-12 rounded-full bg-panelLight border border-border text-silver flex items-center justify-center mx-auto">
               <LinkIcon className="w-5 h-5" />
             </div>
@@ -786,19 +1307,45 @@ export default function PublicViewer() {
             <p className="text-xs text-muted text-center mt-2 leading-relaxed">
               Введите пароль, который передал дизайнер, чтобы открыть модель.
             </p>
-            <input
-              type="password"
-              value={passwordInput}
-              onChange={(event) => { setPasswordInput(event.target.value); setPasswordError('') }}
-              placeholder="Пароль"
-              autoFocus
-              className="mt-5 w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
-            />
-            {passwordError && <div className="mt-2 text-xs text-danger">{passwordError}</div>}
+            <label htmlFor="public-viewer-password" className="mt-5 block text-xs font-medium text-silver">
+              Пароль
+            </label>
+            <div className="relative mt-1.5">
+              <input
+                id="public-viewer-password"
+                name="password"
+                type={showPassword ? 'text' : 'password'}
+                value={passwordInput}
+                onChange={(event) => { setPasswordInput(event.target.value); setPasswordError('') }}
+                placeholder="Введите пароль"
+                autoFocus
+                autoComplete="current-password"
+                aria-label="Пароль"
+                aria-invalid={passwordError ? 'true' : undefined}
+                aria-describedby={passwordError ? 'public-viewer-password-error' : undefined}
+                className="w-full h-11 min-h-11 bg-bg border border-border rounded-lg pl-3.5 pr-24 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((value) => !value)}
+                aria-label={showPassword ? 'Скрыть пароль' : 'Показать пароль'}
+                aria-pressed={showPassword}
+                className="absolute inset-y-0 right-0 h-11 min-h-11 px-3 rounded-lg text-xs font-medium text-muted hover:text-silver transition-colors"
+              >
+                {showPassword ? 'Скрыть' : 'Показать'}
+              </button>
+            </div>
+            {passwordError && (
+              <div id="public-viewer-password-error" role="alert" className="mt-2 text-xs text-danger leading-relaxed">
+                {passwordError}
+              </div>
+            )}
             <button
               type="submit"
-              className="mt-4 w-full h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+              disabled={unlocking}
+              className="mt-4 w-full h-11 min-h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition inline-flex items-center justify-center gap-2 disabled:opacity-60"
             >
+              {unlocking && <Spinner className="w-4 h-4" />}
               Открыть модель
             </button>
           </form>
@@ -807,7 +1354,48 @@ export default function PublicViewer() {
     )
   }
 
-  if (state === 'missing' || state === 'error') {
+  if (state === 'rate_limited') {
+    return (
+      <div className="brand-bg viewport-min bg-bg text-text flex flex-col">
+        <PublicHeader minimal />
+        <div className="flex-1 flex items-center justify-center px-6">
+          <div className="max-w-md text-center">
+            <div className="w-14 h-14 rounded-full bg-amber-400/10 border border-amber-400/30 text-amber-200 flex items-center justify-center mx-auto">
+              <LinkIcon className="w-6 h-6" />
+            </div>
+            <h1 className="text-xl font-bold text-white mt-5">Слишком много запросов</h1>
+            <p className="text-sm text-muted mt-3 leading-relaxed" role="alert">
+              {error || 'Сервер временно ограничил доступ. Попробуйте позже.'}
+            </p>
+            <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={retryLoad}
+                className="min-h-11 h-11 px-4 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+              >
+                Повторить
+              </button>
+              <button
+                type="button"
+                onClick={showPasswordForm}
+                className="min-h-11 h-11 px-4 rounded-lg border border-border text-silver text-sm font-semibold hover:border-silver/50 transition"
+              >
+                Ввести пароль
+              </button>
+              <Link
+                to="/"
+                className="inline-flex min-h-11 h-11 px-4 items-center justify-center rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition"
+              >
+                На главную
+              </Link>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  if (state === 'missing') {
     return (
       <div className="brand-bg viewport-min bg-bg text-text flex flex-col">
         <PublicHeader minimal />
@@ -817,9 +1405,65 @@ export default function PublicViewer() {
               <LinkIcon className="w-6 h-6" />
             </div>
             <h1 className="text-xl font-bold text-white mt-5">Ссылка не работает</h1>
-            <p className="text-sm text-muted mt-3 leading-relaxed">
+            <p className="text-sm text-muted mt-3 leading-relaxed" role="alert">
               {error || 'Возможно, дизайнер отозвал доступ или удалил модель. Попросите новую ссылку.'}
             </p>
+            <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={retryLoad}
+                className="min-h-11 h-11 px-4 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+              >
+                Повторить
+              </button>
+              <Link
+                to="/"
+                className="inline-flex min-h-11 h-11 px-4 items-center justify-center rounded-lg border border-border text-silver text-sm font-semibold hover:border-silver/50 transition"
+              >
+                На главную
+              </Link>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  if (state === 'error') {
+    return (
+      <div className="brand-bg viewport-min bg-bg text-text flex flex-col">
+        <PublicHeader minimal />
+        <div className="flex-1 flex items-center justify-center px-6">
+          <div className="max-w-md text-center">
+            <div className="w-14 h-14 rounded-full bg-panelLight border border-border text-muted flex items-center justify-center mx-auto">
+              <LinkIcon className="w-6 h-6" />
+            </div>
+            <h1 className="text-xl font-bold text-white mt-5">Не удалось загрузить модель</h1>
+            <p className="text-sm text-muted mt-3 leading-relaxed" role="alert">
+              {error || 'Проверьте подключение к интернету и попробуйте ещё раз.'}
+            </p>
+            <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={retryLoad}
+                className="min-h-11 h-11 px-4 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+              >
+                Повторить
+              </button>
+              <button
+                type="button"
+                onClick={showPasswordForm}
+                className="min-h-11 h-11 px-4 rounded-lg border border-border text-silver text-sm font-semibold hover:border-silver/50 transition"
+              >
+                Ввести пароль
+              </button>
+              <Link
+                to="/"
+                className="inline-flex min-h-11 h-11 px-4 items-center justify-center rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition"
+              >
+                На главную
+              </Link>
+            </div>
           </div>
         </div>
       </div>
@@ -832,7 +1476,7 @@ export default function PublicViewer() {
   return (
     <div
       className="brand-bg viewport-shell flex flex-col bg-bg text-text overflow-hidden"
-      onContextMenu={portfolioView || downloadsDisabled ? (event) => event.preventDefault() : undefined}
+      onContextMenu={canDownload ? undefined : (event) => event.preventDefault()}
     >
       {!focusMode && (
         <header className="safe-header relative z-40 bg-panel border-b border-border flex items-center justify-between gap-2 shrink-0">
@@ -851,7 +1495,7 @@ export default function PublicViewer() {
                 type="button"
                 onClick={askFinish}
                 disabled={finishing}
-                title="Всё готово — закрыть ссылку и сообщить дизайнеру"
+                title="Всё готово — закрыть ссылку и отметить, что правок не нужно"
                 aria-label="Всё готово — закрыть ссылку"
                 className="hidden desktop:inline-flex h-10 px-3 rounded-xl border border-emerald-400/40 text-emerald-200 hover:bg-emerald-400/10 text-xs font-semibold items-center gap-1.5 transition-colors shrink-0 disabled:opacity-60"
               >
@@ -988,7 +1632,7 @@ export default function PublicViewer() {
                               <span className="flex-1">
                                 Всё готово
                                 <span className="block text-[10px] text-muted mt-0.5">
-                                  Закрыть ссылку и сообщить дизайнеру
+                                  Закрыть ссылку и отметить готово
                                 </span>
                               </span>
                             </button>
@@ -1051,22 +1695,65 @@ export default function PublicViewer() {
             onSelectAnnotation={handleSelectAnnotation}
             fallbackTestObject={false}
             onUserInteract={handleUserInteract}
+            onError={handleExportError}
           />
-          <div className="pointer-events-none absolute inset-0 z-[6] overflow-hidden select-none" aria-hidden="true">
-            <div className="absolute inset-0 flex flex-wrap content-center justify-center gap-x-16 gap-y-14 -rotate-[24deg] scale-125 opacity-[0.06]">
-              {WATERMARK_TILES.map((index) => (
-                <span key={index} className="whitespace-nowrap text-[11px] font-semibold uppercase tracking-[0.28em] text-white">
-                  JewelCast · {copyMark}
-                </span>
-              ))}
+          {fileError ? (
+            <div className="absolute inset-0 z-10 flex items-center justify-center px-4">
+              <div
+                role="alert"
+                className="brand-glass max-w-sm rounded-2xl border border-danger/40 bg-panel/95 px-4 py-3.5 text-center text-xs text-silver shadow-xl"
+              >
+                <div className="font-semibold text-danger">Не удалось загрузить файл модели</div>
+                <div className="mt-1 text-muted leading-relaxed">{fileError}</div>
+                <button
+                  type="button"
+                  onClick={retryModelLoad}
+                  className="mt-3 min-h-11 h-11 px-4 rounded-xl bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+                >
+                  Повторить
+                </button>
+              </div>
             </div>
-          </div>
-          {!modelUrl && (
+          ) : (fileLoading || !modelUrl) && (
             <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none px-4">
               <div className="brand-glass flex items-center gap-2.5 rounded-2xl border border-border bg-panel/95 px-4 py-3 text-xs text-silver shadow-xl">
                 <Spinner className="w-4 h-4" />
                 Загружаем модель…
               </div>
+            </div>
+          )}
+          {(stonesError || syncError) && (
+            <div className="absolute inset-x-0 bottom-24 z-[210] flex flex-col items-center gap-2 px-4 pointer-events-none">
+              {stonesError && (
+                <div
+                  role="status"
+                  className="brand-glass pointer-events-auto flex max-w-[min(92vw,420px)] items-center gap-2 rounded-xl border border-amber-400/35 bg-panel/95 px-3 py-1.5 text-[11px] text-amber-100 shadow-xl"
+                >
+                  <span className="flex-1 leading-relaxed">Камни не загружены: {stonesError}</span>
+                  <button
+                    type="button"
+                    onClick={retryModelLoad}
+                    className="min-h-9 h-9 px-2.5 rounded-lg border border-border text-silver hover:border-silver/50 transition shrink-0"
+                  >
+                    Повторить
+                  </button>
+                </div>
+              )}
+              {syncError && (
+                <div
+                  role="status"
+                  className="brand-glass pointer-events-auto flex max-w-[min(92vw,420px)] items-center gap-2 rounded-xl border border-border bg-panel/95 px-3 py-1.5 text-[11px] text-silver shadow-xl"
+                >
+                  <span className="flex-1 leading-relaxed">{syncError}</span>
+                  <button
+                    type="button"
+                    onClick={retrySync}
+                    className="min-h-9 h-9 px-2.5 rounded-lg border border-border text-silver hover:border-silver/50 transition shrink-0"
+                  >
+                    Повторить
+                  </button>
+                </div>
+              )}
             </div>
           )}
           <PartSwitcher
@@ -1230,15 +1917,17 @@ export default function PublicViewer() {
         </div>
       )}
 
-      <DownloadModal
-        open={download.open && canDownload}
-        onClose={() => setDownload({ open: false, kind: download.kind })}
-        onConfirm={download.kind === 'card' ? downloadCard : downloadModel}
-        material={activeMaterial}
-        stats={activeStats}
-        kind={download.kind}
-        busy={downloading}
-      />
+      {canDownload && (
+        <DownloadModal
+          open={download.open}
+          onClose={() => setDownload({ open: false, kind: download.kind })}
+          onConfirm={download.kind === 'card' ? downloadCard : downloadModel}
+          material={activeMaterial}
+          stats={activeStats}
+          kind={download.kind}
+          busy={downloading}
+        />
+      )}
 
       <CommentModal
         open={commentOpen}
@@ -1273,8 +1962,8 @@ export default function PublicViewer() {
         }
       >
         <p className="text-sm text-muted leading-relaxed">
-          Ссылка больше не будет открывать модель в этом браузере. Если изделие понадобится снова,
-          попросите у дизайнера новую ссылку.
+          В этом браузере модель больше не откроется, даже по новой ссылке. Чтобы посмотреть снова,
+          откройте ссылку в другом браузере или очистите данные сайта.
         </p>
       </Modal>
 
@@ -1309,7 +1998,7 @@ export default function PublicViewer() {
         open={finishOpen}
         onClose={finishing ? undefined : () => setFinishOpen(false)}
         title="Всё готово?"
-        subtitle="Закрыть ссылку и сообщить дизайнеру"
+        subtitle="Закрыть ссылку и отметить, что правки не нужны"
         footer={
           <div className="flex flex-col-reverse sm:flex-row gap-2">
             <button
@@ -1337,14 +2026,16 @@ export default function PublicViewer() {
             <b>Внимание:</b> после нажатия «Да, всё готово» эта ссылка будет удалена и перестанет открываться у вас и у других получателей.
           </div>
           <p>
-            Дизайнер получит уведомление, что правки не нужны. Если позже понадобятся изменения, для последующих правок понадобится создать новую ссылку — восстановить эту будет нельзя.
+            Дизайнер увидит отметку «Всё готово» в кабинете и аналитике. Уведомление придёт,
+            если у него подключён Telegram. Если позже понадобятся изменения, понадобится новая ссылка —
+            восстановить эту будет нельзя.
           </p>
         </div>
       </Modal>
 
       {(toast || error) && (
         <div
-          className="fixed inset-x-0 z-[80] flex flex-col items-center gap-2 px-4 pointer-events-none"
+          className="fixed inset-x-0 z-[220] flex flex-col items-center gap-2 px-4 pointer-events-none"
           style={{ bottom: 'calc(96px + env(safe-area-inset-bottom, 0px))' }}
         >
           {toast && (

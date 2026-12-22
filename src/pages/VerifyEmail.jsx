@@ -5,27 +5,46 @@ import { useAuth } from '../AuthContext'
 import Logo from '../components/ui/Logo'
 import { Spinner } from '../components/ui/Bits'
 
+function verifyErrorMessage(err) {
+  if (err?.status === 401) return 'Сессия истекла. Войдите снова.'
+  if (err?.status === 403) return err?.message || 'Недостаточно прав'
+  if (!err?.status && (err?.name === 'TypeError' || /fetch|network|load failed/i.test(err?.message || ''))) {
+    return 'Не удалось связаться с сервером. Проверьте соединение и попробуйте открыть ссылку ещё раз.'
+  }
+  return err?.message || 'Ссылка подтверждения устарела или недействительна'
+}
+
 export default function VerifyEmail() {
   const { refresh } = useAuth()
   const [params] = useSearchParams()
   const token = (params.get('token') || '').trim()
   const navigate = useNavigate()
-  const started = useRef(false)
+  const requestRef = useRef({ token: '', promise: null })
   const [state, setState] = useState(token ? 'loading' : 'error')
   const [error, setError] = useState('')
 
   useEffect(() => {
-    if (!token || started.current) return
-    started.current = true
+    if (!token) {
+      requestRef.current = { token: '', promise: null }
+      setError('')
+      setState('error')
+      return undefined
+    }
     let alive = true
-    api.verifyEmail(token)
+    if (requestRef.current.token !== token || !requestRef.current.promise) {
+      requestRef.current = { token, promise: api.verifyEmail(token) }
+    }
+    setError('')
+    setState('loading')
+    requestRef.current.promise
       .then(async () => {
+        if (!alive) return
         await refresh()
         if (alive) setState('done')
       })
       .catch((err) => {
         if (!alive) return
-        setError(err.message || 'Ссылка подтверждения устарела или недействительна')
+        setError(verifyErrorMessage(err))
         setState('error')
       })
     return () => {
@@ -45,7 +64,7 @@ export default function VerifyEmail() {
             {state === 'loading' && (
               <>
                 <Spinner className="w-6 h-6 mx-auto text-silver" />
-                <p className="text-sm text-silver">Подтверждаем email…</p>
+                <p role="status" className="text-sm text-silver">Подтверждаем email…</p>
               </>
             )}
             {state === 'done' && (
@@ -66,7 +85,7 @@ export default function VerifyEmail() {
             {state === 'error' && (
               <>
                 <h1 className="brand-metal-text text-2xl font-bold tracking-tight">Не удалось подтвердить</h1>
-                <p className="text-xs text-muted leading-relaxed">
+                <p role="alert" className="text-xs text-muted leading-relaxed">
                   {error || 'В ссылке нет токена подтверждения. Запросите новое письмо в профиле.'}
                 </p>
                 <button

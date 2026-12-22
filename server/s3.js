@@ -6,15 +6,23 @@ import {
   HeadObjectCommand,
 } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
+import fs from 'node:fs'
+import { pipeline } from 'node:stream/promises'
+
+function envBoolean(name, fallback) {
+  const raw = String(process.env[name] ?? '').trim().toLowerCase()
+  if (!raw) return fallback
+  if (['1', 'true', 'yes', 'on'].includes(raw)) return true
+  if (['0', 'false', 'no', 'off'].includes(raw)) return false
+  return fallback
+}
 
 const bucket = String(process.env.S3_BUCKET || '').trim()
 const accessKeyId = String(process.env.S3_ACCESS_KEY_ID || '').trim()
 const secretAccessKey = String(process.env.S3_SECRET_ACCESS_KEY || '').trim()
 const endpoint = String(process.env.S3_ENDPOINT || '').trim()
 const region = String(process.env.S3_REGION || (endpoint ? 'auto' : 'us-east-1')).trim()
-const forcePathStyle = process.env.S3_FORCE_PATH_STYLE
-  ? process.env.S3_FORCE_PATH_STYLE !== 'false'
-  : Boolean(endpoint)
+const forcePathStyle = envBoolean('S3_FORCE_PATH_STYLE', Boolean(endpoint))
 const keyPrefix = String(process.env.S3_KEY_PREFIX || 'uploads/').replace(/^\/+/, '').replace(/\/?$/, '/')
 
 let client = null
@@ -68,6 +76,18 @@ export async function getS3File(name) {
     return Buffer.from(await result.Body.transformToByteArray())
   } catch (error) {
     if (error?.name === 'NoSuchKey' || error?.$metadata?.httpStatusCode === 404) return null
+    throw error
+  }
+}
+
+export async function downloadS3FileToFile(name, destination) {
+  try {
+    const result = await getClient().send(new GetObjectCommand({ Bucket: bucket, Key: objectKey(name) }))
+    if (!result.Body) return false
+    await pipeline(result.Body, fs.createWriteStream(destination))
+    return true
+  } catch (error) {
+    if (error?.name === 'NoSuchKey' || error?.$metadata?.httpStatusCode === 404) return false
     throw error
   }
 }

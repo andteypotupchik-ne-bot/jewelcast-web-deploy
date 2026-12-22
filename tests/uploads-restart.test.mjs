@@ -78,6 +78,7 @@ async function startServer(dataDir, env) {
       DATABASE_URL: '',
       TELEGRAM_BOT_TOKEN: '',
       TELEGRAM_AUTO_WEBHOOK: 'false',
+      EMAIL_DEV_MODE: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })

@@ -1,13 +1,41 @@
 import crypto from 'node:crypto'
 
-const DEFAULT_APP_URL = 'https://jewelcast-web-deploy.onrender.com'
+const DEV_APP_URL = `http://localhost:${Number(process.env.PORT) || 3001}`
 
 let botUsername = process.env.TELEGRAM_BOT_USERNAME || ''
 let botInfoPromise = null
-const generatedWebhookSecret = crypto.randomBytes(24).toString('hex')
+
+function isProductionLikeDeploy() {
+  return process.env.NODE_ENV === 'production'
+    || Boolean(process.env.RENDER)
+    || Boolean(process.env.RENDER_EXTERNAL_URL)
+}
+
+function envBoolean(name, fallback) {
+  const raw = String(process.env[name] ?? '').trim().toLowerCase()
+  if (!raw) return fallback
+  if (['1', 'true', 'yes', 'on'].includes(raw)) return true
+  if (['0', 'false', 'no', 'off'].includes(raw)) return false
+  return fallback
+}
+
+let cachedWebhookSecret = ''
+
+function derivedWebhookSecret() {
+  if (cachedWebhookSecret) return cachedWebhookSecret
+  const token = String(process.env.TELEGRAM_BOT_TOKEN || '')
+  if (token) {
+    cachedWebhookSecret = crypto.createHmac('sha256', token)
+      .update('jewelcast-telegram-webhook')
+      .digest('hex')
+  } else {
+    cachedWebhookSecret = crypto.randomBytes(24).toString('hex')
+  }
+  return cachedWebhookSecret
+}
 
 export function getTelegramWebhookSecret() {
-  return process.env.TELEGRAM_WEBHOOK_SECRET || generatedWebhookSecret
+  return process.env.TELEGRAM_WEBHOOK_SECRET || derivedWebhookSecret()
 }
 
 export function isTelegramConfigured() {
@@ -19,8 +47,11 @@ export function getTelegramBotUsername() {
 }
 
 export function getAppUrl() {
-  const raw = process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || DEFAULT_APP_URL
-  return String(raw).replace(/\/+$/, '')
+  const raw = process.env.APP_URL || process.env.RENDER_EXTERNAL_URL
+  if (raw) return String(raw).replace(/\/+$/, '')
+  // Никаких боевых fallback-доменов: без APP_URL в production ссылки не строим.
+  if (isProductionLikeDeploy()) return ''
+  return DEV_APP_URL.replace(/\/+$/, '')
 }
 
 function telegramApiBase() {
@@ -90,7 +121,7 @@ export async function initTelegram() {
     const publicBase = process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || ''
     const webhookUrl = process.env.TELEGRAM_WEBHOOK_URL
       || (publicBase ? `${publicBase.replace(/\/+$/, '')}/api/telegram/webhook` : '')
-    if (webhookUrl && process.env.TELEGRAM_AUTO_WEBHOOK !== 'false') {
+    if (webhookUrl && envBoolean('TELEGRAM_AUTO_WEBHOOK', true)) {
       await telegramApi('setWebhook', {
         url: webhookUrl,
         secret_token: getTelegramWebhookSecret(),
@@ -167,7 +198,7 @@ function clipEscaped(value, maxLength) {
 }
 
 export function buildCommentNotification({ model, comment, visitorLabel, appUrl = getAppUrl() }) {
-  const base = String(appUrl || DEFAULT_APP_URL).replace(/\/+$/, '')
+  const base = String(appUrl || getAppUrl() || '').replace(/\/+$/, '')
   const modelName = String(model?.name || 'Модель').slice(0, 160)
   const who = String(visitorLabel || comment?.authorName || 'Клиент').slice(0, 120)
   const rawText = String(comment?.text || '').trim()
@@ -195,7 +226,7 @@ export function buildCommentNotification({ model, comment, visitorLabel, appUrl 
     ].join('\n')
   }
 
-  const buttons = [[{ text: 'Открыть правку', url: modelUrl }]]
+  const buttons = modelUrl ? [[{ text: 'Открыть правку', url: modelUrl }]] : []
   if (publicUrl) buttons.push([{ text: 'Публичная ссылка', url: publicUrl }])
 
   const photoCaption = [
@@ -217,11 +248,11 @@ export function buildCommentNotification({ model, comment, visitorLabel, appUrl 
 }
 
 export function buildNoEditsNotification({ model, visitorLabel, appUrl = getAppUrl() }) {
-  const base = String(appUrl || DEFAULT_APP_URL).replace(/\/+$/, '')
+  const base = String(appUrl || getAppUrl() || '').replace(/\/+$/, '')
   const modelName = String(model?.name || 'Модель').slice(0, 160)
   const who = String(visitorLabel || 'Клиент').slice(0, 120)
-  const modelUrl = `${base}/#/model/${encodeURIComponent(model.id)}`
-  const publicUrl = model.shareToken && !model.shareRevokedAt
+  const modelUrl = base ? `${base}/#/model/${encodeURIComponent(model.id)}` : ''
+  const publicUrl = base && model.shareToken && !model.shareRevokedAt
     ? `${base}/#/v/${encodeURIComponent(model.shareToken)}`
     : null
   const html = [
@@ -232,7 +263,7 @@ export function buildNoEditsNotification({ model, visitorLabel, appUrl = getAppU
     'Правки не нужны. Ссылка закрыта и больше не открывается.',
     'Для новых правок создайте новую ссылку в кабинете.',
   ].join('\n')
-  const buttons = [[{ text: 'Открыть модель', url: modelUrl }]]
+  const buttons = modelUrl ? [[{ text: 'Открыть модель', url: modelUrl }]] : []
   if (publicUrl) buttons.push([{ text: 'Публичная ссылка', url: publicUrl }])
   return { html, modelUrl, publicUrl, replyMarkup: { inline_keyboard: buttons } }
 }
@@ -282,7 +313,7 @@ export async function notifyNewComment({ model, comment, owner, visitorLabel, ap
       if (process.env.NOTIFY_WEBHOOK_SECRET) {
         headers['x-jewelcast-secret'] = process.env.NOTIFY_WEBHOOK_SECRET
       }
-      await fetch(webhookUrl, {
+      const response = await fetch(webhookUrl, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -301,6 +332,7 @@ export async function notifyNewComment({ model, comment, owner, visitorLabel, ap
         }),
         signal: AbortSignal.timeout(10_000),
       })
+      if (!response.ok) throw new Error(`webhook_http_${response.status}`)
       delivered.push('webhook')
     } catch (error) {
       console.error('Notification webhook failed:', error.message)

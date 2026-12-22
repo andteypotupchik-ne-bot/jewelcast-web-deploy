@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import { api, formatBytes } from '../api'
 import Logo from '../components/ui/Logo'
@@ -33,6 +33,22 @@ const ACTION_LABELS = {
   'model.preview': 'Предпросмотр модели администратором',
 }
 
+const TARGET_TYPE_LABELS = {
+  user: 'Пользователь',
+  model: 'Модель',
+}
+
+const AUDIT_META_LABELS = {
+  email: 'Email',
+  blocked: 'Заблокирован',
+  reason: 'Причина',
+  revokedSessions: 'Завершено сессий',
+  ownerId: 'ID владельца',
+  deleted: 'Модель удалена',
+  tokenExpiresAt: 'Срок действия токена',
+  size: 'Размер файлов',
+}
+
 function num(value) {
   return Number(value || 0).toLocaleString('ru-RU')
 }
@@ -58,6 +74,78 @@ function shortDate(value) {
   if (!value) return ''
   const [, month, day] = String(value).split('-')
   return `${day}.${month}`
+}
+
+function describeError(error, fallback) {
+  const message = typeof error?.message === 'string' ? error.message.trim() : ''
+  if (!error?.status && (error?.name === 'TypeError' || /failed to fetch|networkerror|network request failed|load failed/i.test(message))) {
+    return 'Нет связи с сервером. Проверьте подключение и попробуйте ещё раз.'
+  }
+  return message || fallback
+}
+
+function resolveAccessIssue(error) {
+  const code = error?.data?.error || ''
+  if (code === 'two_factor_setup_required' || code === 'two_factor_required' || code === 'admin_required' || code === 'unauthorized') {
+    return code
+  }
+  if (!code && Number(error?.status) === 401) return 'unauthorized'
+  return ''
+}
+
+function formatAuditMeta(meta) {
+  if (!meta || typeof meta !== 'object') return []
+  return Object.entries(meta)
+    .filter(([, value]) => value !== null && value !== undefined && value !== '')
+    .map(([key, value]) => {
+      let display
+      if (key === 'size') display = formatBytes(Number(value) || 0)
+      else if (key === 'tokenExpiresAt') display = formatWhen(value)
+      else if (typeof value === 'boolean') display = value ? 'да' : 'нет'
+      else if (typeof value === 'object') display = JSON.stringify(value)
+      else display = String(value)
+      return { key, label: AUDIT_META_LABELS[key] || key, display }
+    })
+}
+
+function dbStatusLabel(value) {
+  if (value === 'ok') return 'работает'
+  if (value === 'degraded') return 'недоступна'
+  if (value === 'local') return 'локально'
+  return ''
+}
+
+function useElementWidth(fallback = 600) {
+  const ref = useRef(null)
+  const [width, setWidth] = useState(0)
+
+  useEffect(() => {
+    const element = ref.current
+    if (!element) return undefined
+    const measure = () => {
+      const next = Math.round(element.getBoundingClientRect().width)
+      if (next > 0) setWidth((current) => (current === next ? current : next))
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure)
+      return () => window.removeEventListener('resize', measure)
+    }
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
+  return [ref, width > 0 ? width : fallback]
+}
+
+function CloseIcon(props) {
+  return (
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true" focusable="false" {...props}>
+      <path d="M6 6l12 12" />
+      <path d="M18 6 6 18" />
+    </svg>
+  )
 }
 
 function Card({ title, subtitle, action, children, className = '' }) {
@@ -105,9 +193,9 @@ function Badge({ tone = 'muted', children }) {
 }
 
 function LineChart({ series, lines, title }) {
-  const width = 640
+  const [containerRef, measuredWidth] = useElementWidth(600)
+  const width = Math.max(280, Math.round(measuredWidth))
   const height = 210
-  const pad = { left: 42, right: 14, top: 16, bottom: 28 }
   const maxValue = useMemo(() => {
     let max = 0
     for (const row of series || []) {
@@ -116,21 +204,35 @@ function LineChart({ series, lines, title }) {
     return max
   }, [series, lines])
 
-  if (!series?.length) return null
-  const innerW = width - pad.left - pad.right
+  const ticks = [0, 0.5, 1]
+  const tickLabels = useMemo(() => ticks.map((ratio) => num(Math.round(maxValue * ratio))), [maxValue])
+  const padLeft = useMemo(() => {
+    const longest = Math.max(...tickLabels.map((label) => label.length), 1)
+    return Math.min(84, Math.max(38, Math.round(longest * 6.4 + 14)))
+  }, [tickLabels])
+
+  const xLabelIndexes = useMemo(() => {
+    const length = series?.length || 0
+    if (!length) return []
+    return [...new Set([0, Math.floor((length - 1) / 2), length - 1])]
+  }, [series])
+
+  if (!series?.length) return <div ref={containerRef} />
+
+  const pad = { left: padLeft, right: 14, top: 16, bottom: 28 }
+  const innerW = Math.max(10, width - pad.left - pad.right)
   const innerH = height - pad.top - pad.bottom
   const xAt = (index) => pad.left + (series.length <= 1 ? innerW / 2 : (index / (series.length - 1)) * innerW)
   const yAt = (value) => pad.top + innerH - (maxValue > 0 ? (value / maxValue) * innerH : 0)
-  const ticks = [0, 0.5, 1]
 
   return (
-    <div>
+    <div ref={containerRef}>
       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
         <div className="text-xs font-semibold text-white">{title}</div>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted">
           {lines.map((line) => (
             <span key={line.key} className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: line.color }} />
+              <span className={`w-2.5 h-2.5 rounded-sm inline-block ${line.swatchClass}`} />
               {line.label}
             </span>
           ))}
@@ -141,30 +243,45 @@ function LineChart({ series, lines, title }) {
           За выбранный период активности пока нет
         </div>
       ) : (
-        <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-auto" role="img" aria-label={title}>
-          {ticks.map((ratio) => {
+        <svg viewBox={`0 0 ${width} ${height}`} className="block w-full h-auto" role="img" aria-label={title}>
+          {ticks.map((ratio, index) => {
             const y = pad.top + innerH * (1 - ratio)
             return (
               <g key={ratio}>
-                <line x1={pad.left} x2={width - pad.right} y1={y} y2={y} stroke="rgba(192,197,206,0.14)" strokeDasharray={ratio === 0 ? '0' : '4 5'} />
-                <text x={pad.left - 8} y={y + 4} textAnchor="end" fill="#878b95" fontSize="10">
-                  {num(Math.round(maxValue * ratio))}
+                <line x1={pad.left} x2={width - pad.right} y1={y} y2={y} className="stroke-border" strokeDasharray={ratio === 0 ? undefined : '4 5'} />
+                <text x={pad.left - 8} y={y + 4} textAnchor="end" className="fill-muted" fontSize="11">
+                  {tickLabels[index]}
                 </text>
               </g>
             )
           })}
-          {[0, Math.floor((series.length - 1) / 2), series.length - 1].map((index) => (
-            <text key={index} x={xAt(index)} y={height - 8} textAnchor={index === 0 ? 'start' : index === series.length - 1 ? 'end' : 'middle'} fill="#878b95" fontSize="10">
+          {xLabelIndexes.map((index) => (
+            <text
+              key={`x-${index}`}
+              x={xAt(index)}
+              y={height - 8}
+              textAnchor={index === 0 ? 'start' : index === series.length - 1 ? 'end' : 'middle'}
+              className="fill-muted"
+              fontSize="11"
+            >
               {shortDate(series[index].date)}
             </text>
           ))}
           {lines.map((line) => {
             const points = series.map((row, index) => `${xAt(index)},${yAt(Number(row[line.key]) || 0)}`).join(' ')
             return (
-              <g key={line.key}>
-                <polyline fill="none" stroke={line.color} strokeWidth="2.2" strokeLinejoin="round" strokeLinecap="round" points={points} />
+              <g key={line.key} className={line.strokeClass}>
+                <polyline fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinejoin="round" strokeLinecap="round" points={points} />
                 {series.length <= 31 && series.map((row, index) => (
-                  <circle key={row.date} cx={xAt(index)} cy={yAt(Number(row[line.key]) || 0)} r={series.length <= 10 ? 3 : 1.8} fill="#151518" stroke={line.color} strokeWidth="1.8">
+                  <circle
+                    key={`${line.key}-${row.date}-${index}`}
+                    cx={xAt(index)}
+                    cy={yAt(Number(row[line.key]) || 0)}
+                    r={series.length <= 10 ? 3 : 1.8}
+                    className="fill-panel"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                  >
                     <title>{`${row.date}: ${line.label} — ${num(row[line.key])}`}</title>
                   </circle>
                 ))}
@@ -182,8 +299,8 @@ function BarList({ items, labelKey, valueKey, emptyText, formatter = num }) {
   const max = Math.max(...items.map((item) => Number(item[valueKey]) || 0), 1)
   return (
     <div className="space-y-2.5">
-      {items.map((item) => (
-        <div key={String(item[labelKey])}>
+      {items.map((item, index) => (
+        <div key={`${String(item[labelKey])}-${index}`}>
           <div className="flex items-center justify-between gap-2 text-[11px]">
             <span className="text-text/90 truncate">{item[labelKey]}</span>
             <span className="text-muted tabular-nums shrink-0">{formatter(item[valueKey])}</span>
@@ -200,13 +317,14 @@ function BarList({ items, labelKey, valueKey, emptyText, formatter = num }) {
 function Pagination({ page, pages, total, onChange, disabled = false }) {
   if (!pages || pages <= 1) return <div className="text-[11px] text-muted">Всего: {num(total)}</div>
   return (
-    <div className="flex items-center justify-between gap-3 text-[11px] text-muted">
+    <div className="flex items-center justify-between gap-3 text-[11px] text-muted" role="group" aria-label="Постраничная навигация">
       <span>Всего: {num(total)} · стр. {page} из {pages}</span>
       <div className="flex items-center gap-2">
         <button
           type="button"
           onClick={() => onChange(Math.max(1, page - 1))}
           disabled={disabled || page <= 1}
+          aria-label="Предыдущая страница"
           className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40"
         >
           Назад
@@ -215,6 +333,7 @@ function Pagination({ page, pages, total, onChange, disabled = false }) {
           type="button"
           onClick={() => onChange(Math.min(pages, page + 1))}
           disabled={disabled || page >= pages}
+          aria-label="Следующая страница"
           className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-40"
         >
           Далее
@@ -226,16 +345,16 @@ function Pagination({ page, pages, total, onChange, disabled = false }) {
 
 function SystemStatus({ system }) {
   if (!system) return null
-  const storageLabel = system.storage === 'postgres' ? 'PostgreSQL' : system.storage === 'local' ? 'Локальный JSON' : 'Недоступна'
-  const filesLabel = system.files === 's3' ? 'S3 / R2' : system.files === 'postgres' ? 'Postgres' : 'Локально'
+  const storageLabel = system.storage === 'postgres' ? 'PostgreSQL' : system.storage === 'local' ? 'Локальное хранилище' : 'Недоступна'
+  const filesLabel = system.files === 's3' ? 'Облачное хранилище' : system.files === 'postgres' ? 'База данных' : 'Локальное хранилище'
   return (
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
       <div className="rounded-xl border border-border bg-bg/40 px-3.5 py-3">
         <div className="text-[10px] uppercase tracking-wider text-muted">База данных</div>
-        <div className="mt-1.5 flex items-center gap-2 text-xs text-silver font-semibold">
+        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-silver font-semibold">
           <StatusDot ok={system.db === 'ok' || system.storage === 'local'} />
           {storageLabel}
-          <span className="text-[10px] text-muted font-normal">{system.db}</span>
+          <span className="text-[10px] text-muted font-normal">{dbStatusLabel(system.db)}</span>
         </div>
       </div>
       <div className="rounded-xl border border-border bg-bg/40 px-3.5 py-3">
@@ -260,11 +379,83 @@ function SystemStatus({ system }) {
 }
 
 function StatusDot({ ok }) {
-  return <span className={`w-2 h-2 rounded-full shrink-0 ${ok ? 'bg-emerald-400' : 'bg-danger'}`} />
+  return <span aria-hidden="true" className={`w-2 h-2 rounded-full shrink-0 ${ok ? 'bg-emerald-400' : 'bg-danger'}`} />
+}
+
+function Toast({ toast, onClose }) {
+  if (!toast) return null
+  const isError = toast.tone === 'error'
+  const isSuccess = toast.tone === 'success'
+  return (
+    <div
+      className="pointer-events-none fixed inset-x-0 bottom-0 z-[80] flex justify-center px-4"
+      style={{ paddingBottom: 'max(1rem, env(safe-area-inset-bottom, 0px))' }}
+    >
+      <div
+        role={isError ? 'alert' : 'status'}
+        aria-live={isError ? 'assertive' : 'polite'}
+        className={`pointer-events-auto flex w-full max-w-xl items-start gap-3 rounded-xl border bg-panel px-3.5 py-3 shadow-2xl ${
+          isError
+            ? 'border-danger/50 text-danger'
+            : isSuccess
+              ? 'border-emerald-400/40 text-emerald-300'
+              : 'border-silver/40 text-silver'
+        }`}
+      >
+        <div className="min-w-0 flex-1 space-y-1.5 text-xs leading-relaxed">
+          <div>{toast.message}</div>
+          {toast.link && (
+            <a
+              href={toast.link.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-11 desktop:min-h-8 items-center break-all text-silver underline underline-offset-2 hover:text-white"
+            >
+              {toast.link.label}
+            </a>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Закрыть уведомление"
+          className="-m-1 inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-panelLight hover:text-white desktop:min-h-8 desktop:min-w-8"
+        >
+          <CloseIcon />
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function AccessScreen({ title, description, children }) {
+  return (
+    <div className="brand-bg min-h-screen bg-bg text-text relative flex flex-col">
+      <header className="safe-top relative z-30 border-b border-border bg-bg/90 backdrop-blur">
+        <div className="max-w-6xl mx-auto px-4 md:px-6 py-3 flex items-center justify-between gap-3">
+          <Link to="/library" className="min-h-11 desktop:min-h-6 inline-flex items-center rounded-lg text-xs text-muted hover:text-silver transition-colors">
+            ← Кабинет
+          </Link>
+          <Logo compact />
+        </div>
+      </header>
+      <main className="flex-1 flex items-center justify-center px-4 py-10">
+        <div role="alert" className="max-w-md w-full bg-panel border border-border rounded-2xl p-5 desktop:p-6 text-center space-y-4">
+          <div className="w-12 h-12 mx-auto rounded-full bg-panelLight border border-border text-silver flex items-center justify-center">
+            <ShieldIcon className="w-5 h-5" />
+          </div>
+          <h1 className="text-lg font-bold text-white">{title}</h1>
+          <div className="text-sm text-muted leading-relaxed space-y-2 text-left">{description}</div>
+          <div className="flex flex-col gap-2 pt-1">{children}</div>
+        </div>
+      </main>
+    </div>
+  )
 }
 
 export default function Admin() {
-  const { user } = useAuth()
+  const { user, logout } = useAuth()
+  const navigate = useNavigate()
   const [tab, setTab] = useState('overview')
   const [days, setDays] = useState(7)
   const [overview, setOverview] = useState(null)
@@ -276,7 +467,9 @@ export default function Admin() {
   const [auditData, setAuditData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
+  const [analyticsError, setAnalyticsError] = useState('')
+  const [toast, setToast] = useState(null)
+  const [accessIssue, setAccessIssue] = useState('')
 
   const [usersQueryInput, setUsersQueryInput] = useState('')
   const [usersQuery, setUsersQuery] = useState('')
@@ -288,60 +481,134 @@ export default function Admin() {
   const [auditPage, setAuditPage] = useState(1)
   const [busy, setBusy] = useState('')
   const [confirmDialog, setConfirmDialog] = useState(null)
+  const requestSeqRef = useRef(0)
 
   const askConfirm = (options) => setConfirmDialog({ tone: 'danger', ...options })
 
-  const loadCurrent = useCallback(async () => {
+  const switchTab = (nextTab) => {
+    requestSeqRef.current += 1
+    setTab(nextTab)
+    setError('')
+    setAnalyticsError('')
+  }
+
+  const handleTabKeyDown = (event, index) => {
+    let nextIndex = -1
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % TABS.length
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + TABS.length) % TABS.length
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = TABS.length - 1
+    else return
+    event.preventDefault()
+    const nextTab = TABS[nextIndex].id
+    switchTab(nextTab)
+    const container = event.currentTarget.parentElement
+    requestAnimationFrame(() => {
+      container?.querySelector(`#admin-tab-${nextTab}`)?.focus()
+    })
+  }
+
+  const loadCurrent = useCallback(async (options = {}) => {
+    const seq = ++requestSeqRef.current
+    const activeTab = tab
+    const activeDays = options.days ?? days
     setLoading(true)
     setError('')
+    if (activeTab === 'analytics') setAnalyticsError('')
     try {
-      if (tab === 'overview') {
-        setOverview(await api.adminOverview())
-      } else if (tab === 'analytics') {
-        setAnalytics(await api.adminAnalytics(days))
-      } else if (tab === 'users') {
-        setUsersData(await api.adminUsers({ page: usersPage, limit: 25, q: usersQuery }))
-      } else if (tab === 'admins') {
-        setAdminsData(await api.adminAdmins())
-      } else if (tab === 'models') {
-        setModelsData(await api.adminModels({ page: modelsPage, limit: 25, q: modelsQuery, includeDeleted }))
-      } else if (tab === 'audit') {
-        setAuditData(await api.adminAudit({ page: auditPage, limit: 30 }))
-      }
+      let data = null
+      if (activeTab === 'overview') data = await api.adminOverview()
+      else if (activeTab === 'analytics') data = await api.adminAnalytics(activeDays)
+      else if (activeTab === 'users') data = await api.adminUsers({ page: usersPage, limit: 25, q: usersQuery })
+      else if (activeTab === 'admins') data = await api.adminAdmins()
+      else if (activeTab === 'models') data = await api.adminModels({ page: modelsPage, limit: 25, q: modelsQuery, includeDeleted })
+      else if (activeTab === 'audit') data = await api.adminAudit({ page: auditPage, limit: 30 })
+      if (seq !== requestSeqRef.current) return false
+      if (activeTab === 'overview') setOverview(data)
+      else if (activeTab === 'analytics') setAnalytics(data)
+      else if (activeTab === 'users') setUsersData(data)
+      else if (activeTab === 'admins') setAdminsData(data)
+      else if (activeTab === 'models') setModelsData(data)
+      else if (activeTab === 'audit') setAuditData(data)
+      return true
     } catch (err) {
-      setError(err?.message || 'Не удалось загрузить данные админки')
+      if (seq !== requestSeqRef.current) return false
+      const issue = resolveAccessIssue(err)
+      if (issue) {
+        setAccessIssue(issue)
+        return false
+      }
+      const message = describeError(err, 'Не удалось загрузить данные админки')
+      if (activeTab === 'analytics') setAnalyticsError(message)
+      else setError(message)
+      return false
     } finally {
-      setLoading(false)
+      if (seq === requestSeqRef.current) setLoading(false)
     }
   }, [tab, days, usersPage, usersQuery, modelsPage, modelsQuery, includeDeleted, auditPage])
+
+  const loadCurrentRef = useRef(loadCurrent)
+  loadCurrentRef.current = loadCurrent
+
+  useEffect(() => () => {
+    requestSeqRef.current += 1
+  }, [])
 
   useEffect(() => {
     loadCurrent()
   }, [loadCurrent])
 
   useEffect(() => {
-    if (tab !== 'overview' && tab !== 'analytics') return undefined
+    if (accessIssue || (tab !== 'overview' && tab !== 'analytics')) return undefined
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') loadCurrent()
     }, 30000)
     return () => clearInterval(timer)
-  }, [tab, loadCurrent])
+  }, [tab, loadCurrent, accessIssue])
 
   const refreshAll = async () => {
-    setNotice('')
-    await loadCurrent()
+    setToast(null)
+    setError('')
+    await loadCurrentRef.current()
+  }
+
+  const selectAnalyticsPeriod = (value) => {
+    setAnalyticsError('')
+    if (value === days) {
+      loadCurrent()
+      return
+    }
+    requestSeqRef.current += 1
+    setAnalytics(null)
+    setDays(value)
+  }
+
+  const handleReauth = async () => {
+    try {
+      await logout()
+    } catch {
+      // ignore
+    }
+    navigate('/')
   }
 
   const runAction = async (key, action, successMessage) => {
     setBusy(key)
     setError('')
-    setNotice('')
+    setToast(null)
     try {
       await action()
-      setNotice(successMessage)
-      await loadCurrent()
+      setToast({ tone: 'success', message: successMessage })
+      await loadCurrentRef.current()
+      return true
     } catch (err) {
-      setError(err?.message || 'Действие не выполнено')
+      const issue = resolveAccessIssue(err)
+      if (issue) {
+        setAccessIssue(issue)
+        return false
+      }
+      setToast({ tone: 'error', message: describeError(err, 'Действие не выполнено') })
+      return false
     } finally {
       setBusy('')
     }
@@ -363,21 +630,51 @@ export default function Admin() {
     const key = `preview:${model.id}`
     setBusy(key)
     setError('')
-    setNotice('')
-    let tab = null
+    setToast(null)
+    let popup = null
     try {
-      tab = window.open('about:blank', '_blank')
+      popup = window.open('', '_blank')
     } catch {
-      tab = null
+      popup = null
+    }
+    if (popup) {
+      try {
+        popup.opener = null
+      } catch {
+        // ignore
+      }
     }
     try {
       const data = await api.adminPreviewModel(model.id)
-      const target = new URL(data.url, window.location.origin).href
-      if (tab) tab.location.href = target
-      else window.location.hash = data.url.replace(/^\/?#/, '#')
+      const rawUrl = typeof data?.url === 'string' ? data.url : ''
+      if (!/^\/#\/v\/pv_[A-Za-z0-9_-]+$/.test(rawUrl)) {
+        throw new Error('Сервер вернул некорректную ссылку предпросмотра')
+      }
+      const target = new URL(rawUrl, window.location.origin)
+      if (target.origin !== window.location.origin || target.pathname !== '/' || !target.hash.startsWith('#/v/pv_')) {
+        throw new Error('Ссылка предпросмотра должна вести на этот же сайт')
+      }
+      if (popup && !popup.closed) {
+        popup.location.href = target.href
+      } else {
+        setToast({
+          tone: 'info',
+          message: 'Браузер заблокировал новую вкладку. Предпросмотр готов — откройте его по ссылке:',
+          link: { href: target.href, label: `Открыть «${model.name || 'модель'}» в новой вкладке` },
+        })
+      }
     } catch (err) {
-      if (tab) tab.close()
-      setError(err?.message || 'Не удалось открыть модель')
+      try {
+        popup?.close()
+      } catch {
+        // ignore
+      }
+      const issue = resolveAccessIssue(err)
+      if (issue) {
+        setAccessIssue(issue)
+      } else {
+        setToast({ tone: 'error', message: describeError(err, 'Не удалось открыть модель') })
+      }
     } finally {
       setBusy('')
     }
@@ -386,7 +683,7 @@ export default function Admin() {
   const addAdminByEmail = (email, source = 'tab') => {
     const clean = String(email || '').trim().toLowerCase()
     if (!clean) {
-      setError('Укажите email пользователя')
+      setToast({ tone: 'error', message: 'Укажите email пользователя' })
       return
     }
     askConfirm({
@@ -394,59 +691,168 @@ export default function Admin() {
       message: `Пользователь ${clean} получит доступ к админ-панели, пользователям, моделям и журналу действий.`,
       confirmLabel: 'Назначить',
       tone: 'silver',
-      onConfirm: () => {
-        runAction(
+      onConfirm: async () => {
+        const ok = await runAction(
           `${source}:add:${clean}`,
           () => api.adminAddAdmin(clean),
           `Пользователь ${clean} назначен администратором`,
-        ).then(() => {
-          if (source === 'tab') setAdminEmailInput('')
-        })
+        )
+        if (ok && source === 'tab') setAdminEmailInput('')
       },
     })
   }
 
   const activityLines = useMemo(() => ([
-    { key: 'views', label: 'Просмотры', color: '#C0C5CE' },
-    { key: 'downloads', label: 'Скачивания', color: '#E2C275' },
-    { key: 'comments', label: 'Правки', color: '#ff6b5f' },
+    { key: 'views', label: 'Просмотры', strokeClass: 'text-silver', swatchClass: 'bg-silver' },
+    { key: 'downloads', label: 'Скачивания', strokeClass: 'text-amber-300', swatchClass: 'bg-amber-300' },
+    { key: 'comments', label: 'Правки', strokeClass: 'text-danger', swatchClass: 'bg-danger' },
   ]), [])
 
   const growthLines = useMemo(() => ([
-    { key: 'users', label: 'Новые пользователи', color: '#8DD7A3' },
-    { key: 'models', label: 'Новые модели', color: '#7CC4E8' },
+    { key: 'users', label: 'Новые пользователи', strokeClass: 'text-emerald-400', swatchClass: 'bg-emerald-400' },
+    { key: 'models', label: 'Новые модели', strokeClass: 'text-sky-400', swatchClass: 'bg-sky-400' },
   ]), [])
+
+  const ownerAdminEmails = useMemo(
+    () => (adminsData?.admins || []).filter((item) => item.isOwner).map((item) => item.email).filter(Boolean),
+    [adminsData],
+  )
+
+  if (accessIssue) {
+    if (accessIssue === 'two_factor_setup_required') {
+      return (
+        <AccessScreen
+          title="Включите двухфакторную аутентификацию"
+          description={
+            <>
+              <p>Для доступа к админ-панели включите двухфакторную аутентификацию (2FA) в профиле.</p>
+              <p>Откройте кабинет, нажмите на аватар и выберите «Профиль» → «Безопасность». Подойдёт код на email или приложение-аутентификатор (TOTP).</p>
+              <p>После включения войдите заново с кодом 2FA.</p>
+            </>
+          }
+        >
+          <Link
+            to="/library"
+            className="inline-flex h-11 px-4 items-center justify-center rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+          >
+            Открыть кабинет и профиль
+          </Link>
+          <button
+            type="button"
+            onClick={handleReauth}
+            className="inline-flex h-11 px-4 items-center justify-center rounded-lg border border-border text-sm text-silver hover:border-silver/50 transition"
+          >
+            Войти заново
+          </button>
+        </AccessScreen>
+      )
+    }
+    if (accessIssue === 'two_factor_required') {
+      return (
+        <AccessScreen
+          title="Подтвердите вход кодом 2FA"
+          description={
+            <>
+              <p>Для доступа к админ-панели нужна сессия, подтверждённая двухфакторной аутентификацией.</p>
+              <p>Войдите заново: после пароля введите 6-значный код из письма или приложения-аутентификатора (TOTP) либо один из резервных кодов.</p>
+            </>
+          }
+        >
+          <button
+            type="button"
+            onClick={handleReauth}
+            className="inline-flex h-11 px-4 items-center justify-center rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+          >
+            Войти заново
+          </button>
+          <Link
+            to="/library"
+            className="inline-flex h-11 px-4 items-center justify-center rounded-lg border border-border text-sm text-silver hover:border-silver/50 transition"
+          >
+            Открыть кабинет
+          </Link>
+        </AccessScreen>
+      )
+    }
+    if (accessIssue === 'admin_required') {
+      return (
+        <AccessScreen
+          title="Нет доступа к админ-панели"
+          description={
+            <>
+              <p>У аккаунта{user?.email ? ` ${user.email}` : ''} нет прав администратора.</p>
+              <p>Права выдаёт владелец сервиса или другой администратор. Если роль только что назначили, войдите заново.</p>
+            </>
+          }
+        >
+          <button
+            type="button"
+            onClick={handleReauth}
+            className="inline-flex h-11 px-4 items-center justify-center rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+          >
+            Войти заново
+          </button>
+          <Link
+            to="/library"
+            className="inline-flex h-11 px-4 items-center justify-center rounded-lg border border-border text-sm text-silver hover:border-silver/50 transition"
+          >
+            Открыть кабинет
+          </Link>
+        </AccessScreen>
+      )
+    }
+    return (
+      <AccessScreen
+        title="Нужно войти заново"
+        description={
+          <>
+            <p>Сессия истекла или вход не выполнен.</p>
+            <p>Войдите в аккаунт администратора. Если включена 2FA, после пароля понадобится 6-значный код из письма или приложения-аутентификатора (TOTP) либо резервный код.</p>
+          </>
+        }
+      >
+        <button
+          type="button"
+          onClick={handleReauth}
+          className="inline-flex h-11 px-4 items-center justify-center rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+        >
+          Войти заново
+        </button>
+        <Link
+          to="/library"
+          className="inline-flex h-11 px-4 items-center justify-center rounded-lg border border-border text-sm text-silver hover:border-silver/50 transition"
+        >
+          Открыть кабинет
+        </Link>
+      </AccessScreen>
+    )
+  }
 
   if (user && !user.twoFactorEnabled) {
     return (
-      <div className="brand-bg min-h-screen bg-bg text-text relative flex flex-col">
-        <header className="safe-top relative z-30 border-b border-border bg-bg/90 backdrop-blur">
-          <div className="max-w-6xl mx-auto px-4 md:px-6 py-3 flex items-center justify-between gap-3">
-            <Link to="/library" className="min-h-11 desktop:min-h-6 inline-flex items-center rounded-lg text-xs text-muted hover:text-silver transition-colors">
-              ← Кабинет
-            </Link>
-            <Logo compact />
-          </div>
-        </header>
-        <main className="flex-1 flex items-center justify-center px-4 py-10">
-          <div className="max-w-md w-full bg-panel border border-border rounded-2xl p-5 desktop:p-6 text-center space-y-3">
-            <div className="w-12 h-12 mx-auto rounded-full bg-panelLight border border-border text-silver flex items-center justify-center">
-              <ShieldIcon className="w-5 h-5" />
-            </div>
-            <h1 className="text-lg font-bold text-white">Нужна двухфакторная аутентификация</h1>
-            <p className="text-sm text-muted leading-relaxed">
-              Для доступа к админ-панели включите 2FA в профиле: откройте кабинет, нажмите на профиль
-              и перейдите в раздел «Безопасность». Понадобится приложение-аутентификатор (TOTP).
-            </p>
-            <Link
-              to="/library"
-              className="inline-flex h-11 px-4 items-center justify-center rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
-            >
-              Открыть кабинет и профиль
-            </Link>
-          </div>
-        </main>
-      </div>
+      <AccessScreen
+        title="Нужна двухфакторная аутентификация"
+        description={
+          <>
+            <p>Для доступа к админ-панели включите двухфакторную аутентификацию в профиле: доступен код на email или приложение-аутентификатор (TOTP).</p>
+            <p>Откройте кабинет, нажмите на аватар, выберите «Профиль» → «Безопасность» и включите 2FA, затем войдите заново.</p>
+          </>
+        }
+      >
+        <Link
+          to="/library"
+          className="inline-flex h-11 px-4 items-center justify-center rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+        >
+          Открыть кабинет и профиль
+        </Link>
+        <button
+          type="button"
+          onClick={handleReauth}
+          className="inline-flex h-11 px-4 items-center justify-center rounded-lg border border-border text-sm text-silver hover:border-silver/50 transition"
+        >
+          Войти заново
+        </button>
+      </AccessScreen>
     )
   }
 
@@ -472,9 +878,10 @@ export default function Admin() {
               type="button"
               onClick={refreshAll}
               disabled={loading}
+              aria-busy={loading || undefined}
               className="h-11 desktop:h-9 px-3.5 rounded-lg border border-border text-xs text-silver hover:border-silver/50 transition disabled:opacity-50 inline-flex items-center gap-2"
             >
-              {loading && <Spinner className="w-3.5 h-3.5" />}
+              {loading && <Spinner className="w-3.5 h-3.5" label="" />}
               Обновить
             </button>
           </div>
@@ -483,7 +890,7 @@ export default function Admin() {
           <div className="desktop:hidden relative">
             <select
               value={tab}
-              onChange={(event) => { setTab(event.target.value); setNotice(''); setError('') }}
+              onChange={(event) => switchTab(event.target.value)}
               aria-label="Раздел админ-панели"
               className="w-full h-11 pl-3.5 pr-10 bg-panel border border-border rounded-lg text-base text-silver outline-none focus:border-silver/60 appearance-none"
             >
@@ -493,12 +900,18 @@ export default function Admin() {
             </select>
             <ChevronDownIcon className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
           </div>
-          <div className="hidden desktop:flex flex-wrap gap-1.5">
-            {TABS.map((item) => (
+          <div className="hidden desktop:flex flex-wrap gap-1.5" role="tablist" aria-label="Разделы админ-панели">
+            {TABS.map((item, index) => (
               <button
                 key={item.id}
+                id={`admin-tab-${item.id}`}
                 type="button"
-                onClick={() => { setTab(item.id); setNotice(''); setError('') }}
+                role="tab"
+                aria-selected={tab === item.id}
+                aria-controls={`admin-panel-${item.id}`}
+                tabIndex={tab === item.id ? 0 : -1}
+                onClick={() => switchTab(item.id)}
+                onKeyDown={(event) => handleTabKeyDown(event, index)}
                 className={`min-h-11 desktop:min-h-0 desktop:h-8 px-3.5 desktop:px-3 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
                   tab === item.id ? 'bg-silver text-bg' : 'text-muted hover:text-silver hover:bg-panelLight/70'
                 }`}
@@ -510,17 +923,29 @@ export default function Admin() {
         </div>
       </header>
 
-      <main className="relative max-w-6xl mx-auto px-4 md:px-6 py-5 md:py-8 space-y-4">
+      <main
+        id={`admin-panel-${tab}`}
+        role="tabpanel"
+        aria-labelledby={`admin-tab-${tab}`}
+        className="relative max-w-6xl mx-auto px-4 md:px-6 py-5 md:py-8 space-y-4"
+      >
         {error && (
-          <div className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-xl px-3.5 py-2.5 leading-relaxed">{error}</div>
-        )}
-        {notice && (
-          <div className="text-xs text-emerald-300 bg-emerald-400/10 border border-emerald-400/25 rounded-xl px-3.5 py-2.5 leading-relaxed">{notice}</div>
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-3 text-xs text-danger bg-danger/10 border border-danger/30 rounded-xl px-3.5 py-2.5 leading-relaxed">
+            <span className="min-w-0 flex-1">{error}</span>
+            <button
+              type="button"
+              onClick={() => loadCurrent()}
+              disabled={loading}
+              className="h-11 desktop:h-8 px-3 rounded-lg border border-danger/40 text-danger hover:bg-danger/10 transition disabled:opacity-40 shrink-0"
+            >
+              Повторить
+            </button>
+          </div>
         )}
 
-        {loading && !overview && !analytics && !usersData && !adminsData && !modelsData && !auditData && (
-          <div className="flex items-center justify-center py-20 text-silver">
-            <Spinner className="w-6 h-6" />
+        {loading && tab === 'overview' && !overview && !error && (
+          <div className="flex items-center justify-center py-20 text-silver" role="status" aria-label="Загрузка данных">
+            <Spinner className="w-6 h-6" label="" />
           </div>
         )}
 
@@ -530,7 +955,7 @@ export default function Admin() {
             <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
               <Stat label="Пользователи" value={num(overview.users.total)} hint={`+${num(overview.users.new7d)} за 7 дней · ${num(overview.users.admins)} админ.`} />
               <Stat label="Модели" value={num(overview.models.active)} hint={`${num(overview.models.deleted)} удалено · ${num(overview.models.portfolioVisible)} в портфолио`} />
-              <Stat label="Хранилище" value={formatBytes(overview.models.storageBytes || 0)} hint={`STL и детали активных моделей`} />
+              <Stat label="Хранилище" value={formatBytes(overview.models.storageBytes || 0)} hint="STL и детали активных моделей" />
               <Stat label="Активные ссылки" value={num(overview.models.publicLinks)} hint={`${num(overview.models.passwordLinks)} с паролем`} accent />
               <Stat label="Просмотры" value={num(overview.engagement.views)} hint={`${num(overview.engagement.visitors)} гостей`} />
               <Stat label="Скачивания" value={num(overview.engagement.downloads)} hint="STL и техкарты" />
@@ -589,14 +1014,15 @@ export default function Admin() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h1 className="brand-metal-text text-xl font-bold tracking-tight">Аналитика сервиса</h1>
-                <p className="text-[11px] text-muted mt-1">Активность по дням (UTC), топ моделей и дизайнеров, устройства и источники гостей.</p>
+                <p className="text-[11px] text-muted mt-1">Активность по дням, топ моделей и дизайнеров, устройства и источники переходов гостей.</p>
               </div>
               <div className="flex gap-1.5">
                 {PERIODS.map((period) => (
                   <button
                     key={period.value}
                     type="button"
-                    onClick={() => { setDays(period.value); setAnalytics(null) }}
+                    onClick={() => selectAnalyticsPeriod(period.value)}
+                    aria-pressed={days === period.value}
                     className={`min-h-11 desktop:min-h-0 desktop:h-9 px-3.5 rounded-lg text-xs font-semibold border transition-colors ${
                       days === period.value
                         ? 'bg-silver text-bg border-silver'
@@ -609,8 +1035,27 @@ export default function Admin() {
               </div>
             </div>
 
+            {analyticsError && (
+              <div role="alert" className="flex flex-wrap items-center justify-between gap-3 text-xs text-danger bg-danger/10 border border-danger/30 rounded-xl px-3.5 py-2.5 leading-relaxed">
+                <span className="min-w-0 flex-1">Не удалось загрузить аналитику: {analyticsError}</span>
+                <button
+                  type="button"
+                  onClick={() => loadCurrent()}
+                  disabled={loading}
+                  className="h-11 desktop:h-8 px-3 rounded-lg border border-danger/40 text-danger hover:bg-danger/10 transition disabled:opacity-40 shrink-0"
+                >
+                  {loading ? 'Загружаем…' : 'Повторить'}
+                </button>
+              </div>
+            )}
+
             {!analytics ? (
-              <div className="flex justify-center py-16 text-silver"><Spinner className="w-6 h-6" /></div>
+              analyticsError ? null : (
+                <div className="flex flex-col items-center justify-center gap-2 py-16 text-silver" role="status">
+                  <Spinner className="w-6 h-6" label="" />
+                  <span className="text-xs text-muted">Загружаем аналитику…</span>
+                </div>
+              )
             ) : (
               <>
                 <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5">
@@ -708,7 +1153,7 @@ export default function Admin() {
                       value={usersQueryInput}
                       onChange={(event) => setUsersQueryInput(event.target.value)}
                       placeholder="Email, имя или ID"
-                      aria-label="Поиск пользователей"
+                      aria-label="Поиск пользователей по email, имени или ID"
                       className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg pl-9 pr-3 text-base desktop:text-xs text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
                     />
                   </div>
@@ -719,7 +1164,7 @@ export default function Admin() {
               }
             >
               {!usersData ? (
-                <div className="flex justify-center py-10"><Spinner className="w-5 h-5 text-silver" /></div>
+                <div className="flex justify-center py-10" role="status" aria-label="Загрузка пользователей"><Spinner className="w-5 h-5 text-silver" label="" /></div>
               ) : usersData.users.length === 0 ? (
                 <div className="text-xs text-muted py-6 text-center">Пользователи не найдены.</div>
               ) : (
@@ -758,6 +1203,7 @@ export default function Admin() {
                               target="_blank"
                               rel="noreferrer"
                               title={`Открыть профиль ${item.email}`}
+                              aria-label={`Открыть профиль ${item.email || item.name || 'пользователя'} в новой вкладке`}
                               className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center"
                             >
                               Профиль
@@ -767,9 +1213,10 @@ export default function Admin() {
                                 type="button"
                                 disabled={Boolean(busy) || item.blocked}
                                 onClick={() => addAdminByEmail(item.email, 'user')}
+                                aria-label={`Назначить администратором ${item.email}`}
                                 className="h-11 desktop:h-9 px-3 rounded-lg border border-silver/40 bg-silver/10 text-xs desktop:text-[11px] text-silver hover:bg-silver/20 hover:border-silver/70 transition disabled:opacity-40"
                               >
-                                {busy === `user:add:${item.email}` ? <Spinner className="w-3.5 h-3.5" /> : 'Сделать админом'}
+                                {busy === `user:add:${item.email}` ? <Spinner className="w-3.5 h-3.5" label="" /> : 'Сделать админом'}
                               </button>
                             )}
                             <button
@@ -781,9 +1228,10 @@ export default function Admin() {
                                 confirmLabel: 'Завершить сессии',
                                 onConfirm: () => runAction(`revoke:${item.id}`, () => api.adminRevokeSessions(item.id), `Сессии пользователя ${item.email} завершены`),
                               })}
+                              aria-label={`Завершить сессии пользователя ${item.email}`}
                               className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40"
                             >
-                              {busy === `revoke:${item.id}` ? <Spinner className="w-3.5 h-3.5" /> : 'Завершить сессии'}
+                              {busy === `revoke:${item.id}` ? <Spinner className="w-3.5 h-3.5" label="" /> : 'Завершить сессии'}
                             </button>
                             <button
                               type="button"
@@ -804,13 +1252,14 @@ export default function Admin() {
                                   ),
                                 })
                               }}
+                              aria-label={item.blocked ? `Разблокировать ${item.email}` : `Заблокировать ${item.email}`}
                               className={`h-11 desktop:h-9 px-3 rounded-lg border text-xs desktop:text-[11px] transition disabled:opacity-40 ${
                                 item.blocked
                                   ? 'border-emerald-400/40 text-emerald-300 hover:bg-emerald-400/10'
                                   : 'border-danger/40 text-danger hover:bg-danger/10'
                               }`}
                             >
-                              {busy === `block:${item.id}` ? <Spinner className="w-3.5 h-3.5" /> : item.blocked ? 'Разблокировать' : 'Заблокировать'}
+                              {busy === `block:${item.id}` ? <Spinner className="w-3.5 h-3.5" label="" /> : item.blocked ? 'Разблокировать' : 'Заблокировать'}
                             </button>
                           </div>
                         </div>
@@ -841,7 +1290,7 @@ export default function Admin() {
                       value={modelsQueryInput}
                       onChange={(event) => setModelsQueryInput(event.target.value)}
                       placeholder="Название, файл, владелец"
-                      aria-label="Поиск моделей"
+                      aria-label="Поиск моделей по названию, файлу или владельцу"
                       className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg pl-9 pr-3 text-base desktop:text-xs text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
                     />
                   </div>
@@ -862,7 +1311,7 @@ export default function Admin() {
               </label>
 
               {!modelsData ? (
-                <div className="flex justify-center py-10"><Spinner className="w-5 h-5 text-silver" /></div>
+                <div className="flex justify-center py-10" role="status" aria-label="Загрузка моделей"><Spinner className="w-5 h-5 text-silver" label="" /></div>
               ) : modelsData.models.length === 0 ? (
                 <div className="text-xs text-muted py-6 text-center">Модели не найдены.</div>
               ) : (
@@ -894,9 +1343,10 @@ export default function Admin() {
                               disabled={Boolean(busy)}
                               onClick={() => openModelPreview(model)}
                               title="Открыть модель как по публичной ссылке (в новой вкладке)"
+                              aria-label={`Открыть предпросмотр модели «${model.name}» в новой вкладке`}
                               className="h-11 desktop:h-9 px-3 rounded-lg bg-silver text-bg text-xs desktop:text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center gap-1.5"
                             >
-                              {busy === `preview:${model.id}` ? <Spinner className="w-3.5 h-3.5" /> : <EyeIcon className="w-3.5 h-3.5" />}
+                              {busy === `preview:${model.id}` ? <Spinner className="w-3.5 h-3.5" label="" /> : <EyeIcon className="w-3.5 h-3.5" />}
                               Открыть
                             </button>
                             <button
@@ -904,13 +1354,14 @@ export default function Admin() {
                               disabled={Boolean(busy) || !model.shareAlive}
                               onClick={() => askConfirm({
                                 title: 'Отозвать публичную ссылку?',
-                                message: `Отозвать публичную ссылку модели «${model.name}»? Она сразу перестанет открываться у всех клиентов, открытые SSE-подключения закроются.`,
+                                message: `Отозвать публичную ссылку модели «${model.name}»? Она сразу перестанет открываться у всех клиентов.`,
                                 confirmLabel: 'Отозвать ссылку',
                                 onConfirm: () => runAction(`revoke-link:${model.id}`, () => api.adminRevokeModelLink(model.id), 'Публичная ссылка отозвана'),
                               })}
+                              aria-label={`Отозвать публичную ссылку модели «${model.name}»`}
                               className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-1.5"
                             >
-                              {busy === `revoke-link:${model.id}` ? <Spinner className="w-3.5 h-3.5" /> : <LinkIcon className="w-3.5 h-3.5" />}
+                              {busy === `revoke-link:${model.id}` ? <Spinner className="w-3.5 h-3.5" label="" /> : <LinkIcon className="w-3.5 h-3.5" />}
                               Отозвать ссылку
                             </button>
                             <button
@@ -922,9 +1373,10 @@ export default function Admin() {
                                 confirmLabel: 'Удалить модель',
                                 onConfirm: () => runAction(`delete-model:${model.id}`, () => api.adminDeleteModel(model.id), `Модель «${model.name}» удалена`),
                               })}
+                              aria-label={`Удалить модель «${model.name}»`}
                               className="h-11 desktop:h-9 px-3 rounded-lg border border-danger/40 text-xs desktop:text-[11px] text-danger hover:bg-danger/10 transition disabled:opacity-40 inline-flex items-center gap-1.5"
                             >
-                              {busy === `delete-model:${model.id}` ? <Spinner className="w-3.5 h-3.5" /> : <TrashIcon className="w-3.5 h-3.5" />}
+                              {busy === `delete-model:${model.id}` ? <Spinner className="w-3.5 h-3.5" label="" /> : <TrashIcon className="w-3.5 h-3.5" />}
                               Удалить
                             </button>
                           </div>
@@ -947,13 +1399,15 @@ export default function Admin() {
           <div className="space-y-4">
             <Card
               title="Администраторы"
-              subtitle="Владелец из ADMIN_EMAILS защищён. Остальных админов можно добавлять и снимать — права действуют сразу."
+              subtitle="Владелец сервиса назначается в настройках сервера и защищён от снятия. Остальных администраторов можно добавлять и снимать — права действуют сразу."
             >
               <div className="flex items-start gap-3 rounded-lg border border-silver/20 bg-silver/[0.04] px-3 py-2.5 text-[11px] text-muted leading-relaxed mb-4">
                 <ShieldIcon className="w-4 h-4 text-silver shrink-0 mt-0.5" />
                 <span>
                   Добавить можно только зарегистрированного пользователя; владельца и себя снять нельзя.{' '}
-                  {adminsData?.ownerEmails?.length ? `Владелец: ${adminsData.ownerEmails.join(', ')}.` : ''}
+                  {ownerAdminEmails.length > 0
+                    ? `Владелец: ${ownerAdminEmails.join(', ')}.`
+                    : 'Владелец задаётся в настройках сервера.'}
                 </span>
               </div>
 
@@ -978,13 +1432,13 @@ export default function Admin() {
                   disabled={Boolean(busy) || !adminEmailInput.trim()}
                   className="h-11 desktop:h-10 px-4 rounded-lg bg-silver text-bg text-xs font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center justify-center gap-1.5 shrink-0"
                 >
-                  {String(busy).startsWith('tab:add:') ? <Spinner className="w-3.5 h-3.5" /> : null}
+                  {String(busy).startsWith('tab:add:') ? <Spinner className="w-3.5 h-3.5" label="" /> : null}
                   Назначить админом
                 </button>
               </form>
 
               {!adminsData ? (
-                <div className="flex justify-center py-10"><Spinner className="w-5 h-5 text-silver" /></div>
+                <div className="flex justify-center py-10" role="status" aria-label="Загрузка администраторов"><Spinner className="w-5 h-5 text-silver" label="" /></div>
               ) : adminsData.admins.length === 0 ? (
                 <div className="text-xs text-muted py-6 text-center">Администраторов пока нет.</div>
               ) : (
@@ -1023,9 +1477,10 @@ export default function Admin() {
                                 `Пользователь ${item.email} больше не администратор`,
                               ),
                             })}
+                            aria-label={`Снять роль администратора с ${item.email}`}
                             className="h-11 desktop:h-9 px-3 rounded-lg border border-danger/40 text-xs desktop:text-[11px] text-danger hover:bg-danger/10 transition disabled:opacity-40 inline-flex items-center gap-1.5"
                           >
-                            {busy === `admin-remove:${item.id}` ? <Spinner className="w-3.5 h-3.5" /> : <TrashIcon className="w-3.5 h-3.5" />}
+                            {busy === `admin-remove:${item.id}` ? <Spinner className="w-3.5 h-3.5" label="" /> : <TrashIcon className="w-3.5 h-3.5" />}
                             Снять
                           </button>
                         ) : (
@@ -1046,37 +1501,48 @@ export default function Admin() {
           <div className="space-y-4">
             <Card
               title="Безопасность админки"
-              subtitle="Владелец сервиса задаётся через ADMIN_EMAILS и не может быть снят или заблокирован. Остальных администраторов можно добавлять и снимать; API закрыт проверкой сессии, CSRF Origin и rate limit. Пароли, токены и ключи хранилищ в админку не передаются."
+              subtitle="Владелец сервиса назначается в настройках сервера и не может быть снят или заблокирован. Остальных администраторов можно добавлять и снимать; доступ защищён проверкой входа и ограничением частоты запросов. Пароли, токены и ключи хранилищ в админку не передаются."
             >
               <div className="flex items-start gap-3 rounded-lg border border-silver/20 bg-silver/[0.04] px-3 py-2.5 text-[11px] text-muted leading-relaxed">
                 <ShieldIcon className="w-4 h-4 text-silver shrink-0 mt-0.5" />
-                <span>Каждое изменяющее действие записывается в журнал: кто, что, когда, IP. Блокировка пользователя сразу завершает его сессии и закрывает живые подключения.</span>
+                <span>Каждое изменяющее действие записывается в журнал: кто, что, когда и IP-адрес. Блокировка пользователя сразу завершает его сессии и закрывает живые подключения.</span>
               </div>
             </Card>
             <Card title="Журнал действий администраторов">
               {!auditData ? (
-                <div className="flex justify-center py-10"><Spinner className="w-5 h-5 text-silver" /></div>
+                <div className="flex justify-center py-10" role="status" aria-label="Загрузка журнала"><Spinner className="w-5 h-5 text-silver" label="" /></div>
               ) : auditData.entries.length === 0 ? (
                 <div className="text-xs text-muted py-6 text-center">Пока нет записей — здесь появятся действия модерации.</div>
               ) : (
                 <div className="space-y-2">
-                  {auditData.entries.map((entry) => (
-                    <div key={entry.id} className="rounded-lg border border-border/70 bg-bg/40 px-3 py-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="text-xs text-silver font-medium">{ACTION_LABELS[entry.action] || entry.action}</div>
-                        <div className="text-[10px] text-muted whitespace-nowrap">{formatWhen(entry.at)}</div>
-                      </div>
-                      <div className="text-[10px] text-muted mt-1 break-all">
-                        {entry.adminEmail} · {entry.targetType || '—'}{entry.targetLabel ? `: ${entry.targetLabel}` : entry.targetId ? `: ${entry.targetId}` : ''}
-                        {entry.ip ? ` · IP ${entry.ip}` : ''}
-                      </div>
-                      {entry.meta && Object.keys(entry.meta).length > 0 && (
-                        <div className="text-[10px] text-muted/80 mt-1 break-all">
-                          {Object.entries(entry.meta).filter(([, value]) => value !== null && value !== undefined && value !== '').map(([key, value]) => `${key}: ${typeof value === 'object' ? JSON.stringify(value) : value}`).join(' · ')}
+                  {auditData.entries.map((entry) => {
+                    const metaRows = formatAuditMeta(entry.meta)
+                    const targetLabel = entry.targetType
+                      ? `${TARGET_TYPE_LABELS[entry.targetType] || 'Объект'}${entry.targetLabel ? `: ${entry.targetLabel}` : entry.targetId ? `: ${entry.targetId}` : ''}`
+                      : (entry.targetLabel || entry.targetId || '')
+                    return (
+                      <div key={entry.id} className="rounded-lg border border-border/70 bg-bg/40 px-3 py-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-xs text-silver font-medium">{ACTION_LABELS[entry.action] || 'Действие администратора'}</div>
+                          <div className="text-[10px] text-muted whitespace-nowrap">{formatWhen(entry.at)}</div>
                         </div>
-                      )}
-                    </div>
-                  ))}
+                        <div className="text-[10px] text-muted mt-1 break-all">
+                          {entry.adminEmail}
+                          {targetLabel ? ` · ${targetLabel}` : ''}
+                          {entry.ip ? ` · IP-адрес ${entry.ip}` : ''}
+                        </div>
+                        {metaRows.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-muted/90">
+                            {metaRows.map((item) => (
+                              <span key={item.key} className="break-all">
+                                <span className="text-muted">{item.label}:</span> <span className="text-silver/80">{item.display}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
                 </div>
               )}
               {auditData && (
@@ -1101,6 +1567,7 @@ export default function Admin() {
         }}
         onClose={() => setConfirmDialog(null)}
       />
+      <Toast toast={toast} onClose={() => setToast(null)} />
       <div className="safe-bottom-spacer" aria-hidden="true" />
     </div>
   )

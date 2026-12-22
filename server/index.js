@@ -2,14 +2,15 @@ import express from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { Transform } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave, isAdminUser, isDemoUser, sanitizePortfolioLinks } from './db.js'
+import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave, isAdminUser, isOwnerUser, isDemoUser, sanitizePortfolioLinks } from './db.js'
 import { initPostgres, isPgReady, pgConfigured, closePool, pingPostgres } from './pg.js'
 import { createAdminRouter } from './admin.js'
 import { createViewerSession, verifyViewerSession, createPreviewMaskStream, viewCookieName } from './viewer.js'
 import { getPreviewToken } from './preview.js'
 import { saveUploadFile, ensureLocalFile, deleteUploadFile, getFileStorageBackend } from './files.js'
-import { sanitizeVisitorId, sanitizeImageDataUrl, sanitizeHttpUrl, safeThumbnail, sanitizeStonesTable, decodeBase64Strict, looksLikeStl, looksLikeStlPrefix } from './validation.js'
+import { sanitizeVisitorId, sanitizeImageDataUrl, sanitizeHttpUrl, safeThumbnail, sanitizeStonesTable, decodeBase64Strict, looksLikeStl, looksLikeStlPrefix, isValidEmailAddress } from './validation.js'
 import { isS3Configured, headS3File, getS3FileRange, presignS3Put } from './s3.js'
 import {
   initTelegram,
@@ -47,12 +48,15 @@ const SESSION_COOKIE = 'jc_sid'
 const SESSION_TTL = 1000 * 60 * 60 * 24 * 30
 
 function envNumber(name, fallback) {
-  const value = Number(process.env[name])
+  const raw = String(process.env[name] ?? '').trim()
+  if (!raw) return fallback
+  const value = Number(raw)
   return Number.isFinite(value) && value >= 0 ? value : fallback
 }
 
 const MAX_COMMENTS_PER_MODEL = Math.floor(envNumber('MAX_COMMENTS_PER_MODEL', 2000))
 const MAX_MODELS_PER_USER = Math.floor(envNumber('MAX_MODELS_PER_USER', 100))
+const MAX_PORTFOLIO_WORKS = Math.max(1, Math.floor(envNumber('MAX_PORTFOLIO_WORKS', 12)))
 const MAX_USER_STORAGE_BYTES = Math.floor(envNumber('MAX_USER_STORAGE_MB', 500) * 1024 * 1024)
 const DELETED_MODEL_RETENTION_DAYS = Math.max(1, Math.floor(envNumber('DELETED_MODEL_RETENTION_DAYS', 30)))
 const MAX_MODEL_SKETCH_BYTES = Math.floor(envNumber('MAX_MODEL_SKETCH_MB', 25) * 1024 * 1024)
@@ -62,6 +66,7 @@ const MAX_THUMBNAIL_LENGTH = 600_000
 const DIRECT_UPLOAD_TTL_MS = Math.max(60_000, envNumber('DIRECT_UPLOAD_TTL_SEC', 30 * 60) * 1000)
 const MAX_PENDING_UPLOAD_BYTES = Math.floor(envNumber('MAX_PENDING_UPLOAD_MB', 250) * 1024 * 1024)
 const MAX_PENDING_UPLOADS = Math.floor(envNumber('MAX_PENDING_UPLOADS', 64))
+const MAX_CONCURRENT_LARGE_UPLOADS = Math.max(1, Math.floor(envNumber('MAX_CONCURRENT_MODEL_UPLOADS', 1)))
 const MAX_SESSIONS_PER_USER = Math.max(1, Math.floor(envNumber('MAX_SESSIONS_PER_USER', 50)))
 const MAX_STONES_BYTES = Math.floor(envNumber('MAX_STONES_MB', 100) * 1024 * 1024)
 const ADMIN_SESSION_TTL = Math.min(
@@ -82,10 +87,15 @@ const PENDING_REGISTRATION_MAX_ATTEMPTS = 5
 
 const app = express()
 app.disable('x-powered-by')
-app.set(
-  'trust proxy',
-  process.env.TRUST_PROXY === '1' || (process.env.TRUST_PROXY !== '0' && isProductionLike) ? 1 : false,
+const trustProxyRaw = String(process.env.TRUST_PROXY ?? '').trim().toLowerCase()
+const trustProxyExplicit = trustProxyRaw === '1' || trustProxyRaw === 'true' || trustProxyRaw === 'yes' || trustProxyRaw === 'on'
+  ? true
+  : (trustProxyRaw === '0' || trustProxyRaw === 'false' || trustProxyRaw === 'no' || trustProxyRaw === 'off' ? false : null)
+const trustProxyDefault = isProductionLike && (
+  Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL)
+  || ['127.0.0.1', 'localhost', '::1'].includes(String(HOST).toLowerCase())
 )
+app.set('trust proxy', (trustProxyExplicit ?? trustProxyDefault) ? 1 : false)
 
 let sentry = null
 const metrics = {
@@ -99,7 +109,7 @@ const metrics = {
 const requestIdPattern = /^[A-Za-z0-9._-]{8,64}$/
 
 function redactLogPath(pathname) {
-  return String(pathname || '').replace(/^\/api\/public\/[^/]+/, '/api/public/:token')
+  return String(pathname || '').replace(/^\/api\/public\/[^/]+/i, '/api/public/:token')
 }
 
 app.use((req, res, next) => {
@@ -108,7 +118,7 @@ app.use((req, res, next) => {
   const requestId = requestIdPattern.test(incomingId) ? incomingId : crypto.randomUUID()
   req.requestId = requestId
   res.setHeader('X-Request-Id', requestId)
-  const isApi = req.path.startsWith('/api')
+  const isApi = req.path.toLowerCase().startsWith('/api')
   metrics.requests += 1
   if (isApi) metrics.apiRequests += 1
   res.on('finish', () => {
@@ -173,11 +183,11 @@ function currentContentSecurityPolicy() {
   if (cspPolicyCache.value && now - cspPolicyCache.checkedAt < 1000) return cspPolicyCache.value
   const hashes = cspAssetHashes()
   const scriptCsp = hashes.scripts.length
-    ? `'self' ${hashes.scripts.join(' ')} blob:`
-    : "'self' 'unsafe-inline' blob:"
+    ? `'self' ${hashes.scripts.join(' ')}`
+    : "'self'"
   const styleCsp = hashes.styles.length
     ? `'self' ${hashes.styles.join(' ')}`
-    : "'self' 'unsafe-inline'"
+    : "'self'"
   const value = [
     "default-src 'self'",
     `script-src ${scriptCsp}`,
@@ -185,7 +195,7 @@ function currentContentSecurityPolicy() {
     "img-src 'self' data: blob:",
     "font-src 'self' data:",
     `connect-src 'self' blob:${uploadConnectOrigin ? ` ${uploadConnectOrigin}` : ''}`,
-    "worker-src 'self' blob:",
+    "worker-src 'self'",
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
@@ -203,7 +213,7 @@ app.use((req, res, next) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
   res.setHeader('Content-Security-Policy', currentContentSecurityPolicy())
-  if (process.env.NODE_ENV === 'production') {
+  if (isProductionLike || process.env.COOKIE_SECURE === '1') {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
   }
   if (String(req.path || '').toLowerCase().startsWith('/api')) res.setHeader('Cache-Control', 'no-store')
@@ -273,6 +283,15 @@ app.use((req, res, next) => {
   const normalized = req.path.replace(/\/+$/, '').toLowerCase()
   if (req.method === 'POST' && normalized === '/api/models') return next()
   if (req.method === 'POST' && /^\/api\/models\/[^/]+\/stones$/.test(normalized)) return next()
+  // Дешёвый pre-body лимит для анонимных auth/public JSON, чтобы парсер не молотил тело впустую
+  if (req.method === 'POST' && normalized.startsWith('/api/auth/')
+    && !checkRateLimit(`prebody-auth:${req.ip}`, 300, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
+  if (req.method === 'POST' && normalized.startsWith('/api/public/')
+    && !checkRateLimit(`prebody-public:${req.ip}`, 600, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
   return jsonSmall(req, res, next)
 })
 
@@ -285,6 +304,7 @@ const rateBuckets = new Map()
 const pendingUploads = new Map()
 const uploadLocks = new Set()
 const stonesLocks = new Set()
+const activeLargeUploads = new Set()
 const twoFactorChallenges = new Map()
 const pendingRegistrations = new Map()
 const DUMMY_PASSWORD_SALT = '00000000000000000000000000000000'
@@ -337,27 +357,113 @@ function recordRateLimitFailure(key, windowMs) {
   bucket.count += 1
 }
 
+function refundRateLimit(key) {
+  const bucket = rateBuckets.get(key)
+  if (bucket && bucket.count > 0) bucket.count -= 1
+}
+
+// Атомарно резервирует попытку во всех бакетах до await scrypt, чтобы
+// параллельный залп не обошёл лимит; успешная проверка возвращает слот.
+function reserveRateLimitAttempt(checks, windowMs) {
+  const reserved = []
+  let allowed = true
+  for (const [key, limit] of checks) {
+    if (checkRateLimit(key, limit, windowMs)) {
+      reserved.push(key)
+    } else {
+      allowed = false
+    }
+  }
+  if (!allowed) {
+    for (const key of reserved) refundRateLimit(key)
+    return null
+  }
+  return reserved
+}
+
 function sessionKey(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex')
 }
 
-function sessionTtlMs(session) {
-  return session?.adminSession ? ADMIN_SESSION_TTL : SESSION_TTL
+function sessionTtlMs(session, user = undefined) {
+  const admin = user === undefined
+    ? session?.adminSession === true
+    : (user ? isAdminUser(user) : (session?.adminSession === true))
+  return admin ? ADMIN_SESSION_TTL : SESSION_TTL
 }
 
-function sessionExpiresAt(session) {
+function sessionExpiresAt(session, user = undefined) {
   const created = session?.createdAt ? new Date(session.createdAt).getTime() : NaN
   if (!Number.isFinite(created)) return 0
-  return created + sessionTtlMs(session)
+  return created + sessionTtlMs(session, user)
+}
+
+function modelUploadGate(req, res, next) {
+  if (!checkRateLimit(`model-create:${req.user.id}`, 300, 60 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок. Попробуйте позже.' })
+  }
+  if (uploadLocks.has(req.user.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения текущей загрузки модели' })
+  }
+  if (activeLargeUploads.size >= MAX_CONCURRENT_LARGE_UPLOADS) {
+    return res.status(429).json({ error: 'too_many_uploads', message: 'Слишком много одновременных загрузок. Попробуйте позже.' })
+  }
+  uploadLocks.add(req.user.id)
+  activeLargeUploads.add(req.user.id)
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    uploadLocks.delete(req.user.id)
+    activeLargeUploads.delete(req.user.id)
+  }
+  req.releaseModelUpload = release
+  res.on('finish', release)
+  res.on('close', release)
+  next()
+}
+
+function stonesUploadGate(req, res, next) {
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found' })
+  if (!checkRateLimit(`stones-upload:${req.user.id}`, 60, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок камней. Попробуйте позже.' })
+  }
+  if (uploadLocks.has(req.user.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения другой загрузки' })
+  }
+  if (stonesLocks.has(model.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения операции с камнями' })
+  }
+  if (activeLargeUploads.size >= MAX_CONCURRENT_LARGE_UPLOADS) {
+    return res.status(429).json({ error: 'too_many_uploads', message: 'Слишком много одновременных загрузок. Попробуйте позже.' })
+  }
+  uploadLocks.add(req.user.id)
+  stonesLocks.add(model.id)
+  activeLargeUploads.add(req.user.id)
+  req.stonesModel = model
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    uploadLocks.delete(req.user.id)
+    stonesLocks.delete(model.id)
+    activeLargeUploads.delete(req.user.id)
+  }
+  req.releaseStonesUpload = release
+  res.on('finish', release)
+  res.on('close', release)
+  next()
 }
 
 function pruneSessions() {
   const now = Date.now()
   let removed = 0
+  const userById = new Map((db.users || []).map((user) => [user.id, user]))
   for (const [key, session] of Object.entries(db.sessions)) {
     const created = session?.createdAt ? new Date(session.createdAt).getTime() : NaN
     // Удаляем истёкшие, повреждённые и устаревшие сессии в старом формате (без хеша токена)
-    if (!/^[0-9a-f]{64}$/.test(key) || !Number.isFinite(created) || now - created > sessionTtlMs(session)) {
+    if (!/^[0-9a-f]{64}$/.test(key) || !Number.isFinite(created) || now - created > sessionTtlMs(session, userById.get(session?.userId))) {
       delete db.sessions[key]
       removed += 1
     }
@@ -366,7 +472,8 @@ function pruneSessions() {
 }
 
 function attachStream(map, key, req, res, options = {}) {
-  const { maxTotal = 200, maxPerIp = 0, userId = '', sessionToken = '', expiresAt = 0 } = options
+  if (req.destroyed || res.destroyed || res.writableEnded) return false
+  const { maxTotal = 200, maxPerIp = 0, userId = '', sessionToken = '', expiresAt = 0, visitorId = '' } = options
   const existing = map.get(key)
   if (existing && existing.size >= maxTotal) return false
   const ip = String(req.ip || '')
@@ -377,12 +484,6 @@ function attachStream(map, key, req, res, options = {}) {
     }
     if (sameIp >= maxPerIp) return false
   }
-  res.setHeader('Content-Type', 'text/event-stream')
-  res.setHeader('Cache-Control', 'no-cache, no-transform')
-  res.setHeader('Connection', 'keep-alive')
-  res.setHeader('X-Accel-Buffering', 'no')
-  res.flushHeaders?.()
-  res.write('data: {"kind":"connected"}\n\n')
   let set = existing
   if (!set) {
     set = new Set()
@@ -393,27 +494,49 @@ function attachStream(map, key, req, res, options = {}) {
     ip,
     userId: String(userId || ''),
     sessionToken: String(sessionToken || ''),
+    visitorId: String(visitorId || ''),
     cleanup: null,
   }
-  set.add(client)
-  const heartbeat = setInterval(() => {
-    try {
-      res.write(': ping\n\n')
-    } catch {
-      // соединение уже закрыто
-    }
-  }, 25_000)
   let cleaned = false
+  let heartbeat = null
   let expiryTimer = null
   const cleanup = () => {
     if (cleaned) return
     cleaned = true
-    clearInterval(heartbeat)
+    if (heartbeat) clearInterval(heartbeat)
     if (expiryTimer) clearTimeout(expiryTimer)
     set.delete(client)
     if (set.size === 0 && map.get(key) === set) map.delete(key)
   }
   client.cleanup = cleanup
+  set.add(client)
+  const onClose = () => cleanup()
+  req.on('close', onClose)
+  req.on('aborted', onClose)
+  req.on('error', onClose)
+  res.on('close', onClose)
+  res.on('error', onClose)
+  req.socket?.on?.('error', onClose)
+  try {
+    res.setHeader('Content-Type', 'text/event-stream')
+    res.setHeader('Cache-Control', 'no-store, no-transform')
+    res.setHeader('Connection', 'keep-alive')
+    res.setHeader('X-Accel-Buffering', 'no')
+    res.flushHeaders?.()
+    res.write('data: {"kind":"connected"}\n\n')
+  } catch {
+    cleanup()
+    return false
+  }
+  heartbeat = setInterval(() => {
+    try {
+      res.write(': ping\n\n')
+    } catch {
+      cleanup()
+      try { res.end() } catch { /* ignore */ }
+    }
+  }, 25_000)
+  heartbeat.unref?.()
   const expiryMs = Number(expiresAt)
   if (Number.isFinite(expiryMs) && expiryMs > 0) {
     const scheduleExpiry = () => {
@@ -433,8 +556,6 @@ function attachStream(map, key, req, res, options = {}) {
     }
     scheduleExpiry()
   }
-  req.on('close', cleanup)
-  req.on('aborted', cleanup)
   return true
 }
 
@@ -442,15 +563,15 @@ function broadcast(map, key, payload) {
   const set = map.get(key)
   if (!set || set.size === 0) return
   const chunk = `data: ${JSON.stringify(payload)}\n\n`
-  for (const client of set) {
-    if (client.res.writableEnded) {
-      set.delete(client)
+  for (const client of Array.from(set)) {
+    if (client.res.writableEnded || client.res.destroyed) {
+      try { client.cleanup?.() } catch { set.delete(client) }
       continue
     }
     try {
       client.res.write(chunk)
     } catch {
-      set.delete(client)
+      try { client.cleanup?.() } catch { set.delete(client) }
     }
   }
   if (set.size === 0 && map.get(key) === set) map.delete(key)
@@ -492,6 +613,12 @@ function closeUserAuthStreams(userId, sessionToken = '') {
   for (const set of Array.from(ownerModelStreams.values())) {
     closeStreamClients(set, matches)
   }
+  // Закрываем также preview/иные привязанные к пользователю клиенты публичных потоков
+  for (const set of Array.from(modelStreams.values())) {
+    closeStreamClients(set, (client) => (
+      Boolean(client.userId) && client.userId === userId && (!sessionToken || client.sessionToken === sessionToken)
+    ))
+  }
 }
 
 function closeModelStreams(modelId) {
@@ -528,7 +655,8 @@ function isLinkExpired(model) {
 }
 
 async function linkPasswordOk(req, model) {
-  if (!model?.sharePasswordHash || !model?.sharePasswordSalt) return true
+  if (!model?.sharePasswordHash && !model?.sharePasswordSalt) return true
+  if (!model?.sharePasswordHash || !model?.sharePasswordSalt) return false
   const password = String(req.headers['x-link-password'] || '')
   if (!password || password.length > 100) return false
   return checkPassword(password, { salt: model.sharePasswordSalt, passwordHash: model.sharePasswordHash })
@@ -547,17 +675,25 @@ async function checkPublicAccess(req, res, model) {
       res.status(403).json({ error: 'admin_preview_forbidden', message: 'Предпросмотр доступен только администратору' })
       return false
     }
+    req.publicAccess = 'preview'
     return true
+  }
+  const owner = model?.ownerId ? db.users.find((user) => user.id === model.ownerId) : null
+  if (owner?.blocked) {
+    res.status(404).json({ error: 'not_found', message: 'Ссылка недействительна или модель удалена' })
+    return false
   }
   if (isPortfolioToken(token)) {
     if (!model || !model.portfolioVisible || model.deletedAt) {
       res.status(404).json({ error: 'not_found', message: 'Модель не найдена в портфолио' })
       return false
     }
+    req.publicAccess = 'portfolio'
     return true
   }
-  if (!isLinkAlive(model)) {
-    if (model && !model.deletedAt && model.shareFinishedAt && !isLinkExpired(model)) {
+  const isShareToken = Boolean(model && model.shareToken && model.shareToken === token)
+  if (!isShareToken || !isLinkAlive(model)) {
+    if (isShareToken && model && !model.deletedAt && model.shareFinishedAt && !isLinkExpired(model)) {
       res.status(404).json({
         error: 'link_finished',
         message: 'Клиент нажал «Всё готово» — ссылка закрыта. Для новых правок попросите дизайнера создать новую ссылку.',
@@ -566,28 +702,36 @@ async function checkPublicAccess(req, res, model) {
     }
     res.status(404).json({
       error: 'not_found',
-      message: isLinkExpired(model) ? 'Срок действия ссылки истёк' : 'Ссылка недействительна или модель удалена',
+      message: isShareToken && isLinkExpired(model) ? 'Срок действия ссылки истёк' : 'Ссылка недействительна или модель удалена',
     })
     return false
   }
-  if (!model.sharePasswordHash) return true
+  req.publicAccess = 'share'
+  if (!model.sharePasswordHash && !model.sharePasswordSalt) return true
+  if (!model.sharePasswordHash || !model.sharePasswordSalt) {
+    res.status(403).json({ error: 'link_damaged', message: 'Защита ссылки повреждена — попросите дизайнера создать новую' })
+    return false
+  }
   const provided = String(req.headers['x-link-password'] || '')
   if (!provided) {
     res.status(401).json({ error: 'password_required', message: 'Ссылка защищена паролем' })
     return false
   }
-  const rateKey = `link-password:${model.id}:${req.ip}`
-  const globalRateKey = `link-password-ip:${req.ip}`
-  if (isRateLimited(rateKey, 25, 10 * 60 * 1000) || isRateLimited(globalRateKey, 100, 10 * 60 * 1000)) {
+  // Счётчик попыток резервируется до await scrypt — параллельный залп не обходит лимит.
+  const windowMs = 10 * 60 * 1000
+  const reserved = reserveRateLimitAttempt([
+    [`link-password-ip-model:${model.id}:${req.ip}`, 25],
+    [`link-password-ip:${req.ip}`, 120],
+  ], windowMs)
+  if (!reserved) {
     res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток ввода пароля. Попробуйте позже.' })
     return false
   }
   if (!(await linkPasswordOk(req, model))) {
-    recordRateLimitFailure(rateKey, 10 * 60 * 1000)
-    recordRateLimitFailure(globalRateKey, 10 * 60 * 1000)
     res.status(401).json({ error: 'bad_password', message: 'Неверный пароль' })
     return false
   }
+  for (const key of reserved) refundRateLimit(key)
   return true
 }
 
@@ -614,7 +758,11 @@ function createSession(userId, options = {}) {
   const owned = Object.entries(db.sessions).filter(([, session]) => session?.userId === userId)
   if (owned.length >= MAX_SESSIONS_PER_USER) {
     owned.sort((a, b) => new Date(a[1].createdAt).getTime() - new Date(b[1].createdAt).getTime())
-    for (const [key] of owned.slice(0, owned.length - MAX_SESSIONS_PER_USER + 1)) delete db.sessions[key]
+    const evicted = owned.slice(0, owned.length - MAX_SESSIONS_PER_USER + 1)
+    for (const [key] of evicted) {
+      delete db.sessions[key]
+      closeUserAuthStreams(userId, key)
+    }
   }
   const user = db.users.find((item) => item.id === userId)
   const session = { userId, createdAt: new Date().toISOString() }
@@ -632,11 +780,20 @@ function currentSession(req) {
   const session = db.sessions[token]
   if (!session) return null
   const created = new Date(session.createdAt).getTime()
-  if (!Number.isFinite(created) || Date.now() - created > sessionTtlMs(session)) {
+  const user = db.users.find((item) => item.id === session.userId) || null
+  if (!Number.isFinite(created) || Date.now() - created > sessionTtlMs(session, user)) {
     delete db.sessions[token]
     saveSoon()
     closeUserAuthStreams(session.userId, token)
     return null
+  }
+  const admin = Boolean(user && isAdminUser(user))
+  if (admin && session.adminSession !== true) {
+    session.adminSession = true
+    saveSoon()
+  } else if (!admin && session.adminSession === true) {
+    delete session.adminSession
+    saveSoon()
   }
   return { token, ...session }
 }
@@ -652,6 +809,16 @@ function currentUser(req) {
     return null
   }
   return user
+}
+
+function rotateUserSession(res, userId, options = {}) {
+  for (const [token, session] of Object.entries(db.sessions || {})) {
+    if (session?.userId === userId) delete db.sessions[token]
+  }
+  closeUserAuthStreams(userId)
+  const token = createSession(userId, options)
+  setSessionCookie(res, token)
+  return token
 }
 
 function requireUser(req, res, next) {
@@ -728,6 +895,28 @@ function createPendingRegistration({ email, name, salt, passwordHash }) {
   return { token, code }
 }
 
+function revokeUserPendingSecrets(user) {
+  if (!user) return
+  delete user.resetTokenHash
+  delete user.resetTokenExpiresAt
+  delete user.verifyTokenHash
+  delete user.verifyTokenExpiresAt
+  user.telegramLinkCode = null
+  user.telegramLinkCodeExpiresAt = null
+  delete user.twoFactorPendingSecret
+  delete user.twoFactorPendingExpiresAt
+  delete user.twoFactorEmailPendingHash
+  delete user.twoFactorEmailPendingExpiresAt
+  delete user.twoFactorEmailDisableHash
+  delete user.twoFactorEmailDisableExpiresAt
+  for (const [key, challenge] of twoFactorChallenges) {
+    if (challenge?.userId === user.id) twoFactorChallenges.delete(key)
+  }
+  for (const [key, pending] of pendingRegistrations) {
+    if (pending?.email === user.email) pendingRegistrations.delete(key)
+  }
+}
+
 function createTwoFactorChallenge(userId, options = {}) {
   pruneTwoFactorChallenges()
   const token = crypto.randomBytes(32).toString('hex')
@@ -779,7 +968,10 @@ function markAdminSessions(userId) {
 }
 
 function cookieSecureFlag() {
-  return process.env.COOKIE_SECURE === '1' || process.env.NODE_ENV === 'production' ? '; Secure' : ''
+  const explicit = String(process.env.COOKIE_SECURE ?? '').trim().toLowerCase()
+  if (['0', 'false', 'no', 'off'].includes(explicit)) return ''
+  if (['1', 'true', 'yes', 'on'].includes(explicit)) return '; Secure'
+  return isProductionLike ? '; Secure' : ''
 }
 
 function setSessionCookie(res, token) {
@@ -981,7 +1173,6 @@ function publicModel(model, user) {
     shareHasPassword: Boolean(model.sharePasswordHash),
     shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
     shareAlive: isLinkAlive(model),
-    portfolioVisible: Boolean(model.portfolioVisible),
     commentsCount: (model.comments || []).filter((comment) => !comment.hidden).length,
     counts: modelCounts(model),
     smoothing: model.smoothing !== false,
@@ -1291,24 +1482,66 @@ function addEvent(model, visitorId, type, extra = {}) {
   )
 }
 
-function ensurePortfolioToken(model) {
-  if (!model) return false
-  if (model.portfolioToken) return false
-  model.portfolioToken = crypto.randomBytes(20).toString('hex')
-  return true
+function portfolioWorksFor(user) {
+  if (!user || !Array.isArray(user.portfolioWorks)) return []
+  return user.portfolioWorks.map((work) => ({
+    id: work.id,
+    title: String(work.title || '').slice(0, 80),
+    description: String(work.description || '').slice(0, 400),
+    imageUrl: `/api/portfolio/${encodeURIComponent(user.id)}/works/${encodeURIComponent(work.id)}/image`,
+    width: Number.isFinite(Number(work.width)) ? Number(work.width) : null,
+    height: Number.isFinite(Number(work.height)) ? Number(work.height) : null,
+    createdAt: work.createdAt || null,
+  }))
 }
 
-function isPortfolioToken(token) {
-  if (!token) return false
-  if (db.models.some((m) => m.shareToken === token)) return false
-  return db.models.some((m) => m.portfolioToken === token)
+function parsePortfolioImage(value) {
+  if (typeof value !== 'string' || value.length > 2_800_000) return null
+  const clean = sanitizeImageDataUrl(value, 2_800_000)
+  if (!clean) return null
+  const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(clean)
+  if (!match) return null
+  const buffer = Buffer.from(match[2], 'base64')
+  if (!buffer.length || buffer.length > 2_200_000) return null
+  const kind = match[1].toLowerCase()
+  const ext = kind === 'jpeg' || kind === 'jpg' ? 'jpg' : kind
+  const mime = kind === 'jpg' || kind === 'jpeg' ? 'image/jpeg' : `image/${kind}`
+  return { buffer, ext, mime }
+}
+
+function portfolioDimension(value) {
+  const number = Number(value)
+  return Number.isInteger(number) && number > 0 && number <= 12_000 ? number : null
+}
+
+function ensurePortfolioWorks(user) {
+  if (!Array.isArray(user.portfolioWorks)) user.portfolioWorks = []
+  return user.portfolioWorks
+}
+
+function removeLegacyModelPortfolio() {
+  let changed = false
+  for (const model of db.models || []) {
+    if (model.portfolioToken !== undefined) {
+      delete model.portfolioToken
+      changed = true
+    }
+    if (model.portfolioVisible) {
+      model.portfolioVisible = false
+      changed = true
+    }
+  }
+  if (changed) save()
+}
+
+function isPortfolioToken(_token) {
+  // Публичные 3D-модели в портфолио отключены: портфолио — только галерея изображений.
+  return false
 }
 
 function findModelByToken(token) {
   const direct = db.models.find((m) => m.shareToken === token)
   if (direct) return direct
-  const portfolio = db.models.find((m) => m.portfolioToken === token)
-  if (portfolio) return portfolio
   const preview = getPreviewToken(token)
   if (!preview) return null
   return db.models.find((m) => m.id === preview.modelId) || null
@@ -1345,22 +1578,32 @@ function sanitizePoint(point) {
   return { x, y, z }
 }
 
-function finiteNumber(value, fallback = 0) {
-  const number = Number(value)
-  return Number.isFinite(number) ? number : fallback
+function boundedNumber(value, { min = 0, max = Infinity, integer = false } = {}) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0
+  const bounded = Math.min(max, Math.max(min, value))
+  return integer ? Math.floor(bounded) : bounded
 }
 
 function sanitizeStats(stats) {
-  const s = stats || {}
-  const bbox = s.bbox || {}
+  const s = stats && typeof stats === 'object' ? stats : {}
+  const bbox = s.bbox && typeof s.bbox === 'object' ? s.bbox : {}
   return {
-    volume: finiteNumber(s.volume),
-    polygons: finiteNumber(s.polygons),
+    volume: boundedNumber(s.volume, { min: 0, max: 1e12 }),
+    polygons: boundedNumber(s.polygons, { min: 0, max: 3_000_000, integer: true }),
     bbox: {
-      x: finiteNumber(bbox.x),
-      y: finiteNumber(bbox.y),
-      z: finiteNumber(bbox.z),
+      x: boundedNumber(bbox.x, { min: 0, max: 10_000 }),
+      y: boundedNumber(bbox.y, { min: 0, max: 10_000 }),
+      z: boundedNumber(bbox.z, { min: 0, max: 10_000 }),
     },
+  }
+}
+
+function sanitizeMeshCheck(raw) {
+  const m = raw && typeof raw === 'object' ? raw : {}
+  return {
+    isWatertight: m.isWatertight === true,
+    openEdges: boundedNumber(m.openEdges, { min: 0, max: 10_000_000, integer: true }),
+    totalEdges: boundedNumber(m.totalEdges, { min: 0, max: 10_000_000, integer: true }),
   }
 }
 
@@ -1386,9 +1629,11 @@ function buildEmailHtml({ title, paragraphs, link, linkLabel }) {
 }
 
 async function sendVerificationEmail(user, rawToken) {
-  const link = `${getAppUrl()}/#/verify-email?token=${rawToken}`
-  const text = `Здравствуйте, ${user.name}!\n\nПодтвердите email для аккаунта JewelCast:\n${link}\n\nСсылка действует 24 часа. Если вы не регистрировались, просто проигнорируйте письмо.`
   try {
+    const base = getAppUrl()
+    if (!/^https?:\/\//i.test(base)) throw new Error('APP_URL не настроен')
+    const link = `${base}/#/verify-email?token=${rawToken}`
+    const text = `Здравствуйте, ${user.name}!\n\nПодтвердите email для аккаунта JewelCast:\n${link}\n\nСсылка действует 24 часа. Если вы не регистрировались, просто проигнорируйте письмо.`
     await sendEmail({
       to: user.email,
       subject: 'JewelCast — подтверждение email',
@@ -1406,9 +1651,11 @@ async function sendVerificationEmail(user, rawToken) {
 }
 
 async function sendPasswordResetEmail(user, rawToken) {
-  const link = `${getAppUrl()}/#/reset-password?token=${rawToken}`
-  const text = `Здравствуйте, ${user.name}!\n\nВы запросили сброс пароля JewelCast. Перейдите по ссылке и задайте новый пароль:\n${link}\n\nСсылка действует 30 минут. Если вы не запрашивали сброс, просто проигнорируйте письмо.`
   try {
+    const base = getAppUrl()
+    if (!/^https?:\/\//i.test(base)) throw new Error('APP_URL не настроен')
+    const link = `${base}/#/reset-password?token=${rawToken}`
+    const text = `Здравствуйте, ${user.name}!\n\nВы запросили сброс пароля JewelCast. Перейдите по ссылке и задайте новый пароль:\n${link}\n\nСсылка действует 30 минут. Если вы не запрашивали сброс, просто проигнорируйте письмо.`
     await sendEmail({
       to: user.email,
       subject: 'JewelCast — сброс пароля',
@@ -1446,15 +1693,18 @@ async function sendRegistrationCodeEmail({ email, name, code }) {
 
 async function sendTwoFactorCodeEmail(user, code, purpose = 'login') {
   const isLogin = purpose === 'login'
+  const isDisable = purpose === 'disable'
   const minutes = Math.max(1, Math.round((isLogin ? TWO_FACTOR_CHALLENGE_TTL_MS : TWO_FACTOR_SETUP_TTL_MS) / 60000))
-  const title = isLogin ? 'Код для входа' : 'Подключение 2FA по email'
+  const title = isLogin ? 'Код для входа' : (isDisable ? 'Отключение 2FA по email' : 'Подключение 2FA по email')
   const intro = isLogin
-    ? `Кто-то входит в аккаунт JewelCast. Введите этот код на странице входа, чтобы завершить вход.`
-    : `Вы включаете двухфакторную аутентификацию по коду на email для аккаунта JewelCast. Введите этот код в настройках профиля.`
+    ? 'Кто-то входит в аккаунт JewelCast. Введите этот код на странице входа, чтобы завершить вход.'
+    : (isDisable
+        ? 'Вы отключаете двухфакторную аутентификацию по коду на email для аккаунта JewelCast. Введите этот код в настройках профиля.'
+        : 'Вы включаете двухфакторную аутентификацию по коду на email для аккаунта JewelCast. Введите этот код в настройках профиля.')
   const text = `Здравствуйте, ${user.name}!\n\n${intro}\n\nКод: ${code}\n\nКод действует ${minutes} мин. Если это были не вы, смените пароль и проигнорируйте письмо.`
   await sendEmail({
     to: user.email,
-    subject: isLogin ? 'JewelCast — код для входа' : 'JewelCast — подключение 2FA',
+    subject: isLogin ? 'JewelCast — код для входа' : (isDisable ? 'JewelCast — отключение 2FA' : 'JewelCast — подключение 2FA'),
     text,
     html: buildEmailHtml({
       title,
@@ -1464,11 +1714,13 @@ async function sendTwoFactorCodeEmail(user, code, purpose = 'login') {
 }
 
 async function sendNewCommentEmail(user, model, comment, visitorLabel) {
-  const link = `${getAppUrl()}/#/model/${encodeURIComponent(model.id)}`
   const modelName = String(model?.name || 'Модель').slice(0, 120)
   const who = String(visitorLabel || comment?.authorName || 'Клиент').slice(0, 120)
   const preview = (String(comment?.text || '').trim() || 'Без текста — оставлена метка или рисунок на модели').slice(0, 600)
   try {
+    const base = getAppUrl()
+    if (!/^https?:\/\//i.test(base)) throw new Error('APP_URL не настроен')
+    const link = `${base}/#/model/${encodeURIComponent(model.id)}`
     await sendEmail({
       to: user.email,
       subject: `JewelCast — новая правка в «${modelName}»`,
@@ -1494,12 +1746,16 @@ app.post('/api/auth/register', async (req, res) => {
   if (!checkRateLimit(`register:${req.ip}`, 20, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
   }
-  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  if (!isValidEmailAddress(email)) {
     return res.status(400).json({ error: 'bad_email', message: 'Укажите корректный email' })
   }
   if (name.length < 2) return res.status(400).json({ error: 'bad_name', message: 'Укажите имя' })
   if (password.length < 8) return res.status(400).json({ error: 'bad_password', message: 'Пароль минимум 8 символов' })
   if (password.length > 200) return res.status(400).json({ error: 'bad_password', message: 'Пароль слишком длинный' })
+  if (!checkRateLimit(`register-email-ip:${email}:${req.ip}`, 5, 10 * 60 * 1000)
+    || !checkRateLimit(`register-email-global:${email}`, 5, 60 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток регистрации. Попробуйте позже.' })
+  }
   if (db.users.some((u) => u.email === email)) {
     return res.status(409).json({ error: 'email_taken', message: 'Такой email уже зарегистрирован' })
   }
@@ -1561,6 +1817,9 @@ app.post('/api/auth/register/verify', (req, res) => {
   if (!pending || pending.expiresAt <= Date.now()) {
     if (key) pendingRegistrations.delete(key)
     return res.status(401).json({ error: 'challenge_expired', message: 'Код истёк — зарегистрируйтесь заново' })
+  }
+  if (!checkRateLimit(`register-verify-email:${pending.email}`, 10, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток ввода кода. Запросите новый код позже.' })
   }
   const code = String(req.body?.code || '').replace(/\s+/g, '')
   const valid = /^\d{6}$/.test(code) && safeSecretEqual(pending.codeHash, hashToken(`register-2fa:${rawToken}:${code}`))
@@ -1660,9 +1919,13 @@ app.post('/api/auth/2fa', async (req, res) => {
     return res.status(401).json({ error: 'challenge_expired', message: 'Сессия входа истекла. Войдите заново.' })
   }
   const user = db.users.find((item) => item.id === challenge.userId)
-  if (!user || user.blocked || !twoFactorEnabled(user)) {
+  if (!user || !twoFactorEnabled(user)) {
     twoFactorChallenges.delete(key)
     return res.status(401).json({ error: 'challenge_expired', message: 'Сессия входа истекла. Войдите заново.' })
+  }
+  if (user.blocked) {
+    twoFactorChallenges.delete(key)
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором' })
   }
   const userRateKey = `twofactor-user:${user.id}`
   if (isRateLimited(userRateKey, 20, 10 * 60 * 1000)) {
@@ -1693,6 +1956,8 @@ app.post('/api/auth/2fa', async (req, res) => {
   twoFactorChallenges.delete(key)
   if (result.kind === 'recovery') {
     user.twoFactorRecoveryHashes = (user.twoFactorRecoveryHashes || []).filter((hash) => hash !== result.recoveryHash)
+  } else if (result.kind === 'totp' && Number.isFinite(result.step)) {
+    user.twoFactorLastUsedStep = result.step
   }
   const token = createSession(user.id, { twoFactor: true })
   setSessionCookie(res, token)
@@ -1734,7 +1999,7 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
   const email = normalizeEmail(req.body?.email).slice(0, 254)
-  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  if (!isValidEmailAddress(email)) {
     return res.status(400).json({ error: 'bad_email', message: 'Укажите корректный email' })
   }
   if (
@@ -1748,11 +2013,11 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     message: 'Если аккаунт с таким email существует, мы отправили на него ссылку для сброса пароля.',
   }
   const user = db.users.find((u) => u.email === email)
-  if (user) {
+  if (user && !user.blocked) {
     const reset = createEmailToken()
     user.resetTokenHash = reset.hash
     user.resetTokenExpiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString()
-    save()
+    saveSoon()
     // Отправляем письмо в фоне, чтобы время ответа не зависело от наличия аккаунта и Resend
     void sendPasswordResetEmail(user, reset.raw)
   }
@@ -1778,11 +2043,17 @@ app.post('/api/auth/reset-password', async (req, res) => {
   if (!user) {
     return res.status(400).json({ error: 'bad_token', message: 'Ссылка устарела или недействительна. Запросите новую.' })
   }
+  if (user.blocked) {
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором' })
+  }
   const { salt, hash } = await hashPassword(password)
   // Токен мог быть использован параллельным запросом, пока считался хеш
   const still = findUserByEmailToken('resetTokenHash', 'resetTokenExpiresAt', rawToken)
   if (!still || still.id !== user.id) {
     return res.status(400).json({ error: 'bad_token', message: 'Ссылка устарела или недействительна. Запросите новую.' })
+  }
+  if (user.blocked) {
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором' })
   }
   user.salt = salt
   user.passwordHash = hash
@@ -1793,6 +2064,14 @@ app.post('/api/auth/reset-password', async (req, res) => {
     if (session.userId === user.id) delete db.sessions[token]
   }
   closeUserAuthStreams(user.id)
+  revokeUserPendingSecrets(user)
+  // Если включена 2FA, сброс пароля не должен создавать сессию в обход второго фактора:
+  // пользователь войдёт заново с новым паролем и подтверждением 2FA.
+  if (twoFactorEnabled(user)) {
+    save()
+    res.json({ ok: true, requiresLogin: true })
+    return
+  }
   const token = createSession(user.id)
   setSessionCookie(res, token)
   save()
@@ -1807,6 +2086,9 @@ app.post('/api/auth/verify-email', (req, res) => {
   const user = findUserByEmailToken('verifyTokenHash', 'verifyTokenExpiresAt', rawToken)
   if (!user) {
     return res.status(400).json({ error: 'bad_token', message: 'Ссылка подтверждения устарела или недействительна' })
+  }
+  if (user.blocked) {
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт заблокирован администратором' })
   }
   user.emailVerified = true
   delete user.verifyTokenHash
@@ -1896,6 +2178,8 @@ app.post('/api/me/password', requireUser, async (req, res) => {
   const { salt, hash } = await hashPassword(next)
   req.user.salt = salt
   req.user.passwordHash = hash
+  // Отзываем ранее выданные reset-ссылки, коды Telegram/2FA-челленджи и pending-настройки
+  revokeUserPendingSecrets(req.user)
   // Завершаем все сессии пользователя и выдаём новую cookie (защита от перехваченной старой сессии)
   for (const [token, session] of Object.entries(db.sessions)) {
     if (session.userId === req.user.id) delete db.sessions[token]
@@ -1982,12 +2266,10 @@ app.post('/api/me/2fa/enable', requireUser, (req, res) => {
   delete req.user.twoFactorPendingExpiresAt
   delete req.user.twoFactorEmailPendingHash
   delete req.user.twoFactorEmailPendingExpiresAt
-  // Пользователь только что подтвердил владение вторым фактором — текущая сессия становится verified.
-  const session = db.sessions[req.sessionToken]
-  if (session) {
-    session.twoFactorAt = new Date().toISOString()
-    if (isAdminUser(req.user)) session.adminSession = true
-  }
+  delete req.user.twoFactorEmailDisableHash
+  delete req.user.twoFactorEmailDisableExpiresAt
+  // Ротируем сессию: старая cookie (возможно украденная до включения 2FA) становится недействительной
+  rotateUserSession(res, req.user.id, { twoFactor: true })
   save()
   res.json({ ok: true, method: 'totp', recoveryCodes, user: publicUser(req.user) })
 })
@@ -2055,13 +2337,45 @@ app.post('/api/me/2fa/email/enable', requireUser, (req, res) => {
   delete req.user.twoFactorPendingExpiresAt
   delete req.user.twoFactorEmailPendingHash
   delete req.user.twoFactorEmailPendingExpiresAt
-  const session = db.sessions[req.sessionToken]
-  if (session) {
-    session.twoFactorAt = new Date().toISOString()
-    if (isAdminUser(req.user)) session.adminSession = true
-  }
+  delete req.user.twoFactorEmailDisableHash
+  delete req.user.twoFactorEmailDisableExpiresAt
+  rotateUserSession(res, req.user.id, { twoFactor: true })
   save()
   res.json({ ok: true, method: 'email', user: publicUser(req.user) })
+})
+
+app.post('/api/me/2fa/email/disable/setup', requireUser, async (req, res) => {
+  if (!checkRateLimit(`2fa-email-disable-setup:${req.user.id}`, 5, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток. Попробуйте позже.' })
+  }
+  if (!twoFactorEnabled(req.user) || twoFactorMethod(req.user) !== 'email') {
+    return res.status(400).json({ error: 'not_email_two_factor', message: 'Включена другая двухфакторная аутентификация' })
+  }
+  if (!req.session?.twoFactorAt) {
+    return res.status(403).json({ error: 'two_factor_required', message: 'Войдите заново с подтверждением 2FA, чтобы изменить защиту аккаунта' })
+  }
+  if (!canDeliverEmail()) {
+    return res.status(503).json({ error: 'email_not_configured', message: 'Отправка писем не настроена на сервере' })
+  }
+  const password = String(req.body?.password || '')
+  if (!password || password.length > 200 || !(await checkPassword(password, req.user))) {
+    return res.status(400).json({ error: 'bad_password', message: 'Неверный пароль' })
+  }
+  const code = generateEmailOtp()
+  const expiresAt = new Date(Date.now() + TWO_FACTOR_SETUP_TTL_MS).toISOString()
+  req.user.twoFactorEmailDisableHash = hashToken(`email-2fa-disable:${req.user.id}:${code}`)
+  req.user.twoFactorEmailDisableExpiresAt = expiresAt
+  save()
+  try {
+    await sendTwoFactorCodeEmail(req.user, code, 'disable')
+  } catch (error) {
+    delete req.user.twoFactorEmailDisableHash
+    delete req.user.twoFactorEmailDisableExpiresAt
+    save()
+    console.error('Не удалось отправить код отключения 2FA на email:', error.message)
+    return res.status(503).json({ error: 'email_send_failed', message: 'Не удалось отправить код на email. Попробуйте позже.' })
+  }
+  res.json({ ok: true, sent: true, email: req.user.email, expiresAt })
 })
 
 app.post('/api/me/2fa/disable', requireUser, async (req, res) => {
@@ -2071,32 +2385,61 @@ app.post('/api/me/2fa/disable', requireUser, async (req, res) => {
   if (!twoFactorEnabled(req.user)) {
     return res.status(400).json({ error: 'not_enabled', message: 'Двухфакторная аутентификация не включена' })
   }
+  if (!req.session?.twoFactorAt) {
+    return res.status(403).json({ error: 'two_factor_required', message: 'Войдите заново с подтверждением 2FA, чтобы изменить защиту аккаунта' })
+  }
   const password = String(req.body?.password || '')
   if (!password || password.length > 200 || !(await checkPassword(password, req.user))) {
     return res.status(400).json({ error: 'bad_password', message: 'Неверный пароль' })
   }
-  if (twoFactorMethod(req.user) !== 'email') {
+  const method = twoFactorMethod(req.user)
+  if (method === 'email') {
+    const pendingHash = req.user.twoFactorEmailDisableHash
+    const pendingExpires = new Date(req.user.twoFactorEmailDisableExpiresAt || 0).getTime()
+    if (!pendingHash || !Number.isFinite(pendingExpires) || pendingExpires <= Date.now()) {
+      return res.status(400).json({ error: 'disable_code_required', message: 'Запросите код подтверждения на email' })
+    }
+    const cleanCode = String(req.body?.code || '').replace(/\s+/g, '')
+    if (!cleanCode) {
+      return res.status(400).json({ error: 'disable_code_required', message: 'Введите код подтверждения из письма' })
+    }
+    if (!/^\d{6}$/.test(cleanCode)
+      || !safeSecretEqual(pendingHash, hashToken(`email-2fa-disable:${req.user.id}:${cleanCode}`))) {
+      return res.status(400).json({ error: 'bad_two_factor_code', message: 'Неверный код из письма' })
+    }
+  } else {
     const result = verifyUserTwoFactor(req.user, req.body?.code)
     if (!result.ok) {
-      return res.status(400).json({ error: 'bad_two_factor_code', message: 'Неверный код подтверждения' })
+      return res.status(400).json({
+        error: 'bad_two_factor_code',
+        message: result.replay ? 'Этот код уже использован — дождитесь следующего' : 'Неверный код подтверждения',
+      })
+    }
+    if (result.kind === 'totp' && Number.isFinite(result.step)) {
+      req.user.twoFactorLastUsedStep = result.step
     }
   }
   delete req.user.twoFactorMethod
   delete req.user.twoFactorSecret
   delete req.user.twoFactorEnabledAt
   delete req.user.twoFactorRecoveryHashes
+  delete req.user.twoFactorLastUsedStep
   delete req.user.twoFactorPendingSecret
   delete req.user.twoFactorPendingExpiresAt
   delete req.user.twoFactorEmailPendingHash
   delete req.user.twoFactorEmailPendingExpiresAt
-  for (const session of Object.values(db.sessions)) {
-    if (session?.userId === req.user.id) delete session.twoFactorAt
-  }
+  delete req.user.twoFactorEmailDisableHash
+  delete req.user.twoFactorEmailDisableExpiresAt
+  revokeUserPendingSecrets(req.user)
+  rotateUserSession(res, req.user.id)
   save()
   res.json({ ok: true, user: publicUser(req.user) })
 })
 
 app.get('/api/me/export', requireUser, (req, res) => {
+  if (DEMO_READONLY && isDemoUser(req.user)) {
+    return res.status(403).json({ error: 'demo_readonly', message: 'Демо-аккаунт доступен только для просмотра.' })
+  }
   if (!checkRateLimit(`export:${req.user.id}`, 10, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
   }
@@ -2176,13 +2519,22 @@ app.delete('/api/me', requireUser, async (req, res) => {
   if (!checkRateLimit(`account-delete:${req.user.id}`, 5, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
   }
+  if (isOwnerUser(req.user)) {
+    return res.status(403).json({ error: 'owner_protected', message: 'Аккаунт владельца сервиса нельзя удалить из профиля' })
+  }
+  if (isAdminUser(req.user) && !db.users.some((u) => u.id !== req.user.id && isAdminUser(u))) {
+    return res.status(400).json({ error: 'last_admin', message: 'Нельзя удалить последнего администратора' })
+  }
   const password = String(req.body?.password || '')
   if (!password || password.length > 200 || !(await checkPassword(password, req.user))) {
     return res.status(400).json({ error: 'bad_password', message: 'Неверный пароль' })
   }
   const userId = req.user.id
   const owned = db.models.filter((m) => m.ownerId === userId)
-  const storedFiles = owned.flatMap((m) => modelStoredFiles(m))
+  const storedFiles = [
+    ...owned.flatMap((m) => modelStoredFiles(m)),
+    ...(req.user.portfolioWorks || []).map((work) => work.storedName).filter(Boolean),
+  ]
   const pendingKeys = Array.from(pendingUploads.entries())
     .filter(([, item]) => item.userId === userId)
     .map(([key]) => key)
@@ -2290,7 +2642,7 @@ app.post('/api/me/telegram/test', requireUser, async (req, res) => {
   }
 })
 
-app.post('/api/telegram/webhook', (req, res) => {
+app.post('/api/telegram/webhook', async (req, res) => {
   if (!isTelegramConfigured()) {
     return res.status(404).json({ error: 'telegram_not_configured' })
   }
@@ -2298,10 +2650,13 @@ app.post('/api/telegram/webhook', (req, res) => {
   if (!safeSecretEqual(provided, getTelegramWebhookSecret())) {
     return res.status(403).json({ error: 'forbidden' })
   }
-  res.json({ ok: true })
-  Promise.resolve()
-    .then(() => handleTelegramUpdate(req.body))
-    .catch((error) => console.error('Telegram webhook handler failed:', error.message))
+  try {
+    await handleTelegramUpdate(req.body)
+    res.json({ ok: true })
+  } catch (error) {
+    console.error('Telegram webhook handler failed:', error.message)
+    res.status(500).json({ error: 'telegram_processing_failed' })
+  }
 })
 
 /* ------------------------------- models -------------------------------- */
@@ -2373,18 +2728,11 @@ app.post('/api/uploads/presign', requireUser, async (req, res) => {
   }
 })
 
-app.post('/api/models', requireUser, jsonUpload, async (req, res) => {
-  if (!checkRateLimit(`model-create:${req.user.id}`, 300, 60 * 60 * 1000)) {
-    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок. Попробуйте позже.' })
-  }
-  if (uploadLocks.has(req.user.id)) {
-    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения текущей загрузки модели' })
-  }
-  uploadLocks.add(req.user.id)
+app.post('/api/models', requireUser, modelUploadGate, jsonUpload, async (req, res) => {
   try {
     await createModel(req, res)
   } finally {
-    uploadLocks.delete(req.user.id)
+    req.releaseModelUpload?.()
   }
 })
 
@@ -2534,80 +2882,104 @@ async function createModel(req, res) {
     })
   }
 
+  const accountOwner = db.users.find((u) => u.id === req.user.id)
+  if (!accountOwner || accountOwner.blocked) {
+    await cleanupDirectUploads()
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт недоступен' })
+  }
+
   const id = crypto.randomUUID()
-  if (!directMode) {
-    storedName = `${id}.stl`
-    await saveUploadFile(storedName, buffer)
-  }
-
-  const savedParts = []
-  for (const item of decodedParts) {
-    const { part, index } = item
-    const partId = crypto.randomUUID()
-    let partStoredName
-    if (directMode) {
-      partStoredName = item.storedKey
-    } else {
-      partStoredName = `${id}-part-${partId}.stl`
-      await saveUploadFile(partStoredName, item.buffer)
+  const savedUploads = []
+  let insertedModel = null
+  try {
+    if (!directMode) {
+      storedName = `${id}.stl`
+      await saveUploadFile(storedName, buffer)
+      savedUploads.push(storedName)
     }
-    const partFileName = String(part.fileName || `part-${index + 1}.stl`).replace(/[\\/:*?"<>|]/g, '_').slice(0, 200)
-    const partName = String(part.name || partFileName.replace(/\.stl$/i, '') || `Деталь ${index + 1}`).trim().slice(0, 160)
-    savedParts.push({
-      id: partId,
-      name: partName,
-      fileName: partFileName,
-      storedName: partStoredName,
-      size: item.size,
-      stats: sanitizeStats(part.stats),
-      meshCheck: {
-        isWatertight: Boolean(part.meshCheck?.isWatertight),
-        openEdges: finiteNumber(part.meshCheck?.openEdges),
-        totalEdges: finiteNumber(part.meshCheck?.totalEdges),
-      },
-    })
-  }
 
-  const model = {
-    id,
-    ownerId: req.user.id,
-    ownerName: req.user.name,
-    name: cleanName,
-    fileName: cleanFileName,
-    storedName,
-    size: mainSize,
-    stats: sanitizeStats(stats),
-    meshCheck: {
-      isWatertight: Boolean(meshCheck?.isWatertight),
-      openEdges: finiteNumber(meshCheck?.openEdges),
-      totalEdges: finiteNumber(meshCheck?.totalEdges),
-    },
-    smoothing: smoothing !== false,
-    parts: savedParts,
-    stones: null,
-    stonesTable: [],
-    thumbnail: sanitizeImageDataUrl(thumbnail, MAX_THUMBNAIL_LENGTH),
-    portfolioVisible: req.body?.portfolioVisible === true,
-    portfolioToken: crypto.randomBytes(20).toString('hex'),
-    shareToken: null,
-    shareRevokedAt: null,
-    shareExpiresAt: null,
-    sharePasswordSalt: null,
-    sharePasswordHash: null,
-    shareDownloadsDisabled: true,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    comments: [],
-    events: [],
-    visitors: {},
-    deletedFor: {},
-    deletedAt: null,
+    const savedParts = []
+    for (const item of decodedParts) {
+      const { part, index } = item
+      const partId = crypto.randomUUID()
+      let partStoredName
+      if (directMode) {
+        partStoredName = item.storedKey
+      } else {
+        partStoredName = `${id}-part-${partId}.stl`
+        await saveUploadFile(partStoredName, item.buffer)
+        savedUploads.push(partStoredName)
+      }
+      const partFileName = String(part.fileName || `part-${index + 1}.stl`).replace(/[\\/:*?"<>|]/g, '_').slice(0, 200)
+      const partName = String(part.name || partFileName.replace(/\.stl$/i, '') || `Деталь ${index + 1}`).trim().slice(0, 160)
+      savedParts.push({
+        id: partId,
+        name: partName,
+        fileName: partFileName,
+        storedName: partStoredName,
+        size: item.size,
+        stats: sanitizeStats(part.stats),
+        meshCheck: sanitizeMeshCheck(part.meshCheck),
+      })
+    }
+
+    const liveOwner = db.users.find((u) => u.id === req.user.id && !u.blocked)
+    if (!liveOwner) throw new Error('account_unavailable')
+
+    const model = {
+      id,
+      ownerId: req.user.id,
+      ownerName: req.user.name,
+      name: cleanName,
+      fileName: cleanFileName,
+      storedName,
+      size: mainSize,
+      stats: sanitizeStats(stats),
+      meshCheck: sanitizeMeshCheck(meshCheck),
+      smoothing: smoothing !== false,
+      parts: savedParts,
+      stones: null,
+      stonesTable: [],
+      thumbnail: sanitizeImageDataUrl(thumbnail, MAX_THUMBNAIL_LENGTH),
+      shareToken: null,
+      shareRevokedAt: null,
+      shareExpiresAt: null,
+      sharePasswordSalt: null,
+      sharePasswordHash: null,
+      shareDownloadsDisabled: true,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      comments: [],
+      events: [],
+      visitors: {},
+      deletedFor: {},
+      deletedAt: null,
+    }
+    db.models.push(model)
+    insertedModel = model
+    for (const key of ownedDirectKeys) forgetPendingUpload(key)
+    save()
+    try {
+      await flushRemoteSave()
+    } catch (error) {
+      console.error('Не удалось сохранить модель в Postgres (будет повтор):', error.message)
+    }
+    res.json({ model: publicModel(model, req.user) })
+  } catch (error) {
+    if (insertedModel) {
+      db.models = db.models.filter((item) => item !== insertedModel)
+    }
+    await Promise.allSettled(savedUploads.map((name) => deleteUploadFile(name)))
+    await cleanupDirectUploads()
+    console.error('Не удалось сохранить модель:', error.message)
+    if (!res.headersSent) {
+      const blocked = error.message === 'account_unavailable'
+      res.status(blocked ? 403 : 500).json({
+        error: blocked ? 'account_blocked' : 'server_error',
+        message: blocked ? 'Аккаунт недоступен' : 'Не удалось сохранить модель',
+      })
+    }
   }
-  db.models.push(model)
-  for (const key of ownedDirectKeys) forgetPendingUpload(key)
-  save()
-  await flushRemoteSave()
-  res.json({ model: publicModel(model, req.user) })
 }
 
 app.get('/api/models/:id', requireUser, (req, res) => {
@@ -2652,10 +3024,6 @@ app.patch('/api/models/:id', requireUser, (req, res) => {
   const name = String(body.name || '').trim()
   if (name) model.name = name.slice(0, 160)
   if (typeof body.smoothing === 'boolean') model.smoothing = body.smoothing
-  if (typeof body.portfolioVisible === 'boolean') {
-    model.portfolioVisible = body.portfolioVisible
-    if (model.portfolioVisible && !model.portfolioToken) model.portfolioToken = crypto.randomBytes(20).toString('hex')
-  }
   if (hasStonesTable) model.stonesTable = nextStonesTable
   model.updatedAt = new Date().toISOString()
   save()
@@ -2679,10 +3047,14 @@ app.get('/api/models/:id/stream', requireUser, (req, res) => {
 app.delete('/api/models/:id', requireUser, async (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
+  if (uploadLocks.has(req.user.id) || stonesLocks.has(model.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения загрузки перед удалением модели' })
+  }
   model.deletedAt = new Date().toISOString()
   model.shareRevokedAt = model.shareRevokedAt || model.deletedAt
   const storedFiles = modelStoredFiles(model)
   save()
+  broadcastModel(model, { kind: 'model-deleted' })
   closeModelStreams(model.id)
   closeStreamSet(ownerModelStreams, model.id)
   const results = await Promise.allSettled(storedFiles.map((storedName) => deleteUploadFile(storedName)))
@@ -2693,6 +3065,9 @@ app.delete('/api/models/:id', requireUser, async (req, res) => {
 })
 
 app.get('/api/models/:id/model', requireUser, async (req, res) => {
+  if (DEMO_READONLY && isDemoUser(req.user)) {
+    return res.status(403).json({ error: 'demo_readonly', message: 'В демо-режиме исходный файл из кабинета недоступен — используйте публичную демо-ссылку.' })
+  }
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
   const resolved = resolveModelFile(model, req.query.part)
@@ -2705,6 +3080,9 @@ app.get('/api/models/:id/model', requireUser, async (req, res) => {
 })
 
 app.get('/api/models/:id/stones', requireUser, async (req, res) => {
+  if (DEMO_READONLY && isDemoUser(req.user)) {
+    return res.status(403).json({ error: 'demo_readonly', message: 'В демо-режиме файлы из кабинета недоступны.' })
+  }
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
   if (!model.stones?.storedName) return res.status(404).json({ error: 'stones_not_found', message: 'Камни не загружены' })
@@ -2764,12 +3142,8 @@ app.post('/api/models/:id/stones/presign', requireUser, async (req, res) => {
   }
 })
 
-app.post('/api/models/:id/stones', requireUser, jsonStones, async (req, res) => {
-  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
-  if (!model) return res.status(404).json({ error: 'not_found' })
-  if (!checkRateLimit(`stones-upload:${req.user.id}`, 60, 10 * 60 * 1000)) {
-    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок камней. Попробуйте позже.' })
-  }
+app.post('/api/models/:id/stones', requireUser, stonesUploadGate, jsonStones, async (req, res) => {
+  const model = req.stonesModel
   const { fileName, dataBase64, directKey } = req.body || {}
   const cleanFileName = String(fileName || 'stones.stl').replace(/[\\/:*?"<>|]/g, '_').slice(0, 200) || 'stones.stl'
   const directMode = typeof directKey === 'string' && directKey.length > 0
@@ -2789,10 +3163,6 @@ app.post('/api/models/:id/stones', requireUser, jsonStones, async (req, res) => 
       }
     }
   }
-  if (stonesLocks.has(model.id)) {
-    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения операции с камнями' })
-  }
-  stonesLocks.add(model.id)
   try {
     if (directMode) {
       if (!isS3Configured()) {
@@ -2832,6 +3202,10 @@ app.post('/api/models/:id/stones', requireUser, jsonStones, async (req, res) => 
       size = decoded.buffer.length
       await saveUploadFile(storedName, decoded.buffer)
     }
+    if (model.deletedAt) {
+      await cleanupNew()
+      return res.status(404).json({ error: 'not_found', message: 'Модель уже удалена' })
+    }
     const { usedBytes } = userStorageUsage(req.user.id)
     const usedWithoutOld = Math.max(0, usedBytes - (Number(model.stones?.size) || 0))
     if (usedWithoutOld + size > MAX_USER_STORAGE_BYTES) {
@@ -2867,14 +3241,14 @@ app.post('/api/models/:id/stones', requireUser, jsonStones, async (req, res) => 
     if (!committed) await cleanupNew()
     if (!res.headersSent) res.status(500).json({ error: 'server_error', message: 'Не удалось сохранить файл камней' })
   } finally {
-    stonesLocks.delete(model.id)
+    req.releaseStonesUpload?.()
   }
 })
 
 app.delete('/api/models/:id/stones', requireUser, async (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
-  if (stonesLocks.has(model.id)) {
+  if (stonesLocks.has(model.id) || uploadLocks.has(req.user.id)) {
     return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения операции с камнями' })
   }
   stonesLocks.add(model.id)
@@ -2911,6 +3285,7 @@ app.post('/api/models/:id/share', requireUser, (req, res) => {
   }
   model.updatedAt = new Date().toISOString()
   save()
+  broadcastModel(model, { kind: 'model-updated' })
   res.json({
     token: model.shareToken,
     shareExpiresAt: model.shareExpiresAt || null,
@@ -2954,7 +3329,7 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
       nextPasswordHash = null
     } else {
       const password = String(raw)
-      if (password.length < 4) return res.status(400).json({ error: 'bad_password', message: 'Пароль на ссылку минимум 4 символа' })
+      if (password.length < 8) return res.status(400).json({ error: 'bad_password', message: 'Пароль на ссылку минимум 8 символов' })
       if (password.length > 100) return res.status(400).json({ error: 'bad_password', message: 'Пароль на ссылку слишком длинный' })
       if (!checkRateLimit(`share-password:${req.user.id}`, 30, 10 * 60 * 1000)) {
         return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто меняете пароль ссылки. Попробуйте позже.' })
@@ -2991,7 +3366,9 @@ app.post('/api/models/:id/share/revoke', requireUser, (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
   model.shareRevokedAt = new Date().toISOString()
+  model.updatedAt = model.shareRevokedAt
   save()
+  broadcastModel(model, { kind: 'model-updated' })
   closeModelStreams(model.id)
   res.json({ ok: true })
 })
@@ -3069,22 +3446,157 @@ app.delete('/api/models/:id/comments/:commentId', requireUser, (req, res) => {
 
 /* ------------------------------- public -------------------------------- */
 
+// Дешёвый общий лимит до поиска токена по моделям (защита от перебора/флуда невалидными токенами)
+app.use('/api/public', (req, res, next) => {
+  if (!checkRateLimit(`public-gate:${req.ip}`, 600, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
+  next()
+})
+
 app.get('/api/public/:token/stream', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
-  if (isPortfolioToken(req.params.token)) {
+  if (req.publicAccess === 'portfolio') {
     return res.status(403).json({ error: 'portfolio_view_readonly', message: 'Портфолио доступно только для просмотра' })
   }
   if (!checkRateLimit(`public-stream:${req.ip}`, 120, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много подключений. Попробуйте позже.' })
   }
-  if (!attachStream(modelStreams, model.id, req, res, { maxTotal: 500, maxPerIp: 6 })) {
+  const previewToken = req.publicAccess === 'preview' ? getPreviewToken(req.params.token) : null
+  if (req.publicAccess === 'preview' && !previewToken) {
+    return res.status(403).json({ error: 'admin_preview_forbidden', message: 'Предпросмотр истёк' })
+  }
+  const previewSession = previewToken ? currentSession(req) : null
+  if (previewToken && !previewSession) {
+    return res.status(403).json({ error: 'admin_preview_forbidden', message: 'Предпросмотр доступен только администратору' })
+  }
+  const streamVisitorId = sanitizeVisitorId(req.headers['x-visitor-id'] || req.query.vid || '')
+  if (req.publicAccess === 'share' && streamVisitorId
+    && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, streamVisitorId)) {
+    return res.status(410).json({ error: 'deleted_for_visitor' })
+  }
+  const rawExpiresAt = req.publicAccess === 'share' && model.shareExpiresAt
+    ? new Date(model.shareExpiresAt).getTime()
+    : 0
+  const streamOptions = { maxTotal: 500, maxPerIp: 6, visitorId: streamVisitorId || '' }
+  if (Number.isFinite(rawExpiresAt) && rawExpiresAt > 0) streamOptions.expiresAt = rawExpiresAt
+  if (previewToken && previewSession) {
+    streamOptions.userId = previewSession.userId
+    streamOptions.sessionToken = previewSession.token
+    const previewExpiry = Number(previewToken.expiresAt) || 0
+    const sessionExpiry = sessionExpiresAt(previewSession)
+    const expiries = [previewExpiry, sessionExpiry].filter((value) => Number.isFinite(value) && value > 0)
+    streamOptions.expiresAt = expiries.length ? Math.min(...expiries) : previewExpiry
+  }
+  if (!attachStream(modelStreams, model.id, req, res, streamOptions)) {
     return res.status(429).json({ error: 'too_many_streams', message: 'Слишком много открытых подключений. Попробуйте позже.' })
   }
 })
 
-function streamProtectedPreview(res, localFile, viewerToken) {
+function createPreviewHeaderStampStream(watermark) {
+  const label = Buffer.alloc(80, 0x20)
+  label.write(String(watermark || 'JewelCast preview').replace(/[^\x20-\x7E]/g, ' ').slice(0, 80), 0, 'ascii')
+  let pending = Buffer.alloc(0)
+  let stamped = false
+  return new Transform({
+    transform(chunk, encoding, callback) {
+      if (stamped) {
+        callback(null, chunk)
+        return
+      }
+      pending = Buffer.concat([pending, chunk])
+      if (pending.length < 80) {
+        callback()
+        return
+      }
+      const out = Buffer.allocUnsafe(pending.length)
+      label.copy(out, 0, 0, 80)
+      pending.copy(out, 80, 80, pending.length)
+      pending = Buffer.alloc(0)
+      stamped = true
+      callback(null, out)
+    },
+    flush(callback) {
+      if (!stamped && pending.length) callback(null, pending)
+      else callback()
+    },
+  })
+}
+
+function createPreviewAsciiStampStream(watermark) {
+  const label = String(watermark || 'JewelCast preview').replace(/[^\x20-\x7E]/g, ' ').slice(0, 72)
+  let buffered = Buffer.alloc(0)
+  let done = false
+  return new Transform({
+    transform(chunk, encoding, callback) {
+      if (done) {
+        callback(null, chunk)
+        return
+      }
+      buffered = Buffer.concat([buffered, chunk])
+      const newline = buffered.indexOf(0x0a)
+      if (newline < 0 && buffered.length < 4096) {
+        callback()
+        return
+      }
+      done = true
+      if (newline < 0) {
+        const out = buffered
+        buffered = Buffer.alloc(0)
+        callback(null, out)
+        return
+      }
+      const rawFirst = buffered.subarray(0, newline)
+      const firstText = rawFirst.toString('utf8').replace(/\r$/, '')
+      if (!/^\s*solid\b/i.test(firstText)) {
+        const out = buffered
+        buffered = Buffer.alloc(0)
+        callback(null, out)
+        return
+      }
+      const eol = rawFirst.length > 0 && rawFirst[rawFirst.length - 1] === 0x0d ? '\r\n' : '\n'
+      const rest = buffered.subarray(newline + 1)
+      buffered = Buffer.alloc(0)
+      const out = Buffer.concat([Buffer.from(`solid ${label}`, 'ascii'), Buffer.from(eol, 'ascii'), rest])
+      callback(null, out)
+    },
+    flush(callback) {
+      if (!done && buffered.length) callback(null, buffered)
+      else callback()
+    },
+  })
+}
+
+async function streamProtectedPreview(res, localFile, viewerToken, watermark = '') {
+  let isBinary = false
+  let isAscii = false
+  try {
+    const stat = await fs.promises.stat(localFile)
+    if (stat.size >= 15) {
+      const handle = await fs.promises.open(localFile, 'r')
+      try {
+        const maxProbe = Math.min(4096, stat.size)
+        const probe = Buffer.alloc(maxProbe)
+        const { bytesRead } = await handle.read(probe, 0, maxProbe, 0)
+        const head = probe.subarray(0, bytesRead)
+        if (bytesRead >= 84 && stat.size >= 84) {
+          const triangles = probe.readUInt32LE(80)
+          isBinary = triangles >= 0 && 84 + triangles * 50 === stat.size
+        }
+        if (!isBinary) {
+          const text = head.toString('utf8')
+          isAscii = /^\s*solid\b/i.test(text) && /\bfacet\s+normal\b/i.test(text)
+        }
+      } finally {
+        await handle.close()
+      }
+    }
+  } catch {
+    isBinary = false
+    isAscii = false
+  }
   res.setHeader('Content-Type', 'application/octet-stream')
   res.setHeader('X-JewelCast-Encoding', 'jc1')
   res.setHeader('Cache-Control', 'no-store')
@@ -3095,6 +3607,18 @@ function streamProtectedPreview(res, localFile, viewerToken) {
     else res.destroy()
   })
   mask.on('error', () => res.destroy())
+  if (isBinary && watermark) {
+    const stamp = createPreviewHeaderStampStream(watermark)
+    stamp.on('error', () => res.destroy())
+    source.pipe(stamp).pipe(mask).pipe(res)
+    return
+  }
+  if (isAscii && watermark) {
+    const stamp = createPreviewAsciiStampStream(watermark)
+    stamp.on('error', () => res.destroy())
+    source.pipe(stamp).pipe(mask).pipe(res)
+    return
+  }
   source.pipe(mask).pipe(res)
 }
 
@@ -3116,14 +3640,15 @@ function requireBrowserContext(req, res) {
   return false
 }
 
-function publicStlWatermark(visitorId, accessToken) {
+function publicStlWatermark(visitorId, accessToken, downloadId = '') {
   const visitor = String(visitorId || '').replace(/[^\x20-\x7E]/g, ' ').trim().slice(0, 16)
   const link = String(accessToken || '').replace(/[^\x20-\x7E]/g, ' ').trim().slice(0, 8)
-  return `JewelCast STL | visitor:${visitor} | link:${link} | allowed download`
+  const id = String(downloadId || '').replace(/[^a-f0-9]/gi, '').slice(0, 12)
+  return `JewelCast STL | visitor:${visitor} | link:${link}${id ? ` | dl:${id}` : ''}`.slice(0, 80)
 }
 
 // Явно разрешённое скачивание тоже помечается водяным знаком в 80-байтном
-// заголовке бинарного STL: файл остаётся валидным, но его источник отслеживается.
+// заголовке бинарного STL или в имени solid для ASCII-STL. Геометрия не меняется.
 async function streamPublicStl(res, localFile, fileName, watermark) {
   let handle = null
   try {
@@ -3135,12 +3660,39 @@ async function streamPublicStl(res, localFile, fileName, watermark) {
     const isBinaryStl = bytesRead === 84
       && stat.size >= 84
       && triangles >= 0
-      && triangles <= 2_000_000_000
+      && triangles <= 3_000_000
       && 84 + triangles * 50 === stat.size
     res.setHeader('Content-Type', 'model/stl')
     res.setHeader('Content-Disposition', contentDisposition(fileName, false))
     res.setHeader('Cache-Control', 'no-store')
     if (!isBinaryStl) {
+      const head = Buffer.alloc(4096)
+      const { bytesRead: headBytes } = await handle.read(head, 0, head.length, 0)
+      const headBuf = head.subarray(0, headBytes)
+      const preview = headBuf.toString('utf8')
+      if (/^\s*solid\b/i.test(preview) && /\bfacet\s+normal\b/i.test(preview)) {
+        let solidPos = 0
+        while (solidPos < headBuf.length && [0x09, 0x0a, 0x0d, 0x20].includes(headBuf[solidPos])) solidPos += 1
+        if (headBuf.subarray(solidPos, solidPos + 5).toString('ascii').toLowerCase() !== 'solid') solidPos = -1
+        const newline = solidPos >= 0 ? headBuf.indexOf(0x0a, solidPos) : -1
+        if (newline > solidPos) {
+          const rawFirst = headBuf.subarray(solidPos, newline)
+          const eol = rawFirst.length > 0 && rawFirst[rawFirst.length - 1] === 0x0d ? '\r\n' : '\n'
+          const label = String(watermark || 'JewelCast STL').replace(/[^\x20-\x7E]/g, ' ').slice(0, 72)
+          const newFirst = Buffer.from(`solid ${label}`, 'ascii')
+          const tailStart = newline + 1
+          const newLength = stat.size - tailStart + newFirst.length + Buffer.byteLength(eol)
+          res.setHeader('Content-Length', String(newLength))
+          res.write(newFirst)
+          res.write(eol)
+          const tail = handle.createReadStream({ start: tailStart, autoClose: true })
+          handle = null
+          res.on('close', () => tail.destroy())
+          tail.on('error', () => res.destroy())
+          tail.pipe(res)
+          return
+        }
+      }
       await handle.close()
       handle = null
       res.sendFile(localFile)
@@ -3207,14 +3759,14 @@ app.get('/api/public/:token', async (req, res) => {
   if (!checkRateLimit(`public-meta:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
-  const preview = Boolean(getPreviewToken(req.params.token))
-  const portfolioView = isPortfolioToken(req.params.token)
+  const preview = req.publicAccess === 'preview'
+  const portfolioView = req.publicAccess === 'portfolio'
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
-  if (!checkRateLimit(`public-meta-visitor-global:${visitorId}`, 120, 10 * 60 * 1000)
-    || !checkRateLimit(`public-meta-visitor:${model.id}:${visitorId}`, 60, 10 * 60 * 1000)
-    || !checkRateLimit(`public-meta-model:${model.id}`, 600, 10 * 60 * 1000)) {
+  if (!checkRateLimit(`public-meta-visitor-global:${visitorId}`, 240, 10 * 60 * 1000)
+    || !checkRateLimit(`public-meta-visitor:${model.id}:${visitorId}`, 180, 10 * 60 * 1000)
+    || !checkRateLimit(`public-meta-model:${model.id}`, 3000, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
   if (preview || portfolioView) {
@@ -3321,14 +3873,13 @@ app.get('/api/public/:token/model', async (req, res) => {
   if (!checkRateLimit(`public-file:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много скачиваний. Попробуйте позже.' })
   }
-  const portfolioView = isPortfolioToken(req.params.token)
+  const previewView = req.publicAccess === 'preview'
+  const portfolioView = req.publicAccess === 'portfolio'
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
-  if (!getPreviewToken(req.params.token) && !portfolioView) {
-    if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
-      return res.status(410).json({ error: 'deleted_for_visitor' })
-    }
+  if (!previewView && !portfolioView && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
+    return res.status(410).json({ error: 'deleted_for_visitor' })
   }
   if (!checkRateLimit(`public-file-visitor:${model.id}:${visitorId}`, 120, 10 * 60 * 1000)
     || !checkRateLimit(`public-file-visitor-global:${visitorId}`, 180, 10 * 60 * 1000)) {
@@ -3336,7 +3887,7 @@ app.get('/api/public/:token/model', async (req, res) => {
   }
   const downloadRequested = req.query.download === '1'
   if (downloadRequested) {
-    if (portfolioView || getPreviewToken(req.params.token)) {
+    if (portfolioView || previewView) {
       return res.status(403).json({ error: 'download_disabled', message: 'Скачивание моделей из портфолио и предпросмотра отключено' })
     }
     if (model.shareDownloadsDisabled) {
@@ -3347,17 +3898,26 @@ app.get('/api/public/:token/model', async (req, res) => {
       return res.status(429).json({ error: 'rate_limited', message: 'Слишком много скачиваний. Попробуйте позже.' })
     }
   }
+  const viewerToken = downloadRequested ? null : requireViewerSession(req, res, model, visitorId)
+  if (!downloadRequested && !viewerToken) return
   const resolved = resolveModelFile(model, req.query.part)
   if (!resolved) return res.status(404).json({ error: 'part_not_found' })
   const localFile = await ensureLocalFile(resolved.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing' })
   if (downloadRequested) {
-    await streamPublicStl(res, localFile, resolved.fileName, publicStlWatermark(visitorId, req.params.token))
+    const downloadId = crypto.randomBytes(6).toString('hex')
+    ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
+    addEvent(model, visitorId, 'download-model', { kind: 'public-download', downloadId })
+    saveSoon()
+    res.setHeader('X-JewelCast-Download-Id', downloadId)
+    await streamPublicStl(res, localFile, resolved.fileName, publicStlWatermark(visitorId, req.params.token, downloadId))
     return
   }
-  const viewerToken = requireViewerSession(req, res, model, visitorId)
-  if (!viewerToken) return
-  streamProtectedPreview(res, localFile, viewerToken)
+  const partTag = req.query.part && req.query.part !== 'assembly'
+    ? `part:${String(req.query.part).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 12)}`
+    : 'model'
+  const previewMark = `JewelCast preview | visitor:${visitorId.slice(0, 16)} | link:${req.params.token.slice(0, 8)} | ${partTag}`
+  await streamProtectedPreview(res, localFile, viewerToken, previewMark)
 })
 
 app.get('/api/public/:token/stones', async (req, res) => {
@@ -3370,22 +3930,31 @@ app.get('/api/public/:token/stones', async (req, res) => {
   if (!model.stones?.storedName) {
     return res.status(404).json({ error: 'stones_not_found', message: 'Камни не загружены' })
   }
+  const previewView = req.publicAccess === 'preview'
+  const portfolioView = req.publicAccess === 'portfolio'
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
-  const localFile = await ensureLocalFile(model.stones.storedName)
-  if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл камней не найден' })
+  if (!previewView && !portfolioView && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
+    return res.status(410).json({ error: 'deleted_for_visitor' })
+  }
+  if (!checkRateLimit(`public-stones-visitor:${model.id}:${visitorId}`, 120, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов камней. Попробуйте позже.' })
+  }
   const viewerToken = requireViewerSession(req, res, model, visitorId, 'stones')
   if (!viewerToken) return
-  streamProtectedPreview(res, localFile, viewerToken)
+  const localFile = await ensureLocalFile(model.stones.storedName)
+  if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл камней не найден' })
+  const previewMark = `JewelCast preview | visitor:${visitorId.slice(0, 16)} | link:${req.params.token.slice(0, 8)} | stones`
+  await streamProtectedPreview(res, localFile, viewerToken, previewMark)
 })
 
 app.post('/api/public/:token/events', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
-  if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'Предпросмотр доступен только для просмотра' })
-  if (isPortfolioToken(req.params.token)) return res.status(403).json({ error: 'portfolio_view_readonly', message: 'Портфолио доступно только для просмотра' })
+  if (req.publicAccess === 'preview') return res.status(403).json({ error: 'admin_preview_readonly', message: 'Предпросмотр доступен только для просмотра' })
+  if (req.publicAccess === 'portfolio') return res.status(403).json({ error: 'portfolio_view_readonly', message: 'Портфолио доступно только для просмотра' })
   if (!checkRateLimit(`public-events:${model.id}:${req.ip}`, 400, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много событий. Попробуйте позже.' })
   }
@@ -3430,7 +3999,7 @@ app.post('/api/public/:token/events', async (req, res) => {
     model.updatedAt = finishedAt
     closeModelStreams(model.id)
     const owner = db.users.find((item) => item.id === model.ownerId)
-    if (owner) {
+    if (owner && !owner.blocked) {
       void notifyNoEdits({ model, owner, visitorLabel: visitor?.label }).catch((error) => {
         console.error('No-edits notification failed:', error.message)
       })
@@ -3447,8 +4016,8 @@ app.post('/api/public/:token/comments', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
-  if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя оставлять правки' })
-  if (isPortfolioToken(req.params.token)) return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя оставлять правки' })
+  if (req.publicAccess === 'preview') return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя оставлять правки' })
+  if (req.publicAccess === 'portfolio') return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя оставлять правки' })
   if (!checkRateLimit(`public-comment:${req.ip}:${model.id}`, 60, 10 * 60 * 1000)
     || !checkRateLimit(`public-comment-model:${model.id}`, 120, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много правок подряд. Попробуйте позже.' })
@@ -3496,11 +4065,13 @@ app.post('/api/public/:token/comments', async (req, res) => {
   save()
   broadcastModel(model, { kind: 'comment-added', commentId: comment.id, authorType: 'client' })
   const owner = db.users.find((item) => item.id === model.ownerId)
-  void notifyNewComment({ model, comment, owner, visitorLabel: visitor?.label }).catch((error) => {
-    console.error('Comment notification failed:', error.message)
-  })
-  if (owner && owner.notifyEmail !== false && owner.emailVerified && canDeliverEmail()) {
-    void sendNewCommentEmail(owner, model, comment, visitor?.label)
+  if (owner && !owner.blocked) {
+    void notifyNewComment({ model, comment, owner, visitorLabel: visitor?.label }).catch((error) => {
+      console.error('Comment notification failed:', error.message)
+    })
+    if (owner.notifyEmail !== false && owner.emailVerified && canDeliverEmail()) {
+      void sendNewCommentEmail(owner, model, comment, visitor?.label)
+    }
   }
   res.json({ comment: publicComment(comment), visitor: visitor ? { label: visitor.label } : null })
 })
@@ -3509,8 +4080,8 @@ app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
-  if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя изменять правки' })
-  if (isPortfolioToken(req.params.token)) return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя изменять правки' })
+  if (req.publicAccess === 'preview') return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя изменять правки' })
+  if (req.publicAccess === 'portfolio') return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя изменять правки' })
   if (!checkRateLimit(`public-comment-delete:${req.ip}`, 120, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
@@ -3533,8 +4104,8 @@ app.post('/api/public/:token/delete', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
-  if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя удалять модель' })
-  if (isPortfolioToken(req.params.token)) return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя удалять модель' })
+  if (req.publicAccess === 'preview') return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя удалять модель' })
+  if (req.publicAccess === 'portfolio') return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя удалять модель' })
   if (!checkRateLimit(`public-delete:${req.ip}`, 60, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
@@ -3545,8 +4116,28 @@ app.post('/api/public/:token/delete', async (req, res) => {
   }
   ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
   addEvent(model, visitorId, 'delete')
+  const streamSet = modelStreams.get(model.id)
+  if (streamSet) {
+    closeStreamClients(streamSet, (client) => client.visitorId === visitorId)
+  }
   save()
   res.json({ ok: true })
+})
+
+app.get('/api/portfolio/:userId/works/:workId/image', async (req, res) => {
+  if (!checkRateLimit(`portfolio-image:${req.ip}`, 1200, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
+  const user = db.users.find((item) => item.id === req.params.userId)
+  if (!user || user.blocked) return res.status(404).json({ error: 'not_found', message: 'Работа не найдена' })
+  const work = (user.portfolioWorks || []).find((item) => item.id === req.params.workId)
+  if (!work?.storedName) return res.status(404).json({ error: 'not_found', message: 'Работа не найдена' })
+  const localFile = await ensureLocalFile(work.storedName)
+  if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл работы не найден' })
+  res.setHeader('Content-Type', work.mime || 'image/jpeg')
+  res.setHeader('Cache-Control', 'public, max-age=300')
+  res.setHeader('Content-Disposition', `inline; filename="work-${String(work.id).replace(/[^a-zA-Z0-9_-]/g, '')}.${work.ext || 'jpg'}"`)
+  res.sendFile(localFile)
 })
 
 app.get('/api/portfolio/:userId', (req, res) => {
@@ -3554,25 +4145,9 @@ app.get('/api/portfolio/:userId', (req, res) => {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
   const user = db.users.find((item) => item.id === req.params.userId)
-  if (!user) return res.status(404).json({ error: 'not_found', message: 'Дизайнер не найден' })
-  let tokensChanged = false
-  const models = db.models
-    .filter((m) => m.ownerId === user.id && !m.deletedAt && m.portfolioVisible)
-    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
-    .map((m) => {
-      if (ensurePortfolioToken(m)) tokensChanged = true
-      return {
-        id: m.id,
-        name: m.name,
-        thumbnail: modelThumbnail(m),
-        size: m.size,
-        stats: m.stats,
-        createdAt: m.createdAt,
-        portfolioToken: m.portfolioToken,
-      }
-    })
-  if (tokensChanged) save()
+  if (!user || user.blocked) return res.status(404).json({ error: 'not_found', message: 'Дизайнер не найден' })
   const pub = publicUser(user)
+  const works = portfolioWorksFor(user).sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
   res.json({
     designer: {
       id: pub.id,
@@ -3583,8 +4158,84 @@ app.get('/api/portfolio/:userId', (req, res) => {
       portfolioLinks: pub.portfolioLinks,
       createdAt: pub.createdAt,
     },
-    models,
+    works,
   })
+})
+
+app.post('/api/me/portfolio/works', requireUser, async (req, res) => {
+  if (!checkRateLimit(`portfolio-work-upload:${req.user.id}`, 12, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок работ. Попробуйте позже.' })
+  }
+  const works = ensurePortfolioWorks(req.user)
+  if (works.length >= MAX_PORTFOLIO_WORKS) {
+    return res.status(409).json({ error: 'too_many_works', message: `Можно добавить не больше ${MAX_PORTFOLIO_WORKS} работ` })
+  }
+  const parsed = parsePortfolioImage(req.body?.imageDataUrl)
+  if (!parsed) {
+    return res.status(400).json({ error: 'bad_image', message: 'Загрузите изображение JPEG, PNG или WebP до 2 МБ' })
+  }
+  const title = String(req.body?.title || '').trim().slice(0, 80) || 'Работа'
+  const description = String(req.body?.description || '').trim().slice(0, 400)
+  const width = portfolioDimension(req.body?.width)
+  const height = portfolioDimension(req.body?.height)
+  const id = crypto.randomUUID()
+  const storedName = `portfolio-${req.user.id}-${id}.${parsed.ext}`
+  try {
+    await saveUploadFile(storedName, parsed.buffer)
+  } catch (error) {
+    console.error('Не удалось сохранить работу портфолио:', error.message)
+    return res.status(502).json({ error: 'storage_unavailable', message: 'Не удалось сохранить изображение. Попробуйте позже.' })
+  }
+  const work = {
+    id,
+    title,
+    description,
+    storedName,
+    mime: parsed.mime,
+    ext: parsed.ext,
+    size: parsed.buffer.length,
+    width,
+    height,
+    createdAt: new Date().toISOString(),
+  }
+  works.push(work)
+  save()
+  res.json({
+    ok: true,
+    work: portfolioWorksFor(req.user).find((item) => item.id === id),
+    user: publicUser(req.user),
+  })
+})
+
+app.patch('/api/me/portfolio/works/:workId', requireUser, (req, res) => {
+  const works = ensurePortfolioWorks(req.user)
+  const work = works.find((item) => item.id === req.params.workId)
+  if (!work) return res.status(404).json({ error: 'not_found', message: 'Работа не найдена' })
+  const body = req.body || {}
+  if (typeof body.title === 'string') work.title = body.title.trim().slice(0, 80) || 'Работа'
+  if (typeof body.description === 'string') work.description = body.description.trim().slice(0, 400)
+  save()
+  res.json({
+    ok: true,
+    work: portfolioWorksFor(req.user).find((item) => item.id === work.id),
+    user: publicUser(req.user),
+  })
+})
+
+app.delete('/api/me/portfolio/works/:workId', requireUser, async (req, res) => {
+  const works = ensurePortfolioWorks(req.user)
+  const index = works.findIndex((item) => item.id === req.params.workId)
+  if (index < 0) return res.status(404).json({ error: 'not_found', message: 'Работа не найдена' })
+  const [work] = works.splice(index, 1)
+  save()
+  if (work?.storedName) {
+    try {
+      await deleteUploadFile(work.storedName)
+    } catch (error) {
+      console.error('Не удалось удалить файл работы портфолио:', error.message)
+    }
+  }
+  res.json({ ok: true, user: publicUser(req.user) })
 })
 
 /* ------------------------------ static --------------------------------- */
@@ -3600,10 +4251,11 @@ app.get('/api/health', async (req, res) => {
     }
     dbOk = healthPingCache.ok
   }
-  res.json({
-    ok: true,
+  const healthy = !pgConfigured || (isPgReady() && dbOk)
+  res.status(healthy ? 200 : 503).json({
+    ok: healthy,
     storage: pgConfigured ? (isPgReady() ? 'postgres' : 'degraded') : 'local',
-    db: pgConfigured ? (dbOk ? 'ok' : 'error') : 'local',
+    db: pgConfigured ? (dbOk && isPgReady() ? 'ok' : 'error') : 'local',
     files: getFileStorageBackend(),
   })
 })
@@ -3670,10 +4322,12 @@ app.use('/api/admin', (req, res, next) => {
 app.use('/api/admin', requireAdmin, createAdminRouter({
   metrics,
   streamCounts: adminStreamCounts,
-  closeUserStreams: (userId) => closeStreamSet(userStreams, userId),
+  closeUserStreams: (userId) => closeUserAuthStreams(userId),
   closeOwnerModelStreams: (modelId) => closeStreamSet(ownerModelStreams, modelId),
   closeModelStreams,
   checkRateLimit,
+  revokeUserSecrets: (user) => revokeUserPendingSecrets(user),
+  isModelUploadBusy: (model) => uploadLocks.has(model.ownerId) || stonesLocks.has(model.id) || activeLargeUploads.has(model.ownerId),
 }))
 
 app.use('/api', (req, res) => {
@@ -3751,6 +4405,7 @@ await hydrateFromPostgres()
 if (pruneSessions()) save()
 migrateSecurityState()
 await seedDemo()
+removeLegacyModelPortfolio()
 await purgeExpiredDeletedModels()
 await hydratePendingUploads()
 await flushRemoteSave()
@@ -3763,10 +4418,16 @@ const server = app.listen(PORT, HOST, () => {
   console.log(
     `JewelCast API: http://${HOST}:${PORT} (db: ${pgConfigured ? 'postgres' : 'local'}, files: ${getFileStorageBackend()})`,
   )
+  if (isProductionLike && !app.get('trust proxy') && String(HOST) === '0.0.0.0') {
+    console.warn('TRUST_PROXY не включён: за reverse-proxy задайте TRUST_PROXY=1, иначе IP-лимиты будут общими для всех клиентов')
+  }
   if (isTelegramConfigured()) {
     void initTelegram().catch((error) => console.error('Telegram init failed:', error.message))
   }
 })
+server.headersTimeout = 20_000
+server.requestTimeout = 180_000
+server.keepAliveTimeout = 65_000
 
 let shuttingDown = false
 async function shutdown(signal) {

@@ -1,11 +1,18 @@
 const VISITOR_KEY = 'jewelcast_visitor_id'
 const VISITOR_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{7,99}$/
 const RESERVED_VISITOR_IDS = new Set(['__proto__', 'prototype', 'constructor'])
+const REQUEST_TIMEOUT_MS = 30_000
+const NETWORK_ERROR_MESSAGE = 'Нет связи с сервером. Проверьте подключение и повторите.'
+const TIMEOUT_ERROR_MESSAGE = 'Сервер не отвечает. Попробуйте ещё раз.'
 let memoryVisitorId = ''
 let linkPassword = ''
 
 function isValidVisitorId(value) {
   return typeof value === 'string' && VISITOR_ID_PATTERN.test(value) && !RESERVED_VISITOR_IDS.has(value)
+}
+
+function encodePathSegment(value) {
+  return encodeURIComponent(String(value ?? ''))
 }
 
 export function setLinkPassword(value) {
@@ -23,12 +30,17 @@ function randomId() {
 }
 
 export function getVisitorId() {
+  let stored = null
   try {
-    const stored = localStorage.getItem(VISITOR_KEY)
-    if (isValidVisitorId(stored)) return stored
+    stored = localStorage.getItem(VISITOR_KEY)
   } catch {
-    if (isValidVisitorId(memoryVisitorId)) return memoryVisitorId
+    // localStorage недоступен (приватный режим/запрет) — работаем с id в памяти вкладки
   }
+  if (isValidVisitorId(stored)) {
+    memoryVisitorId = stored
+    return stored
+  }
+  if (isValidVisitorId(memoryVisitorId)) return memoryVisitorId
   let id = randomId()
   if (!isValidVisitorId(id)) {
     id = `visitor-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
@@ -51,38 +63,114 @@ export class ApiError extends Error {
   }
 }
 
+function isPublicOrAuthEndpoint(path) {
+  const pathname = String(path).split('?')[0]
+  return (
+    pathname === '/api/auth' ||
+    pathname.startsWith('/api/auth/') ||
+    pathname === '/api/public' ||
+    pathname.startsWith('/api/public/') ||
+    pathname === '/api/config' ||
+    pathname === '/api/health'
+  )
+}
+
+function notifyUnauthorized() {
+  try {
+    if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+    const EventCtor = typeof CustomEvent === 'function' ? CustomEvent : window.CustomEvent
+    if (typeof EventCtor !== 'function') return
+    window.dispatchEvent(new EventCtor('jc:unauthorized'))
+  } catch {
+    // событие не должно ломать обработку ошибки API
+  }
+}
+
 async function request(path, options = {}) {
-  const { method = 'GET', body, headers = {}, raw = false } = options
+  const { method = 'GET', body, headers = {}, raw = false, signal } = options
   const finalHeaders = { ...headers }
   if (body !== undefined && !(body instanceof FormData)) {
     finalHeaders['Content-Type'] = 'application/json'
   }
-  const response = await fetch(path, {
-    method,
-    credentials: 'include',
-    headers: finalHeaders,
-    body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
-  })
-  if (raw) {
-    if (!response.ok) throw new ApiError('Ошибка запроса', response.status)
-    return response
+  const requestBody = body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body)
+  const controller = new AbortController()
+  let timedOut = false
+  const timeoutId = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, REQUEST_TIMEOUT_MS)
+  const handleExternalAbort = () => controller.abort()
+  if (signal) {
+    if (signal.aborted) controller.abort()
+    else signal.addEventListener('abort', handleExternalAbort, { once: true })
   }
-  let data = null
   try {
-    data = await response.json()
+    let response
+    try {
+      response = await fetch(path, {
+        method,
+        credentials: 'include',
+        headers: finalHeaders,
+        body: requestBody,
+        signal: controller.signal,
+      })
+    } catch (error) {
+      if (timedOut) throw new ApiError(TIMEOUT_ERROR_MESSAGE, 0)
+      if (signal?.aborted) throw error
+      throw new ApiError(NETWORK_ERROR_MESSAGE, 0)
+    }
+    if (raw) {
+      if (!response.ok) {
+        let data = null
+        try {
+          data = await response.json()
+        } catch {
+          if (timedOut) throw new ApiError(TIMEOUT_ERROR_MESSAGE, 0)
+          data = null
+        }
+        const apiError = new ApiError(data?.message || 'Ошибка запроса', response.status, data)
+        if (response.status === 401 && !isPublicOrAuthEndpoint(path)) notifyUnauthorized()
+        throw apiError
+      }
+      return response
+    }
+    let data = null
+    try {
+      data = await response.json()
+    } catch {
+      if (timedOut) throw new ApiError(TIMEOUT_ERROR_MESSAGE, 0)
+      data = null
+    }
+    if (!response.ok) {
+      const apiError = new ApiError(data?.message || 'Что-то пошло не так', response.status, data)
+      if (response.status === 401 && !isPublicOrAuthEndpoint(path)) notifyUnauthorized()
+      throw apiError
+    }
+    return data
+  } catch (error) {
+    if (error instanceof ApiError) throw error
+    if (timedOut) throw new ApiError(TIMEOUT_ERROR_MESSAGE, 0)
+    if (signal?.aborted) throw error
+    throw new ApiError(NETWORK_ERROR_MESSAGE, 0)
+  } finally {
+    clearTimeout(timeoutId)
+    if (signal) signal.removeEventListener('abort', handleExternalAbort)
+  }
+}
+
+function getReferrerOrigin() {
+  if (typeof document === 'undefined' || !document.referrer) return ''
+  try {
+    return new URL(document.referrer).origin
   } catch {
-    data = null
+    return ''
   }
-  if (!response.ok) {
-    throw new ApiError(data?.message || 'Что-то пошло не так', response.status, data)
-  }
-  return data
 }
 
 export function getVisitorHeaders() {
   const headers = {
     'x-visitor-id': getVisitorId(),
-    'x-referrer': typeof document !== 'undefined' ? String(document.referrer || '').slice(0, 300) : '',
+    'x-referrer': getReferrerOrigin(),
   }
   if (linkPassword) headers['x-link-password'] = linkPassword
   return headers
@@ -111,6 +199,8 @@ export const api = {
   enableTwoFactor: (code) => request('/api/me/2fa/enable', { method: 'POST', body: { code } }),
   setupEmailTwoFactor: (password) => request('/api/me/2fa/email/setup', { method: 'POST', body: { password } }),
   enableEmailTwoFactor: (code) => request('/api/me/2fa/email/enable', { method: 'POST', body: { code } }),
+  setupEmailTwoFactorDisable: (password) =>
+    request('/api/me/2fa/email/disable/setup', { method: 'POST', body: { password } }),
   disableTwoFactor: (payload) => request('/api/me/2fa/disable', { method: 'POST', body: payload }),
   forgotPassword: (email) => request('/api/auth/forgot-password', { method: 'POST', body: { email } }),
   resetPassword: (payload) => request('/api/auth/reset-password', { method: 'POST', body: payload }),
@@ -120,27 +210,32 @@ export const api = {
   deleteAccount: (password) => request('/api/me', { method: 'DELETE', body: { password } }),
 
   listModels: () => request('/api/models'),
-  getModel: (id) => request(`/api/models/${id}`),
+  getModel: (id) => request(`/api/models/${encodePathSegment(id)}`),
   uploadModel: (payload) => request('/api/models', { method: 'POST', body: payload }),
   presignUpload: (payload) => request('/api/uploads/presign', { method: 'POST', body: payload }),
-  presignStones: (id, payload) => request(`/api/models/${id}/stones/presign`, { method: 'POST', body: payload }),
-  uploadStones: (id, payload) => request(`/api/models/${id}/stones`, { method: 'POST', body: payload }),
-  deleteStones: (id) => request(`/api/models/${id}/stones`, { method: 'DELETE' }),
-  renameModel: (id, name) => request(`/api/models/${id}`, { method: 'PATCH', body: { name } }),
-  updateModel: (id, patch) => request(`/api/models/${id}`, { method: 'PATCH', body: patch }),
-  deleteModel: (id) => request(`/api/models/${id}`, { method: 'DELETE' }),
-  shareModel: (id) => request(`/api/models/${id}/share`, { method: 'POST' }),
-  updateShare: (id, payload) => request(`/api/models/${id}/share`, { method: 'PATCH', body: payload }),
-  revokeShare: (id) => request(`/api/models/${id}/share/revoke`, { method: 'POST' }),
-  addDesignerComment: (id, payload) => request(`/api/models/${id}/comments`, { method: 'POST', body: payload }),
+  presignStones: (id, payload) => request(`/api/models/${encodePathSegment(id)}/stones/presign`, { method: 'POST', body: payload }),
+  uploadStones: (id, payload) => request(`/api/models/${encodePathSegment(id)}/stones`, { method: 'POST', body: payload }),
+  deleteStones: (id) => request(`/api/models/${encodePathSegment(id)}/stones`, { method: 'DELETE' }),
+  renameModel: (id, name) => request(`/api/models/${encodePathSegment(id)}`, { method: 'PATCH', body: { name } }),
+  updateModel: (id, patch) => request(`/api/models/${encodePathSegment(id)}`, { method: 'PATCH', body: patch }),
+  deleteModel: (id) => request(`/api/models/${encodePathSegment(id)}`, { method: 'DELETE' }),
+  shareModel: (id) => request(`/api/models/${encodePathSegment(id)}/share`, { method: 'POST' }),
+  updateShare: (id, payload) => request(`/api/models/${encodePathSegment(id)}/share`, { method: 'PATCH', body: payload }),
+  revokeShare: (id) => request(`/api/models/${encodePathSegment(id)}/share/revoke`, { method: 'POST' }),
+  addDesignerComment: (id, payload) => request(`/api/models/${encodePathSegment(id)}/comments`, { method: 'POST', body: payload }),
   resolveComment: (id, commentId, resolved) =>
-    request(`/api/models/${id}/comments/${commentId}`, { method: 'PATCH', body: { resolved } }),
+    request(`/api/models/${encodePathSegment(id)}/comments/${encodePathSegment(commentId)}`, { method: 'PATCH', body: { resolved } }),
   updateComment: (id, commentId, patch) =>
-    request(`/api/models/${id}/comments/${commentId}`, { method: 'PATCH', body: patch }),
+    request(`/api/models/${encodePathSegment(id)}/comments/${encodePathSegment(commentId)}`, { method: 'PATCH', body: patch }),
   deleteComment: (id, commentId) =>
-    request(`/api/models/${id}/comments/${commentId}`, { method: 'DELETE' }),
+    request(`/api/models/${encodePathSegment(id)}/comments/${encodePathSegment(commentId)}`, { method: 'DELETE' }),
 
-  getPortfolio: (userId) => request(`/api/portfolio/${userId}`),
+  getPortfolio: (userId) => request(`/api/portfolio/${encodePathSegment(userId)}`),
+  uploadPortfolioWork: (payload) => request('/api/me/portfolio/works', { method: 'POST', body: payload }),
+  updatePortfolioWork: (workId, payload) =>
+    request(`/api/me/portfolio/works/${encodePathSegment(workId)}`, { method: 'PATCH', body: payload }),
+  deletePortfolioWork: (workId) =>
+    request(`/api/me/portfolio/works/${encodePathSegment(workId)}`, { method: 'DELETE' }),
 
   adminOverview: () => request('/api/admin/overview'),
   adminAnalytics: (days) => request(`/api/admin/analytics?days=${encodeURIComponent(days)}`),
@@ -165,36 +260,36 @@ export const api = {
     }
     return request(`/api/admin/audit?${query.toString()}`)
   },
-  adminBlockUser: (userId, payload) => request(`/api/admin/users/${encodeURIComponent(userId)}/block`, { method: 'POST', body: payload }),
-  adminRevokeSessions: (userId) => request(`/api/admin/users/${encodeURIComponent(userId)}/revoke-sessions`, { method: 'POST' }),
-  adminRevokeModelLink: (modelId) => request(`/api/admin/models/${encodeURIComponent(modelId)}/revoke-link`, { method: 'POST' }),
-  adminDeleteModel: (modelId) => request(`/api/admin/models/${encodeURIComponent(modelId)}`, { method: 'DELETE' }),
+  adminBlockUser: (userId, payload) => request(`/api/admin/users/${encodePathSegment(userId)}/block`, { method: 'POST', body: payload }),
+  adminRevokeSessions: (userId) => request(`/api/admin/users/${encodePathSegment(userId)}/revoke-sessions`, { method: 'POST' }),
+  adminRevokeModelLink: (modelId) => request(`/api/admin/models/${encodePathSegment(modelId)}/revoke-link`, { method: 'POST' }),
+  adminDeleteModel: (modelId) => request(`/api/admin/models/${encodePathSegment(modelId)}`, { method: 'DELETE' }),
   adminAdmins: () => request('/api/admin/admins'),
-  adminPreviewModel: (modelId) => request(`/api/admin/models/${encodeURIComponent(modelId)}/preview`, { method: 'POST' }),
+  adminPreviewModel: (modelId) => request(`/api/admin/models/${encodePathSegment(modelId)}/preview`, { method: 'POST' }),
   adminAddAdmin: (email) => request('/api/admin/admins', { method: 'POST', body: { email } }),
-  adminRemoveAdmin: (userId) => request(`/api/admin/admins/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
+  adminRemoveAdmin: (userId) => request(`/api/admin/admins/${encodePathSegment(userId)}`, { method: 'DELETE' }),
 
-  publicMeta: (token) => request(`/api/public/${token}`, { headers: visitorHeaders() }),
+  publicMeta: (token) => request(`/api/public/${encodePathSegment(token)}`, { headers: visitorHeaders() }),
   publicComment: (token, payload) =>
-    request(`/api/public/${token}/comments`, {
+    request(`/api/public/${encodePathSegment(token)}/comments`, {
       method: 'POST',
       headers: visitorHeaders(),
       body: { ...payload, visitorId: getVisitorId() },
     }),
   publicDeleteComment: (token, commentId) =>
-    request(`/api/public/${token}/comments/${commentId}`, {
+    request(`/api/public/${encodePathSegment(token)}/comments/${encodePathSegment(commentId)}`, {
       method: 'DELETE',
       headers: visitorHeaders(),
       body: { visitorId: getVisitorId() },
     }),
   publicDelete: (token) =>
-    request(`/api/public/${token}/delete`, {
+    request(`/api/public/${encodePathSegment(token)}/delete`, {
       method: 'POST',
       headers: visitorHeaders(),
       body: { visitorId: getVisitorId() },
     }),
   publicEvent: (token, payload) =>
-    request(`/api/public/${token}/events`, {
+    request(`/api/public/${encodePathSegment(token)}/events`, {
       method: 'POST',
       headers: visitorHeaders(),
       body: { ...payload, visitorId: getVisitorId() },
@@ -206,7 +301,8 @@ export function formatBytes(bytes) {
   const units = ['Б', 'КБ', 'МБ', 'ГБ']
   const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
   const value = bytes / 1024 ** i
-  return `${value.toFixed(value >= 10 || i === 0 ? 0 : 1)} ${units[i]}`
+  const maximumFractionDigits = value >= 10 || i === 0 ? 0 : 1
+  return `${value.toLocaleString('ru-RU', { maximumFractionDigits })} ${units[i]}`
 }
 
 export function formatDate(value) {

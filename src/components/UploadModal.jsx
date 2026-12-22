@@ -2,8 +2,30 @@ import { useEffect, useRef, useState } from 'react'
 import Modal from './ui/Modal'
 import { Spinner } from './ui/Bits'
 import { api } from '../api'
-import { prepareModelUpload, fileToBase64 } from '../upload'
+import {
+  prepareModelUpload,
+  fileToBase64,
+  MAX_MODEL_TOTAL_BYTES,
+  MAX_MODEL_PARTS,
+} from '../upload'
 import { UploadIcon, PlusIcon, TrashIcon } from './ui/icons'
+
+function isStlFile(file) {
+  return typeof file?.name === 'string' && file.name.toLowerCase().endsWith('.stl')
+}
+
+function describeRequestError(error, fallback) {
+  const message = typeof error?.message === 'string' ? error.message.trim() : ''
+  const status = Number(error?.status)
+  const hasServerMessage = message && message !== 'Что-то пошло не так' && message !== 'Ошибка запроса'
+  if (status === 403) return hasServerMessage ? message : 'Недостаточно прав для этого действия'
+  if (status === 429) return hasServerMessage ? message : 'Слишком много запросов. Попробуйте позже.'
+  if (status === 401) return hasServerMessage ? message : 'Сессия истекла — войдите заново'
+  if (!status && (error instanceof TypeError || /failed to fetch|networkerror|network request failed|load failed/i.test(message))) {
+    return 'Нет связи с сервером. Проверьте подключение и попробуйте ещё раз.'
+  }
+  return message || fallback
+}
 
 export default function UploadModal({ open, onClose, onUploaded, portfolioDefault = false }) {
   const [prepared, setPrepared] = useState(null)
@@ -16,9 +38,31 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
   const [directUpload, setDirectUpload] = useState(false)
   const mainInputRef = useRef(null)
   const partsInputRef = useRef(null)
+  const aliveRef = useRef(true)
+  const openRef = useRef(open)
+  const pickLockRef = useRef(false)
+  const partsLockRef = useRef(false)
+  const uploadLockRef = useRef(false)
+  const pickSeqRef = useRef(0)
+  const partsSeqRef = useRef(0)
+  const uploadSeqRef = useRef(0)
 
   useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    openRef.current = open
     if (!open) {
+      pickSeqRef.current += 1
+      partsSeqRef.current += 1
+      uploadSeqRef.current += 1
+      pickLockRef.current = false
+      partsLockRef.current = false
+      uploadLockRef.current = false
       setPrepared(null)
       setParts([])
       setBusy(false)
@@ -43,57 +87,111 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
   }, [open])
 
   const pickAssembly = async (file) => {
-    if (!file) return
+    if (!file || pickLockRef.current || partsLockRef.current || uploadLockRef.current) return
+    const seq = ++pickSeqRef.current
+    pickLockRef.current = true
     setError('')
     setBusy(true)
     setPhase('Читаем сборку и считаем объём…')
     try {
       const data = await prepareModelUpload(file, { withThumbnail: true })
+      if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
       setPrepared(data)
     } catch (err) {
-      setError(err.message || 'Не удалось прочитать STL')
+      if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
+      setError(describeRequestError(err, 'Не удалось прочитать STL'))
       setPrepared(null)
     } finally {
-      setBusy(false)
-      setPhase('')
+      if (seq === pickSeqRef.current) {
+        pickLockRef.current = false
+        if (aliveRef.current && openRef.current) {
+          setBusy(false)
+          setPhase('')
+        }
+      }
     }
   }
 
   const addParts = async (files) => {
-    const list = Array.from(files || []).filter((file) => file.name.toLowerCase().endsWith('.stl'))
-    if (!list.length) return
+    if (partsLockRef.current || pickLockRef.current || uploadLockRef.current) return
+    const all = Array.from(files || [])
+    if (!all.length) return
+    const list = all.filter(isStlFile)
+    if (!list.length) {
+      setError('Поддерживаются только STL-файлы')
+      return
+    }
+    if (parts.length + list.length > MAX_MODEL_PARTS) {
+      setError(`Слишком много деталей: максимум ${MAX_MODEL_PARTS}`)
+      return
+    }
+    const totalBytes = (prepared?.file?.size || 0)
+      + parts.reduce((sum, part) => sum + (part.file?.size || 0), 0)
+      + list.reduce((sum, file) => sum + (file.size || 0), 0)
+    if (totalBytes > MAX_MODEL_TOTAL_BYTES) {
+      setError('Суммарный размер сборки и деталей больше 200 МБ')
+      return
+    }
+    const seq = ++partsSeqRef.current
+    partsLockRef.current = true
     setPartsBusy(true)
     setError('')
+    const added = []
+    const failed = all
+      .filter((file) => !isStlFile(file))
+      .map((file) => `${file?.name || 'файл'}: поддерживаются только STL-файлы`)
     try {
-      const added = []
       for (const file of list) {
-        const data = await prepareModelUpload(file, { withThumbnail: false })
-        added.push({
-          name: data.name,
-          fileName: data.fileName,
-          file: data.file,
-          stats: data.stats,
-          meshCheck: data.meshCheck,
-        })
+        if (!aliveRef.current || !openRef.current || seq !== partsSeqRef.current) return
+        try {
+          const data = await prepareModelUpload(file, { withThumbnail: false })
+          added.push({
+            name: data.name,
+            fileName: data.fileName,
+            file: data.file,
+            stats: data.stats,
+            meshCheck: data.meshCheck,
+          })
+        } catch (err) {
+          failed.push(`${file.name || 'файл'}: ${err?.message || 'не удалось прочитать'}`)
+        }
       }
-      setParts((current) => [...current, ...added])
-    } catch (err) {
-      setError(err.message || 'Не удалось прочитать деталь')
+      if (!aliveRef.current || !openRef.current || seq !== partsSeqRef.current) return
+      if (added.length) setParts((current) => [...current, ...added])
+      if (failed.length) {
+        setError(failed.length === 1
+          ? `Не удалось добавить деталь ${failed[0]}`
+          : `Не удалось добавить детали: ${failed.join('; ')}`)
+      }
     } finally {
-      setPartsBusy(false)
+      if (seq === partsSeqRef.current) {
+        partsLockRef.current = false
+        if (aliveRef.current && openRef.current) setPartsBusy(false)
+      }
     }
   }
 
   const upload = async () => {
-    if (!prepared) return
+    if (!prepared || uploadLockRef.current || pickLockRef.current || partsLockRef.current) return
+    const selected = prepared
+    const selectedParts = parts
+    const totalBytes = (selected.file?.size || 0)
+      + selectedParts.reduce((sum, part) => sum + (part.file?.size || 0), 0)
+    if (totalBytes > MAX_MODEL_TOTAL_BYTES) {
+      setError('Суммарный размер сборки и деталей больше 200 МБ')
+      return
+    }
+    const seq = ++uploadSeqRef.current
+    uploadLockRef.current = true
+    const stillCurrent = () => aliveRef.current && openRef.current && seq === uploadSeqRef.current
     setBusy(true)
-    setPhase(parts.length ? 'Загружаем сборку и детали…' : (portfolioDefault ? 'Загружаем модель в портфолио…' : 'Загружаем модель в библиотеку…'))
+    setPhase(selectedParts.length ? 'Загружаем сборку и детали…' : (portfolioDefault ? 'Загружаем модель в портфолио…' : 'Загружаем модель в библиотеку…'))
     setError('')
     try {
       let payload
       if (directUpload) {
         const uploadDirectFile = async (file, fileName) => {
-          setPhase(`Загружаем ${fileName} в хранилище…`)
+          if (stillCurrent()) setPhase(`Загружаем ${fileName} в хранилище…`)
           const presigned = await api.presignUpload({ fileName, size: file.size })
           const response = await fetch(presigned.uploadUrl, {
             method: presigned.method || 'PUT',
@@ -103,9 +201,11 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
           if (!response.ok) throw new Error(`Не удалось загрузить ${fileName} в хранилище (${response.status})`)
           return presigned.key
         }
-        const directKey = await uploadDirectFile(prepared.file, prepared.fileName)
+        const directKey = await uploadDirectFile(selected.file, selected.fileName)
+        if (!stillCurrent()) return
         const directParts = []
-        for (const part of parts) {
+        for (const part of selectedParts) {
+          if (!stillCurrent()) return
           const storedKey = await uploadDirectFile(part.file, part.fileName)
           directParts.push({
             name: part.name,
@@ -116,18 +216,19 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
           })
         }
         payload = {
-          name: prepared.name,
-          fileName: prepared.fileName,
+          name: selected.name,
+          fileName: selected.fileName,
           directKey,
-          thumbnail: prepared.thumbnail,
-          stats: prepared.stats,
-          meshCheck: prepared.meshCheck,
+          thumbnail: selected.thumbnail,
+          stats: selected.stats,
+          meshCheck: selected.meshCheck,
           parts: directParts,
         }
       } else {
-        setPhase('Кодируем файлы…')
+        if (stillCurrent()) setPhase('Кодируем файлы…')
         const partsPayload = []
-        for (const part of parts) {
+        for (const part of selectedParts) {
+          if (!stillCurrent()) return
           partsPayload.push({
             name: part.name,
             fileName: part.fileName,
@@ -136,24 +237,31 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
             meshCheck: part.meshCheck,
           })
         }
+        if (!stillCurrent()) return
         payload = {
-          name: prepared.name,
-          fileName: prepared.fileName,
-          dataBase64: await fileToBase64(prepared.file),
-          thumbnail: prepared.thumbnail,
-          stats: prepared.stats,
-          meshCheck: prepared.meshCheck,
+          name: selected.name,
+          fileName: selected.fileName,
+          dataBase64: await fileToBase64(selected.file),
+          thumbnail: selected.thumbnail,
+          stats: selected.stats,
+          meshCheck: selected.meshCheck,
           parts: partsPayload,
         }
       }
+      if (!stillCurrent()) return
       const data = await api.uploadModel(portfolioDefault ? { ...payload, portfolioVisible: true } : payload)
-      onUploaded?.(data.model)
-      onClose?.()
+      if (aliveRef.current && data?.model) onUploaded?.(data.model)
+      if (stillCurrent()) onClose?.()
     } catch (err) {
-      setError(err.message || 'Не удалось загрузить модель')
+      if (stillCurrent()) setError(describeRequestError(err, 'Не удалось загрузить модель'))
     } finally {
-      setBusy(false)
-      setPhase('')
+      if (seq === uploadSeqRef.current) {
+        uploadLockRef.current = false
+        if (aliveRef.current && openRef.current) {
+          setBusy(false)
+          setPhase('')
+        }
+      }
     }
   }
 
@@ -176,8 +284,8 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
       onClose={busy ? undefined : onClose}
       title={portfolioDefault ? 'Новая модель в портфолио' : 'Новая модель'}
       subtitle={portfolioDefault
-        ? 'STL до 200 МБ · модель появится в портфолио, гости смогут только смотреть её без скачивания'
-        : 'Сборка и детали в STL, до 200 МБ суммарно'}
+        ? 'STL до 150 МБ · модель появится в портфолио, гости смогут только смотреть её без скачивания'
+        : 'Сборка и детали в STL: файл до 150 МБ, суммарно до 200 МБ'}
       width="max-w-2xl"
       footer={
         <div className="flex gap-2">
@@ -206,15 +314,28 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
 
         {!prepared && (
           <div
-            onDragOver={(event) => { event.preventDefault(); setDragging(true) }}
-            onDragLeave={(event) => { event.preventDefault(); setDragging(false) }}
+            role="button"
+            tabIndex={0}
+            aria-label="Выбрать STL сборки"
+            aria-busy={busy}
+            onDragOver={(event) => { event.preventDefault(); if (!busy) setDragging(true) }}
+            onDragLeave={(event) => {
+              event.preventDefault()
+              const next = event.relatedTarget
+              if (!(next instanceof Node) || !event.currentTarget.contains(next)) setDragging(false)
+            }}
             onDrop={(event) => {
               event.preventDefault()
               setDragging(false)
-              pickAssembly(event.dataTransfer.files?.[0])
+              if (!busy) pickAssembly(event.dataTransfer.files?.[0])
             }}
-            onClick={() => mainInputRef.current?.click()}
-            className={`border-2 border-dashed rounded-xl min-h-[220px] flex flex-col items-center justify-center gap-3 cursor-pointer transition-colors ${
+            onClick={() => { if (!busy) mainInputRef.current?.click() }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' && event.key !== ' ') return
+              event.preventDefault()
+              if (!busy) mainInputRef.current?.click()
+            }}
+            className={`border-2 border-dashed rounded-xl min-h-[220px] flex flex-col items-center justify-center gap-3 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-silver/50 ${
               dragging ? 'border-silver bg-silver/5' : 'border-border hover:border-silver/40'
             }`}
           >
@@ -232,7 +353,11 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
               type="file"
               accept=".stl"
               className="hidden"
-              onChange={(event) => pickAssembly(event.target.files?.[0])}
+              onChange={(event) => {
+                const file = event.target.files?.[0]
+                event.target.value = ''
+                pickAssembly(file)
+              }}
             />
           </div>
         )}
@@ -252,7 +377,8 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
                 <input
                   value={prepared.name}
                   onChange={(event) => setPrepared({ ...prepared, name: event.target.value })}
-                  className="w-full h-11 desktop:h-10 bg-bg border border-border rounded-lg px-3 text-base desktop:text-sm text-text outline-none focus:border-silver/60 transition"
+                  disabled={busy}
+                  className="w-full h-11 desktop:h-10 bg-bg border border-border rounded-lg px-3 text-base desktop:text-sm text-text outline-none focus:border-silver/60 transition disabled:opacity-50"
                   maxLength={160}
                 />
               </label>
@@ -272,7 +398,8 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
               <button
                 type="button"
                 onClick={() => { setPrepared(null); setParts([]); setError('') }}
-                className="min-h-11 desktop:min-h-6 inline-flex items-center text-xs desktop:text-[11px] text-muted hover:text-silver underline underline-offset-2 transition-colors"
+                disabled={busy || partsBusy}
+                className="min-h-11 desktop:min-h-6 inline-flex items-center text-xs desktop:text-[11px] text-muted hover:text-silver underline underline-offset-2 transition-colors disabled:opacity-40"
               >
                 Выбрать другую сборку
               </button>
@@ -303,8 +430,13 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
                 type="file"
                 accept=".stl"
                 multiple
+                disabled={partsBusy || busy}
                 className="hidden"
-                onChange={(event) => { addParts(event.target.files); event.target.value = '' }}
+                onChange={(event) => {
+                  const files = Array.from(event.target.files || [])
+                  event.target.value = ''
+                  addParts(files)
+                }}
               />
             </div>
 
@@ -329,7 +461,8 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
                     <button
                       type="button"
                       onClick={() => setParts((current) => current.filter((_, i) => i !== index))}
-                      className="w-11 h-11 desktop:w-8 desktop:h-8 rounded-lg text-muted hover:text-danger hover:bg-danger/10 transition flex items-center justify-center shrink-0"
+                      disabled={busy || partsBusy}
+                      className="w-11 h-11 desktop:w-8 desktop:h-8 rounded-lg text-muted hover:text-danger hover:bg-danger/10 transition flex items-center justify-center shrink-0 disabled:opacity-40"
                       title="Убрать деталь"
                       aria-label="Убрать деталь"
                     >
@@ -343,7 +476,7 @@ export default function UploadModal({ open, onClose, onUploaded, portfolioDefaul
         )}
 
         {error && (
-          <div className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">{error}</div>
+          <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">{error}</div>
         )}
       </div>
     </Modal>

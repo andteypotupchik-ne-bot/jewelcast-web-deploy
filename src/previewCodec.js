@@ -13,6 +13,8 @@ function stampPreviewWatermark(bytes, mark) {
     ascii += String.fromCharCode(code)
   }
   if (/^\s*solid\b/i.test(ascii) && /facet\s+normal/i.test(ascii)) return
+  const current = new TextDecoder('latin1').decode(stats).trimStart()
+  if (current.startsWith('JewelCast')) return
   const label = new TextEncoder().encode(`JewelCast preview | ${mark} | protected copy`)
   bytes.fill(0x20, 0, 80)
   bytes.set(label.subarray(0, 80), 0)

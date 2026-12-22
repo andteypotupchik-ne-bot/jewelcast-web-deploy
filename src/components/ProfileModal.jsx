@@ -8,6 +8,66 @@ import { Spinner } from './ui/Bits'
 import { UserIcon, TrashIcon, LinkIcon, TelegramIcon, PlusIcon } from './ui/icons'
 
 const PORTFOLIO_LINK_PRESETS = ['Kwork', 'FL.ru', 'Freelancehunt', 'Behance', 'Dribbble', 'Instagram', 'Telegram', 'Личный сайт']
+const PROFILE_TAB_IDS = ['profile', 'portfolio', 'security', 'data']
+
+function isNetworkError(err) {
+  if (err?.status === 0) return true
+  return !err?.status && (
+    err?.name === 'TypeError'
+    || /fetch|network|load failed|нет связи|не отвечает/i.test(err?.message || '')
+  )
+}
+
+function profileErrorMessage(err, fallback) {
+  if (err?.status === 401) return 'Сессия истекла. Войдите снова.'
+  if (err?.status === 403) return err?.message || 'Недостаточно прав'
+  if (isNetworkError(err)) return 'Не удалось связаться с сервером. Проверьте соединение и попробуйте ещё раз.'
+  return err?.message || fallback
+}
+
+function isTwoFactorReloginError(err) {
+  return err?.status === 403 && (
+    err?.data?.error === 'two_factor_required'
+    || /войдите заново/i.test(err?.message || '')
+  )
+}
+
+function twoFactorErrorMessage(err, fallback) {
+  const code = err?.data?.error
+  if (err?.status === 401) return 'Сессия истекла. Войдите снова.'
+  if (isTwoFactorReloginError(err)) {
+    return err?.message || 'Войдите заново с подтверждением 2FA, чтобы изменить защиту аккаунта'
+  }
+  if (err?.status === 429) return 'Слишком много попыток. Попробуйте позже.'
+  if (isNetworkError(err)) return 'Не удалось связаться с сервером. Проверьте соединение и попробуйте ещё раз.'
+  if (code === 'disable_code_required') {
+    return err?.message || 'Сначала запросите код подтверждения на email'
+  }
+  if (code === 'bad_two_factor_code') {
+    if (/уже использ|replay|повтор/i.test(err?.message || '')) {
+      return 'Этот код уже использован. Введите следующий код из приложения или резервный код.'
+    }
+    return err?.message || 'Неверный код подтверждения'
+  }
+  if (err?.status >= 500) return err?.message || 'Сервер временно недоступен. Попробуйте позже.'
+  return err?.message || fallback
+}
+
+function formatCountdown(totalSeconds) {
+  const safe = Math.max(0, Math.floor(totalSeconds))
+  const minutes = Math.floor(safe / 60)
+  const seconds = safe % 60
+  return `${minutes}:${String(seconds).padStart(2, '0')}`
+}
+
+function exportErrorMessage(err) {
+  if (err?.status === 401) return 'Сессия истекла. Войдите снова.'
+  if (err?.status === 403) return 'Экспорт данных недоступен для этого аккаунта'
+  if (err?.status === 429) return 'Слишком много запросов. Попробуйте позже.'
+  if (isNetworkError(err)) return 'Не удалось скачать данные. Проверьте соединение и попробуйте ещё раз.'
+  if (err?.status >= 500) return 'Сервер не смог подготовить экспорт. Попробуйте позже.'
+  return err?.message || 'Не удалось подготовить экспорт данных'
+}
 
 function newPortfolioLinkRow(label = '', url = '') {
   return { key: `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`, label, url }
@@ -34,6 +94,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   const [tgStatus, setTgStatus] = useState({ configured: false, botUsername: '', linked: false })
   const [tgData, setTgData] = useState(null)
   const [tgBusy, setTgBusy] = useState(false)
+  const [tgLoading, setTgLoading] = useState(true)
   const [tgMessage, setTgMessage] = useState('')
   const [tgError, setTgError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -51,6 +112,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   const [deleteBusy, setDeleteBusy] = useState(false)
   const [deleteError, setDeleteError] = useState('')
   const [twoFactorStatus, setTwoFactorStatus] = useState({ enabled: false, method: null, recoveryCodesLeft: 0 })
+  const [twoFactorStatusLoading, setTwoFactorStatusLoading] = useState(true)
   const [twoFactorSetup, setTwoFactorSetup] = useState(null)
   const [twoFactorEmailSetup, setTwoFactorEmailSetup] = useState(null)
   const [twoFactorSetupPassword, setTwoFactorSetupPassword] = useState('')
@@ -59,7 +121,13 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   const [twoFactorDisableOpen, setTwoFactorDisableOpen] = useState(false)
   const [twoFactorDisablePassword, setTwoFactorDisablePassword] = useState('')
   const [twoFactorDisableCode, setTwoFactorDisableCode] = useState('')
+  const [twoFactorDisableEmail, setTwoFactorDisableEmail] = useState(null)
+  const [twoFactorDisableResendAt, setTwoFactorDisableResendAt] = useState(0)
+  const [twoFactorDisableNow, setTwoFactorDisableNow] = useState(() => Date.now())
+  const [twoFactorDisableUseRecovery, setTwoFactorDisableUseRecovery] = useState(false)
+  const [twoFactorDisableNeedsRelogin, setTwoFactorDisableNeedsRelogin] = useState(false)
   const [twoFactorBusy, setTwoFactorBusy] = useState(false)
+  const [twoFactorBusyAction, setTwoFactorBusyAction] = useState('')
   const [twoFactorMessage, setTwoFactorMessage] = useState('')
   const [twoFactorError, setTwoFactorError] = useState('')
   const [section, setSection] = useState('profile')
@@ -67,6 +135,10 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   const fileRef = useRef(null)
   const formRef = useRef(null)
   const autoLinkedRef = useRef(false)
+  const sessionRef = useRef(0)
+  const autoConnectRef = useRef(autoConnectTelegram)
+  const blobTimersRef = useRef(new Set())
+  autoConnectRef.current = autoConnectTelegram
 
   const compareLinks = (rows) => JSON.stringify(
     (Array.isArray(rows) ? rows : [])
@@ -84,15 +156,95 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     ),
   )
   const showSave = !demoReadOnly && (section === 'profile' || section === 'portfolio')
+  const interactionBusy = Boolean(
+    busy || pwBusy || tgBusy || verifyBusy || exportBusy || deleteBusy || twoFactorBusy,
+  )
+  const twoFactorDisableEmailRemaining = twoFactorDisableEmail
+    ? Math.max(0, Math.ceil((twoFactorDisableEmail.expiresAt - twoFactorDisableNow) / 1000))
+    : 0
+  const twoFactorDisableResendWait = twoFactorDisableEmail
+    ? Math.max(0, Math.ceil((twoFactorDisableResendAt - twoFactorDisableNow) / 1000))
+    : 0
+
+  const resetTwoFactorDisableFields = () => {
+    setTwoFactorDisablePassword('')
+    setTwoFactorDisableCode('')
+    setTwoFactorDisableEmail(null)
+    setTwoFactorDisableResendAt(0)
+    setTwoFactorDisableNow(Date.now())
+    setTwoFactorDisableUseRecovery(false)
+    setTwoFactorDisableNeedsRelogin(false)
+  }
+
+  const clearTransientState = () => {
+    setName('')
+    setAvatar(null)
+    setPortfolio('')
+    setPortfolioLinks([])
+    setCurrentPassword('')
+    setNewPassword('')
+    setPwBusy(false)
+    setPwMessage('')
+    setPwError('')
+    setTgStatus({ configured: false, botUsername: '', linked: false })
+    setTgData(null)
+    setTgBusy(false)
+    setTgLoading(true)
+    setTgMessage('')
+    setTgError('')
+    setBusy(false)
+    setError('')
+    setNotifyEmail(true)
+    setVerifyBusy(false)
+    setVerifyMessage('')
+    setVerifyError('')
+    setExportBusy(false)
+    setExportMessage('')
+    setExportError('')
+    setDeleteOpen(false)
+    setDeletePassword('')
+    setDeleteBusy(false)
+    setDeleteError('')
+    setTwoFactorStatus({ enabled: false, method: null, recoveryCodesLeft: 0 })
+    setTwoFactorStatusLoading(true)
+    setTwoFactorSetup(null)
+    setTwoFactorEmailSetup(null)
+    setTwoFactorSetupPassword('')
+    setTwoFactorCode('')
+    setTwoFactorRecoveryCodes([])
+    setTwoFactorDisableOpen(false)
+    resetTwoFactorDisableFields()
+    setTwoFactorBusy(false)
+    setTwoFactorBusyAction('')
+    setTwoFactorMessage('')
+    setTwoFactorError('')
+    setSection('profile')
+    setCloseConfirm(false)
+  }
 
   const requestClose = () => {
-    if (busy) return
+    if (interactionBusy) return
     if (dirty) {
       setCloseConfirm(true)
       return
     }
     setCloseConfirm(false)
     onClose?.()
+  }
+
+  const handleTabKeyDown = (event, currentId) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    const index = PROFILE_TAB_IDS.indexOf(currentId)
+    let nextIndex = index
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % PROFILE_TAB_IDS.length
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + PROFILE_TAB_IDS.length) % PROFILE_TAB_IDS.length
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = PROFILE_TAB_IDS.length - 1
+    const nextId = PROFILE_TAB_IDS[nextIndex]
+    formRef.current?.querySelector(`#profile-tab-${nextId}`)?.focus()
+    setSection(nextId)
+    setError('')
   }
 
   const reportError = (message, selector) => {
@@ -109,56 +261,35 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
   useEffect(() => {
     if (!open) {
       autoLinkedRef.current = false
-      return
+      sessionRef.current += 1
+      clearTransientState()
+      return undefined
     }
+    const session = ++sessionRef.current
     let alive = true
+    clearTransientState()
     setName(user?.name || '')
     setAvatar(user?.avatar || null)
     setPortfolio(user?.portfolio || '')
     setPortfolioLinks(initialPortfolioLinks(user))
-    setCurrentPassword('')
-    setNewPassword('')
-    setPwMessage('')
-    setPwError('')
-    setTgData(null)
-    setTgMessage('')
-    setTgError('')
-    setError('')
-    setBusy(false)
     setNotifyEmail(user?.notifyEmail !== false)
-    setVerifyBusy(false)
-    setVerifyMessage('')
-    setVerifyError('')
-    setExportBusy(false)
-    setExportMessage('')
-    setExportError('')
-    setDeleteOpen(false)
-    setDeletePassword('')
-    setDeleteBusy(false)
-    setDeleteError('')
     setTwoFactorStatus({ enabled: Boolean(user?.twoFactorEnabled), method: null, recoveryCodesLeft: 0 })
-    setTwoFactorSetup(null)
-    setTwoFactorEmailSetup(null)
-    setTwoFactorSetupPassword('')
-    setTwoFactorCode('')
-    setTwoFactorDisableOpen(false)
-    setTwoFactorDisablePassword('')
-    setTwoFactorDisableCode('')
-    setTwoFactorBusy(false)
-    setTwoFactorMessage('')
-    setTwoFactorError('')
-    setSection('profile')
-    setCloseConfirm(false)
     api.getTwoFactorStatus()
       .then((status) => {
-        if (!alive || !status) return
+        if (!alive) return
+        setTwoFactorStatusLoading(false)
+        if (!status) return
         setTwoFactorStatus({
           enabled: Boolean(status.enabled),
           method: status.method || null,
           recoveryCodesLeft: Number(status.recoveryCodesLeft) || 0,
         })
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (!alive) return
+        setTwoFactorStatusLoading(false)
+        setTwoFactorError(twoFactorErrorMessage(err, 'Не удалось загрузить статус двухфакторной аутентификации'))
+      })
     api.getConfig()
       .then((data) => {
         if (alive) setEmailConfigured(Boolean(data?.email?.configured))
@@ -167,10 +298,12 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     api.getTelegram()
       .then((status) => {
         if (!alive) return
+        setTgLoading(false)
         const nextStatus = status || { configured: false, linked: false }
         setTgStatus(nextStatus)
-        if (autoConnectTelegram && nextStatus.configured && !nextStatus.linked && !autoLinkedRef.current) {
+        if (autoConnectRef.current && nextStatus.configured && !nextStatus.linked && !autoLinkedRef.current) {
           autoLinkedRef.current = true
+          setTgBusy(true)
           api.linkTelegram()
             .then((data) => {
               if (!alive) return
@@ -178,34 +311,60 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               setTgStatus((prev) => ({ ...prev, ...data, configured: true }))
             })
             .catch((err) => {
-              if (alive) setTgError(err.message || 'Не удалось создать код подключения')
+              if (alive) setTgError(profileErrorMessage(err, 'Не удалось создать код подключения'))
+            })
+            .finally(() => {
+              if (alive) setTgBusy(false)
             })
         }
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (!alive) return
+        setTgLoading(false)
+        setTgError(profileErrorMessage(err, 'Не удалось загрузить статус Telegram'))
+      })
     return () => {
       alive = false
+      if (sessionRef.current === session) sessionRef.current += 1
     }
-    // Сбрасываем форму только при открытии/смене пользователя: refresh() после включения 2FA
+    // Сбрасываем форму при открытии/закрытии или смене пользователя: refresh() после включения 2FA
     // обновляет объект user и не должен стирать показанные резервные коды и выбранную вкладку.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, user?.id, autoConnectTelegram])
+  }, [open, user?.id])
+
+  useEffect(() => {
+    if (!open || !twoFactorDisableOpen || !twoFactorDisableEmail) return undefined
+    const timer = setInterval(() => setTwoFactorDisableNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [open, twoFactorDisableOpen, twoFactorDisableEmail])
+
+  useEffect(() => () => {
+    for (const entry of blobTimersRef.current) {
+      clearTimeout(entry.timer)
+      URL.revokeObjectURL(entry.url)
+    }
+    blobTimersRef.current.clear()
+  }, [])
 
   const pickAvatar = async (event) => {
     const file = event.target.files?.[0]
     event.target.value = ''
     if (!file) return
+    const session = sessionRef.current
     try {
       const dataUrl = await resizeAvatar(file)
+      if (session !== sessionRef.current) return
       setAvatar(dataUrl)
       setError('')
     } catch (err) {
-      setError(err.message || 'Не удалось загрузить аватар')
+      if (session !== sessionRef.current) return
+      setError(profileErrorMessage(err, 'Не удалось загрузить аватар'))
     }
   }
 
   const submit = async (event) => {
     event.preventDefault()
+    if (busy) return
     const cleanName = name.trim()
     if (cleanName.length < 2) {
       reportError('Ник должен быть не короче 2 символов', '[data-field="name"]')
@@ -258,13 +417,14 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       })
       onClose?.()
     } catch (err) {
-      setError(err.message || 'Не удалось сохранить профиль')
+      setError(profileErrorMessage(err, 'Не удалось сохранить профиль'))
     } finally {
       setBusy(false)
     }
   }
 
   const changePassword = async () => {
+    if (pwBusy) return
     setPwMessage('')
     setPwError('')
     if (newPassword.length < 8) {
@@ -278,18 +438,20 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       setNewPassword('')
       setPwMessage('Пароль изменён')
     } catch (err) {
-      setPwError(err.message || 'Не удалось изменить пароль')
+      setPwError(profileErrorMessage(err, 'Не удалось изменить пароль'))
     } finally {
       setPwBusy(false)
     }
   }
 
   const startTwoFactorSetup = async () => {
+    if (twoFactorBusy) return
     if (!twoFactorSetupPassword) {
       setTwoFactorError('Введите текущий пароль, чтобы начать настройку 2FA')
       return
     }
     setTwoFactorBusy(true)
+    setTwoFactorBusyAction('totp')
     setTwoFactorError('')
     setTwoFactorMessage('')
     try {
@@ -310,18 +472,21 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       setTwoFactorSetupPassword('')
       setTwoFactorCode('')
     } catch (err) {
-      setTwoFactorError(err.message || 'Не удалось начать настройку 2FA')
+      setTwoFactorError(twoFactorErrorMessage(err, 'Не удалось начать настройку 2FA'))
     } finally {
       setTwoFactorBusy(false)
+      setTwoFactorBusyAction('')
     }
   }
 
   const startEmailTwoFactorSetup = async () => {
+    if (twoFactorBusy) return
     if (!twoFactorSetupPassword) {
       setTwoFactorError('Введите текущий пароль, чтобы настроить 2FA')
       return
     }
     setTwoFactorBusy(true)
+    setTwoFactorBusyAction('email')
     setTwoFactorError('')
     setTwoFactorMessage('')
     try {
@@ -331,13 +496,15 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       setTwoFactorSetupPassword('')
       setTwoFactorCode('')
     } catch (err) {
-      setTwoFactorError(err.message || 'Не удалось отправить код на email')
+      setTwoFactorError(twoFactorErrorMessage(err, 'Не удалось отправить код на email'))
     } finally {
       setTwoFactorBusy(false)
+      setTwoFactorBusyAction('')
     }
   }
 
   const confirmEmailTwoFactor = async () => {
+    if (twoFactorBusy) return
     const code = twoFactorCode.trim()
     if (!/^\d{6}$/.test(code)) {
       setTwoFactorError('Введите 6-значный код из письма')
@@ -354,14 +521,14 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       setTwoFactorMessage('Двухфакторная аутентификация по коду на email включена.')
       await refresh()
     } catch (err) {
-      setTwoFactorError(err.message || 'Не удалось включить 2FA')
+      setTwoFactorError(twoFactorErrorMessage(err, 'Не удалось включить 2FA'))
     } finally {
       setTwoFactorBusy(false)
     }
   }
 
   const enableTwoFactor = async () => {
-    if (!twoFactorSetup) return
+    if (twoFactorBusy || !twoFactorSetup) return
     const code = twoFactorCode.trim()
     if (!code) {
       setTwoFactorError('Введите 6-значный код из приложения-аутентификатора')
@@ -381,41 +548,107 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       setTwoFactorMessage('Двухфакторная аутентификация включена. Сохраните резервные коды — они показываются один раз.')
       await refresh()
     } catch (err) {
-      setTwoFactorError(err.message || 'Не удалось включить 2FA')
+      setTwoFactorError(twoFactorErrorMessage(err, 'Не удалось включить 2FA'))
     } finally {
       setTwoFactorBusy(false)
+    }
+  }
+
+  const sendTwoFactorDisableEmail = async () => {
+    if (twoFactorBusy) return
+    if (!twoFactorDisablePassword) {
+      setTwoFactorError('Введите текущий пароль')
+      return
+    }
+    setTwoFactorBusy(true)
+    setTwoFactorBusyAction('disable-email-send')
+    setTwoFactorError('')
+    setTwoFactorMessage('')
+    setTwoFactorDisableNeedsRelogin(false)
+    try {
+      const data = await api.setupEmailTwoFactorDisable(twoFactorDisablePassword)
+      const now = Date.now()
+      const parsedExpires = data?.expiresAt ? new Date(data.expiresAt).getTime() : NaN
+      const expiresAt = Number.isFinite(parsedExpires) && parsedExpires > now
+        ? parsedExpires
+        : now + 10 * 60 * 1000
+      setTwoFactorDisableEmail({
+        email: data?.email || user?.email || '',
+        expiresAt,
+      })
+      setTwoFactorDisableResendAt(now + 60 * 1000)
+      setTwoFactorDisableNow(now)
+      setTwoFactorDisableCode('')
+    } catch (err) {
+      if (isTwoFactorReloginError(err)) setTwoFactorDisableNeedsRelogin(true)
+      setTwoFactorError(twoFactorErrorMessage(err, 'Не удалось отправить код на email'))
+    } finally {
+      setTwoFactorBusy(false)
+      setTwoFactorBusyAction('')
+    }
+  }
+
+  const handleTwoFactorRelogin = async () => {
+    if (twoFactorBusy) return
+    setTwoFactorBusy(true)
+    setTwoFactorBusyAction('relogin')
+    onClose?.()
+    try {
+      await logout()
+    } finally {
+      setTwoFactorBusy(false)
+      setTwoFactorBusyAction('')
     }
   }
 
   const disableTwoFactor = async () => {
-    const requiresCode = twoFactorStatus.method !== 'email'
-    if (!twoFactorDisablePassword || (requiresCode && !twoFactorDisableCode.trim())) {
-      setTwoFactorError(requiresCode ? 'Укажите пароль и текущий код подтверждения' : 'Укажите текущий пароль')
+    if (twoFactorBusy) return
+    const isEmail = twoFactorStatus.method === 'email'
+    const password = twoFactorDisablePassword
+    const code = twoFactorDisableCode.trim()
+    if (!password) {
+      setTwoFactorError('Введите текущий пароль')
+      return
+    }
+    if (isEmail) {
+      if (!twoFactorDisableEmail) {
+        setTwoFactorError('Сначала отправьте код на email')
+        return
+      }
+      if (!/^\d{6}$/.test(code)) {
+        setTwoFactorError('Введите 6-значный код из письма')
+        return
+      }
+    } else if (!code) {
+      setTwoFactorError(twoFactorDisableUseRecovery
+        ? 'Введите резервный код'
+        : 'Укажите пароль и текущий код подтверждения')
       return
     }
     setTwoFactorBusy(true)
+    setTwoFactorBusyAction('disable')
     setTwoFactorError('')
     setTwoFactorMessage('')
+    setTwoFactorDisableNeedsRelogin(false)
     try {
-      await api.disableTwoFactor({
-        password: twoFactorDisablePassword,
-        code: requiresCode ? twoFactorDisableCode.trim() : '',
-      })
+      await api.disableTwoFactor({ password, code })
       setTwoFactorStatus({ enabled: false, method: null, recoveryCodesLeft: 0 })
       setTwoFactorDisableOpen(false)
-      setTwoFactorDisablePassword('')
-      setTwoFactorDisableCode('')
+      resetTwoFactorDisableFields()
       setTwoFactorRecoveryCodes([])
       setTwoFactorMessage('Двухфакторная аутентификация отключена')
       await refresh()
     } catch (err) {
-      setTwoFactorError(err.message || 'Не удалось отключить 2FA')
+      if (isTwoFactorReloginError(err)) setTwoFactorDisableNeedsRelogin(true)
+      setTwoFactorError(twoFactorErrorMessage(err, 'Не удалось отключить 2FA'))
     } finally {
       setTwoFactorBusy(false)
+      setTwoFactorBusyAction('')
     }
   }
 
   const connectTelegram = async () => {
+    if (tgBusy) return
     setTgBusy(true)
     setTgError('')
     setTgMessage('')
@@ -424,13 +657,14 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       setTgData(data)
       setTgStatus((prev) => ({ ...prev, ...data, configured: true }))
     } catch (err) {
-      setTgError(err.message || 'Не удалось создать код подключения')
+      setTgError(profileErrorMessage(err, 'Не удалось создать код подключения'))
     } finally {
       setTgBusy(false)
     }
   }
 
   const unlinkTelegram = async () => {
+    if (tgBusy) return
     setTgBusy(true)
     setTgError('')
     setTgMessage('')
@@ -440,13 +674,14 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       setTgData(null)
       setTgMessage('Telegram отключён')
     } catch (err) {
-      setTgError(err.message || 'Не удалось отключить Telegram')
+      setTgError(profileErrorMessage(err, 'Не удалось отключить Telegram'))
     } finally {
       setTgBusy(false)
     }
   }
 
   const testTelegram = async () => {
+    if (tgBusy) return
     setTgBusy(true)
     setTgError('')
     setTgMessage('')
@@ -454,51 +689,70 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       await api.testTelegram()
       setTgMessage('Тестовое сообщение отправлено в Telegram')
     } catch (err) {
-      setTgError(err.message || 'Не удалось отправить сообщение')
+      setTgError(profileErrorMessage(err, 'Не удалось отправить сообщение'))
     } finally {
       setTgBusy(false)
     }
   }
 
   const resendVerification = async () => {
+    if (verifyBusy) return
     setVerifyBusy(true)
     setVerifyMessage('')
     setVerifyError('')
     try {
-      await api.resendVerification()
-      setVerifyMessage(`Письмо с подтверждением отправлено на ${user?.email || 'вашу почту'}`)
+      const data = await api.resendVerification()
+      if (data?.alreadyVerified) {
+        setVerifyMessage('Email уже подтверждён')
+        await refresh()
+      } else {
+        setVerifyMessage(`Письмо с подтверждением отправлено на ${user?.email || 'вашу почту'}`)
+      }
     } catch (err) {
-      setVerifyError(err.message || 'Не удалось отправить письмо')
+      setVerifyError(profileErrorMessage(err, 'Не удалось отправить письмо'))
     } finally {
       setVerifyBusy(false)
     }
   }
 
   const exportData = async () => {
+    if (exportBusy) return
     setExportBusy(true)
     setExportMessage('')
     setExportError('')
+    let url = ''
     try {
       const response = await api.exportData()
       const blob = await response.blob()
-      const url = URL.createObjectURL(blob)
+      url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
       link.download = `jewelcast-data-${new Date().toISOString().slice(0, 10)}.json`
       document.body.appendChild(link)
-      link.click()
-      link.remove()
+      try {
+        link.click()
+      } finally {
+        link.remove()
+      }
       // Отзываем URL не сразу: Safari/Firefox могут отменить скачивание при синхронном revoke.
-      setTimeout(() => URL.revokeObjectURL(url), 10_000)
+      const entry = { url, timer: null }
+      entry.timer = setTimeout(() => {
+        URL.revokeObjectURL(entry.url)
+        blobTimersRef.current.delete(entry)
+      }, 10_000)
+      blobTimersRef.current.add(entry)
+      url = ''
       setExportMessage('Файл с вашими данными скачан')
     } catch (err) {
-      setExportError(err.message || 'Не удалось подготовить экспорт данных')
+      if (url) URL.revokeObjectURL(url)
+      setExportError(exportErrorMessage(err))
     } finally {
       setExportBusy(false)
     }
   }
 
   const deleteAccount = async () => {
+    if (deleteBusy) return
     if (!deletePassword) {
       setDeleteError('Введите пароль для подтверждения')
       return
@@ -507,20 +761,23 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
     setDeleteError('')
     try {
       await api.deleteAccount(deletePassword)
+      setDeletePassword('')
       onClose?.()
       await logout()
     } catch (err) {
-      setDeleteError(err.message || 'Не удалось удалить аккаунт')
+      setDeleteError(profileErrorMessage(err, 'Не удалось удалить аккаунт'))
+    } finally {
       setDeleteBusy(false)
     }
   }
 
   const initial = user?.name?.trim()?.[0] || ''
+  const isEmailTwoFactor = twoFactorStatus.method === 'email'
 
   return (
     <Modal
       open={open}
-      onClose={busy ? undefined : requestClose}
+      onClose={interactionBusy ? undefined : requestClose}
       title="Профиль"
       subtitle="Аватар и ник видны в кабинете"
       footer={
@@ -532,8 +789,9 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => { setCloseConfirm(false); onClose?.() }}
-                className="flex-1 h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 transition"
+                onClick={() => { if (!interactionBusy) { setCloseConfirm(false); onClose?.() } }}
+                disabled={interactionBusy}
+                className="flex-1 h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 transition disabled:opacity-50"
               >
                 Закрыть без сохранения
               </button>
@@ -567,7 +825,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               <button
                 type="button"
                 onClick={requestClose}
-                disabled={busy}
+                disabled={interactionBusy}
                 className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
               >
                 Отмена
@@ -577,7 +835,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
             <button
               type="button"
               onClick={requestClose}
-              disabled={busy}
+              disabled={interactionBusy}
               className="w-full h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-50"
             >
               Закрыть
@@ -608,9 +866,13 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
           ].map((item) => (
             <button
               key={item.id}
+              id={`profile-tab-${item.id}`}
               type="button"
               role="tab"
               aria-selected={section === item.id}
+              aria-controls={`profile-panel-${item.id}`}
+              tabIndex={section === item.id ? 0 : -1}
+              onKeyDown={(event) => handleTabKeyDown(event, item.id)}
               onClick={() => { setSection(item.id); setError('') }}
               className={`min-h-11 px-3.5 rounded-xl border text-xs font-semibold transition-colors ${
                 section === item.id
@@ -631,7 +893,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
 
         <fieldset disabled={demoReadOnly} className="min-w-0 border-0 p-0 m-0 space-y-5">
         {section === 'profile' && (
-          <div role="tabpanel" aria-label="Профиль" className="space-y-5">
+          <div id="profile-panel-profile" role="tabpanel" aria-labelledby="profile-tab-profile" className="space-y-5">
         <div className="flex items-center gap-4">
           <div className="w-20 h-20 rounded-full overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-2xl font-bold shrink-0">
             {avatar ? (
@@ -690,14 +952,14 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               </span>
               <div>
                 <div className="text-xs font-semibold text-white">Telegram-уведомления</div>
-                {tgStatus?.configured && !tgStatus.linked && (
+                {!tgLoading && tgStatus?.configured && !tgStatus.linked && (
                   <div className="text-[10px] mt-0.5 text-muted">
                     пришлём сообщение о новой правке
                   </div>
                 )}
               </div>
             </div>
-            {tgStatus?.configured && (
+            {!tgLoading && tgStatus?.configured && (
               <span className="inline-flex items-center gap-1.5 text-[10px] px-2 py-1 rounded-full border border-border bg-bg/50 text-muted">
                 <span className={`w-1.5 h-1.5 rounded-full ${tgStatus.linked ? 'bg-emerald-400' : 'bg-border'}`} />
                 {tgStatus.linked ? 'подключён' : 'не подключён'}
@@ -705,7 +967,12 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
             )}
           </div>
 
-          {!tgStatus?.configured ? (
+          {tgLoading ? (
+            <div className="relative flex items-center gap-2 text-[11px] text-muted" role="status">
+              <Spinner className="w-3.5 h-3.5" />
+              Проверяем статус Telegram…
+            </div>
+          ) : !tgStatus?.configured ? (
             <div className="relative text-[11px] text-muted leading-relaxed">
               Бот не настроен на сервере. Обратитесь к администратору сервиса.
             </div>
@@ -793,9 +1060,12 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                   </button>
                 </div>
               )}
-
-              {tgError && <div className="text-xs text-danger">{tgError}</div>}
-              {tgMessage && <div className="text-xs text-emerald-300">{tgMessage}</div>}
+            </div>
+          )}
+          {!tgLoading && (tgError || tgMessage) && (
+            <div className="relative space-y-1.5">
+              {tgError && <div role="alert" className="text-xs text-danger">{tgError}</div>}
+              {tgMessage && <div role="status" className="text-xs text-emerald-300">{tgMessage}</div>}
             </div>
           )}
         </div>
@@ -838,8 +1108,8 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
           {!user?.emailVerified && emailConfigured && !verifyMessage && !verifyError && (
             <div className="text-[10px] text-muted mt-1.5">Подтвердите email, чтобы получать письма и восстанавливать пароль.</div>
           )}
-          {verifyError && <div className="text-xs text-danger mt-1.5">{verifyError}</div>}
-          {verifyMessage && <div className="text-xs text-emerald-300 mt-1.5">{verifyMessage}</div>}
+          {verifyError && <div role="alert" className="text-xs text-danger mt-1.5">{verifyError}</div>}
+          {verifyMessage && <div role="status" className="text-xs text-emerald-300 mt-1.5">{verifyMessage}</div>}
           {emailConfigured && (
             <>
               <label className="mt-2 flex items-center gap-3 min-h-11 cursor-pointer select-none">
@@ -863,7 +1133,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
         )}
 
         {section === 'portfolio' && (
-          <div role="tabpanel" aria-label="Портфолио" className="space-y-3">
+          <div id="profile-panel-portfolio" role="tabpanel" aria-labelledby="profile-tab-portfolio" className="space-y-3">
           <div className="border-t border-border pt-4 space-y-3">
           <div className="text-[11px] uppercase tracking-wider text-muted">Портфолио</div>
           <label className="block">
@@ -963,7 +1233,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
         )}
 
         {section === 'security' && (
-          <div role="tabpanel" aria-label="Безопасность" className="space-y-3">
+          <div id="profile-panel-security" role="tabpanel" aria-labelledby="profile-tab-security" className="space-y-3">
         <div className="border-t border-border pt-4 space-y-3">
           <div className="text-[11px] uppercase tracking-wider text-muted">Смена пароля</div>
           <div className="grid sm:grid-cols-2 gap-3">
@@ -972,6 +1242,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               value={currentPassword}
               onChange={(event) => setCurrentPassword(event.target.value)}
               placeholder="Текущий пароль"
+              aria-label="Текущий пароль"
               autoComplete="current-password"
               className="h-11 desktop:h-10 bg-bg border border-border rounded-lg px-3 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
             />
@@ -980,6 +1251,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               value={newPassword}
               onChange={(event) => setNewPassword(event.target.value)}
               placeholder="Новый пароль (минимум 8 символов)"
+              aria-label="Новый пароль"
               minLength={8}
               autoComplete="new-password"
               className="h-11 desktop:h-10 bg-bg border border-border rounded-lg px-3 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition"
@@ -995,7 +1267,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
             Изменить пароль
           </button>
           {pwError && <div className="text-xs text-danger" role="alert">{pwError}</div>}
-          {pwMessage && <div className="text-xs text-emerald-300">{pwMessage}</div>}
+          {pwMessage && <div role="status" className="text-xs text-emerald-300">{pwMessage}</div>}
         </div>
 
         <div className="border-t border-border pt-4 space-y-3">
@@ -1008,16 +1280,25 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                   : 'Дополнительная защита входа: код на email или приложение-аутентификатор (TOTP).'}
               </div>
             </div>
-            <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-full border text-[10px] ${
-              twoFactorStatus.enabled
-                ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
-                : 'border-border bg-bg/50 text-muted'
-            }`}>
-              <span className={`w-1.5 h-1.5 rounded-full ${twoFactorStatus.enabled ? 'bg-emerald-400' : 'bg-muted'}`} />
-              {twoFactorStatus.enabled ? 'Включена' : 'Выключена'}
-            </span>
+            {!twoFactorStatusLoading && (
+              <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-full border text-[10px] ${
+                twoFactorStatus.enabled
+                  ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
+                  : 'border-border bg-bg/50 text-muted'
+              }`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${twoFactorStatus.enabled ? 'bg-emerald-400' : 'bg-muted'}`} />
+                {twoFactorStatus.enabled ? 'Включена' : 'Выключена'}
+              </span>
+            )}
           </div>
 
+          {twoFactorStatusLoading ? (
+            <div className="flex items-center gap-2 text-[11px] text-muted" role="status">
+              <Spinner className="w-3.5 h-3.5" />
+              Проверяем статус двухфакторной аутентификации…
+            </div>
+          ) : (
+            <>
           {twoFactorRecoveryCodes.length > 0 && (
             <div className="rounded-xl border border-amber-400/40 bg-amber-400/10 p-3 space-y-2.5">
               <div className="text-xs font-semibold text-amber-100">Резервные коды (показываются один раз)</div>
@@ -1061,7 +1342,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                   disabled={twoFactorBusy || !twoFactorSetupPassword || demoReadOnly || !emailConfigured || !user?.emailVerified}
                   className="h-11 desktop:h-9 px-3.5 rounded-lg bg-silver text-bg text-xs desktop:text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center gap-2"
                 >
-                  {twoFactorBusy && <Spinner className="w-3.5 h-3.5" />}
+                  {twoFactorBusyAction === 'email' && <Spinner className="w-3.5 h-3.5" />}
                   Код на email
                 </button>
                 <button
@@ -1070,7 +1351,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                   disabled={twoFactorBusy || !twoFactorSetupPassword || demoReadOnly}
                   className="h-11 desktop:h-9 px-3.5 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-2"
                 >
-                  {twoFactorBusy && <Spinner className="w-3.5 h-3.5" />}
+                  {twoFactorBusyAction === 'totp' && <Spinner className="w-3.5 h-3.5" />}
                   Приложение (TOTP)
                 </button>
               </div>
@@ -1187,7 +1468,12 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               {!twoFactorDisableOpen ? (
                 <button
                   type="button"
-                  onClick={() => { setTwoFactorDisableOpen(true); setTwoFactorError(''); setTwoFactorMessage('') }}
+                  onClick={() => {
+                    resetTwoFactorDisableFields()
+                    setTwoFactorDisableOpen(true)
+                    setTwoFactorError('')
+                    setTwoFactorMessage('')
+                  }}
                   disabled={twoFactorBusy || demoReadOnly}
                   className="h-11 desktop:h-9 px-3.5 rounded-lg border border-danger/35 text-xs desktop:text-[11px] text-danger hover:bg-danger/10 transition disabled:opacity-40"
                 >
@@ -1196,62 +1482,190 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               ) : (
                 <div className="rounded-xl border border-danger/30 bg-danger/[0.06] p-3 space-y-2.5">
                   <div className="text-[11px] text-muted leading-relaxed">
-                    {twoFactorStatus.method === 'email'
-                      ? 'Для отключения подтвердите текущий пароль.'
-                      : 'Для отключения подтвердите пароль и текущий код из приложения (или резервный код).'}
+                    {isEmailTwoFactor
+                      ? (twoFactorDisableEmail
+                        ? 'Введите код из письма и подтвердите отключение.'
+                        : 'Введите текущий пароль и запросите код подтверждения на email.')
+                      : (twoFactorDisableUseRecovery
+                        ? 'Введите текущий пароль и резервный код.'
+                        : 'Для отключения подтвердите пароль и текущий код из приложения (или резервный код).')}
                   </div>
-                  <div className="grid sm:grid-cols-2 gap-3">
+                  <div className={`grid gap-3 ${isEmailTwoFactor && !twoFactorDisableEmail ? '' : 'sm:grid-cols-2'}`}>
                     <input
                       type="password"
                       value={twoFactorDisablePassword}
                       onChange={(event) => setTwoFactorDisablePassword(event.target.value)}
                       placeholder="Текущий пароль"
+                      aria-label="Текущий пароль"
                       autoComplete="current-password"
                       className="h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-danger/60 transition"
                     />
-                    {twoFactorStatus.method !== 'email' && (
+                    {isEmailTwoFactor ? (
+                      twoFactorDisableEmail && (
+                        <label className="block">
+                          <span className="block text-[10px] text-muted mb-1">Код из письма</span>
+                          <input
+                            value={twoFactorDisableCode}
+                            onChange={(event) => setTwoFactorDisableCode(event.target.value)}
+                            placeholder="6 цифр"
+                            aria-label="Код из письма"
+                            inputMode="numeric"
+                            autoComplete="one-time-code"
+                            maxLength={6}
+                            className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-danger/60 transition tracking-[0.16em]"
+                          />
+                        </label>
+                      )
+                    ) : (
                       <input
                         value={twoFactorDisableCode}
                         onChange={(event) => setTwoFactorDisableCode(event.target.value)}
-                        placeholder="Код 2FA или резервный"
+                        placeholder={twoFactorDisableUseRecovery ? 'Резервный код (XXXX-XXXX)' : 'Код из приложения (6 цифр)'}
+                        aria-label={twoFactorDisableUseRecovery ? 'Резервный код' : 'Код из приложения'}
+                        inputMode={twoFactorDisableUseRecovery ? 'text' : 'numeric'}
                         autoComplete="one-time-code"
                         maxLength={32}
                         className="h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-danger/60 transition"
                       />
                     )}
                   </div>
-                  <div className="flex flex-wrap gap-2">
+
+                  {isEmailTwoFactor && !twoFactorDisableEmail && (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={sendTwoFactorDisableEmail}
+                        disabled={twoFactorBusy || !twoFactorDisablePassword}
+                        className="h-11 desktop:h-9 px-3.5 rounded-lg border border-silver/40 bg-bg/40 text-xs desktop:text-[11px] text-silver hover:border-silver/70 transition disabled:opacity-40 inline-flex items-center gap-2"
+                      >
+                        {twoFactorBusyAction === 'disable-email-send' && <Spinner className="w-3.5 h-3.5" />}
+                        Отправить код на email
+                      </button>
+                    </div>
+                  )}
+
+                  {isEmailTwoFactor && twoFactorDisableEmail && (
+                    <div className="space-y-1.5 rounded-lg border border-border/70 bg-bg/30 px-3 py-2.5">
+                      <div className="text-xs text-emerald-300" role="status">
+                        Код отправлен на email · действует 10 минут
+                      </div>
+                      {twoFactorDisableEmail.email && (
+                        <div className="text-[10px] text-muted">
+                          Отправлено на <span className="text-silver break-all">{twoFactorDisableEmail.email}</span>
+                        </div>
+                      )}
+                      {twoFactorDisableEmailRemaining > 0 ? (
+                        <div className="text-[10px] text-muted">
+                          Код действует ещё <span className="text-silver font-medium">{formatCountdown(twoFactorDisableEmailRemaining)}</span>
+                        </div>
+                      ) : (
+                        <div className="text-[10px] text-amber-300">
+                          Срок действия кода истёк — запросите новый.
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {!isEmailTwoFactor && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTwoFactorDisableUseRecovery((value) => !value)
+                          setTwoFactorDisableCode('')
+                          setTwoFactorError('')
+                          setTwoFactorDisableNeedsRelogin(false)
+                        }}
+                        disabled={twoFactorBusy}
+                        className="min-h-11 desktop:min-h-8 text-xs text-silver/80 hover:text-silver underline underline-offset-2 disabled:opacity-40"
+                      >
+                        {twoFactorDisableUseRecovery ? 'Ввести код из приложения' : 'Использовать резервный код'}
+                      </button>
+                      <span className="text-[10px] text-muted">
+                        {twoFactorDisableUseRecovery ? 'Резервный код одноразовый' : 'Можно ввести резервный код'}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={disableTwoFactor}
-                      disabled={twoFactorBusy || !twoFactorDisablePassword || (twoFactorStatus.method !== 'email' && !twoFactorDisableCode.trim())}
+                      disabled={
+                        twoFactorBusy
+                        || !twoFactorDisablePassword
+                        || (isEmailTwoFactor
+                          ? (!twoFactorDisableEmail || !/^\d{6}$/.test(twoFactorDisableCode.trim()))
+                          : !twoFactorDisableCode.trim())
+                      }
                       className="h-11 desktop:h-9 px-3.5 rounded-lg bg-danger text-white text-xs desktop:text-[11px] font-semibold hover:opacity-90 transition disabled:opacity-40 inline-flex items-center gap-2"
                     >
-                      {twoFactorBusy && <Spinner className="w-3.5 h-3.5" />}
+                      {twoFactorBusyAction === 'disable' && <Spinner className="w-3.5 h-3.5" />}
                       Отключить 2FA
                     </button>
+                    {isEmailTwoFactor && twoFactorDisableEmail && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={sendTwoFactorDisableEmail}
+                          disabled={twoFactorBusy || !twoFactorDisablePassword || twoFactorDisableResendWait > 0}
+                          className="h-11 desktop:h-9 px-3.5 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-2"
+                        >
+                          {twoFactorBusyAction === 'disable-email-send' && <Spinner className="w-3.5 h-3.5" />}
+                          Отправить код ещё раз
+                        </button>
+                        {twoFactorDisableResendWait > 0 && (
+                          <span className="text-[10px] text-muted">
+                            Повторить можно через {formatCountdown(twoFactorDisableResendWait)}
+                          </span>
+                        )}
+                      </>
+                    )}
                     <button
                       type="button"
-                      onClick={() => { setTwoFactorDisableOpen(false); setTwoFactorDisablePassword(''); setTwoFactorDisableCode(''); setTwoFactorError('') }}
+                      onClick={() => {
+                        setTwoFactorDisableOpen(false)
+                        resetTwoFactorDisableFields()
+                        setTwoFactorError('')
+                      }}
                       disabled={twoFactorBusy}
                       className="h-11 desktop:h-9 px-3.5 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40"
                     >
                       Отмена
                     </button>
                   </div>
+
+                  {twoFactorError && (
+                    <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/25 rounded-lg px-3 py-2 leading-relaxed space-y-2">
+                      <div>{twoFactorError}</div>
+                      {twoFactorDisableNeedsRelogin && (
+                        <button
+                          type="button"
+                          onClick={handleTwoFactorRelogin}
+                          disabled={twoFactorBusy}
+                          className="h-11 desktop:h-9 px-3 rounded-lg border border-border bg-bg/40 text-xs text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-2"
+                        >
+                          {twoFactorBusyAction === 'relogin' && <Spinner className="w-3.5 h-3.5" />}
+                          Выйти и войти заново
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
           )}
 
-          {twoFactorError && <div className="text-xs text-danger" role="alert">{twoFactorError}</div>}
-          {twoFactorMessage && <div className="text-xs text-emerald-300">{twoFactorMessage}</div>}
+          {twoFactorError && !twoFactorDisableOpen && <div className="text-xs text-danger" role="alert">{twoFactorError}</div>}
+          {twoFactorMessage && <div role="status" className="text-xs text-emerald-300">{twoFactorMessage}</div>}
+            </>
+          )}
         </div>
           </div>
         )}
 
         {section === 'data' && (
-          <div role="tabpanel" aria-label="Данные и аккаунт" className="space-y-3">
+          <div id="profile-panel-data" role="tabpanel" aria-labelledby="profile-tab-data" className="space-y-3">
         <div className="border-t border-border pt-4 space-y-3">
           <div className="text-[11px] uppercase tracking-wider text-muted">Данные и аккаунт</div>
           <div className="flex flex-wrap gap-2">
@@ -1278,8 +1692,8 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
               Удалить аккаунт
             </button>
           </div>
-          {exportError && <div className="text-xs text-danger">{exportError}</div>}
-          {exportMessage && <div className="text-xs text-emerald-300">{exportMessage}</div>}
+          {exportError && <div role="alert" className="text-xs text-danger">{exportError}</div>}
+          {exportMessage && <div role="status" className="text-xs text-emerald-300">{exportMessage}</div>}
           {deleteOpen && (
             <div className="rounded-xl border border-danger/30 bg-danger/[0.06] p-3 space-y-2.5">
               <div className="text-xs text-text/90 leading-relaxed">
@@ -1291,10 +1705,11 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                 value={deletePassword}
                 onChange={(event) => setDeletePassword(event.target.value)}
                 placeholder="Текущий пароль для подтверждения"
+                aria-label="Текущий пароль для подтверждения удаления аккаунта"
                 autoComplete="current-password"
                 className="w-full h-11 bg-bg border border-border rounded-lg px-3.5 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-danger/60 transition"
               />
-              {deleteError && <div className="text-xs text-danger">{deleteError}</div>}
+              {deleteError && <div role="alert" className="text-xs text-danger">{deleteError}</div>}
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"

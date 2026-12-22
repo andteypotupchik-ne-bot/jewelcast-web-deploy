@@ -1,0 +1,486 @@
+import { useEffect, useId, useRef, useState } from 'react'
+import Modal from '../ui/Modal'
+import { Spinner } from '../ui/Bits'
+import { UploadIcon } from '../ui/icons'
+import { preparePortfolioImage, PORTFOLIO_IMAGE_ACCEPT } from '../../portfolioImage'
+
+const WATERMARK_ROWS = [
+  [0, 1, 2],
+  [1, 2, 0],
+  [2, 0, 1],
+  [1, 2, 0],
+  [0, 1, 2],
+]
+
+function formatModalDate(value) {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })
+}
+
+// CSS-водяной знак поверх каждого изображения: защита в глубину,
+// даже если в самом файле метка уже впечатана.
+export function PortfolioWatermark({ prominent = false }) {
+  return (
+    <div
+      aria-hidden="true"
+      data-portfolio-watermark=""
+      className="pointer-events-none absolute inset-0 select-none overflow-hidden"
+    >
+      <div
+        style={{ transform: 'translate(-50%, -50%) rotate(-28deg)' }}
+        className="absolute left-1/2 top-1/2 flex h-[175%] w-[175%] flex-col justify-around gap-4 opacity-[0.14]"
+      >
+        {WATERMARK_ROWS.map((row, rowIndex) => (
+          <div key={rowIndex} className="flex items-center justify-around gap-4">
+            {row.map((_, cellIndex) => (
+              <span
+                key={`${rowIndex}-${cellIndex}`}
+                className={`whitespace-nowrap font-extrabold uppercase tracking-[0.18em] text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.45)] ${
+                  prominent ? 'text-lg md:text-2xl' : 'text-[10px] xs:text-xs sm:text-sm'
+                }`}
+              >
+                JewelCast
+              </span>
+            ))}
+          </div>
+        ))}
+      </div>
+      <span
+        className={`absolute bottom-2 right-2 max-w-[calc(100%_-_1rem)] truncate rounded-md border border-white/25 bg-black/70 font-semibold tracking-wide text-white shadow-sm ${
+          prominent ? 'px-2.5 py-1 text-xs md:text-sm' : 'px-1.5 py-0.5 text-[9px] xs:text-[10px]'
+        }`}
+      >
+        JewelCast<span className="hidden xs:inline"> · jewelcast.by</span>
+      </span>
+    </div>
+  )
+}
+
+function PortfolioLightboxContent({ work, designerName, onClose }) {
+  const title = String(work?.title || '').trim()
+  const dateLabel = formatModalDate(work?.createdAt)
+  const imageAlt = title
+    ? `Работа «${title}»${designerName ? ` — ${designerName}` : ''}`
+    : designerName
+      ? `Работа дизайнера ${designerName}`
+      : 'Работа дизайнера'
+
+  return (
+    <Modal open onClose={onClose} title="Работа из портфолио" width="max-w-5xl">
+      <figure className="min-w-0">
+        <div className="relative overflow-hidden rounded-xl border border-border bg-black/70">
+          <img
+            src={work.imageUrl}
+            alt={imageAlt}
+            className="mx-auto block max-h-[66vh] w-full object-contain"
+            decoding="async"
+          />
+          <PortfolioWatermark prominent />
+        </div>
+        <figcaption className="mt-4 min-w-0">
+          <h3 className="break-words text-base font-bold text-white md:text-lg">{title || 'Без названия'}</h3>
+          {work.description ? (
+            <p className="mt-2 whitespace-pre-line break-words text-sm leading-relaxed text-silver/90">
+              {work.description}
+            </p>
+          ) : null}
+          {(designerName || dateLabel) && (
+            <div className="mt-3 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted">
+              {designerName ? <span className="break-words">Дизайнер: {designerName}</span> : null}
+              {dateLabel ? <span>{dateLabel}</span> : null}
+            </div>
+          )}
+        </figcaption>
+      </figure>
+    </Modal>
+  )
+}
+
+export function PortfolioLightboxModal({ open, work, designerName, onClose }) {
+  if (!open || !work) return null
+  return <PortfolioLightboxContent work={work} designerName={designerName || ''} onClose={onClose} />
+}
+
+function PortfolioUploadContent({ onClose, onUpload, count, limit }) {
+  const [prepared, setPrepared] = useState(null)
+  const [title, setTitle] = useState('')
+  const [description, setDescription] = useState('')
+  const [preparing, setPreparing] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState('')
+  const fileInputRef = useRef(null)
+  const titleRef = useRef(null)
+  const sessionRef = useRef(0)
+  const aliveRef = useRef(true)
+  const formId = useId().replace(/[^a-zA-Z0-9_-]/g, '')
+  const inputId = useId().replace(/[^a-zA-Z0-9_-]/g, '')
+  const safeCount = Math.max(0, Number(count) || 0)
+  const safeLimit = Math.max(1, Number(limit) || 12)
+  const busy = preparing || submitting
+  const atLimit = safeCount >= safeLimit
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+      sessionRef.current += 1
+    }
+  }, [])
+
+  const pickImage = async (event) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file || busy || atLimit) return
+    const session = sessionRef.current + 1
+    sessionRef.current = session
+    setError('')
+    setPrepared(null)
+    setPreparing(true)
+    try {
+      const result = await preparePortfolioImage(file)
+      if (!aliveRef.current || session !== sessionRef.current) return
+      setPrepared(result)
+    } catch (err) {
+      if (!aliveRef.current || session !== sessionRef.current) return
+      setError(err?.message || 'Не удалось подготовить изображение')
+    } finally {
+      if (aliveRef.current && session === sessionRef.current) setPreparing(false)
+    }
+  }
+
+  const submit = async (event) => {
+    event.preventDefault()
+    if (busy) return
+    if (atLimit) {
+      setError(`Достигнут лимит: можно загрузить не больше ${safeLimit} работ. Удалите одну работу, чтобы добавить новую.`)
+      return
+    }
+    if (!prepared) {
+      setError('Сначала выберите изображение для работы')
+      return
+    }
+    const cleanTitle = title.trim()
+    if (!cleanTitle) {
+      setError('Укажите название работы')
+      titleRef.current?.focus()
+      return
+    }
+    if (cleanTitle.length > 80) {
+      setError('Название должно быть не длиннее 80 символов')
+      return
+    }
+    const cleanDescription = description.trim()
+    if (cleanDescription.length > 400) {
+      setError('Описание должно быть не длиннее 400 символов')
+      return
+    }
+
+    setError('')
+    setSubmitting(true)
+    try {
+      await onUpload({
+        imageDataUrl: prepared.dataUrl,
+        title: cleanTitle,
+        description: cleanDescription,
+        width: prepared.width,
+        height: prepared.height,
+      })
+      if (!aliveRef.current) return
+      onClose?.()
+    } catch (err) {
+      if (!aliveRef.current) return
+      setError(err?.message || 'Не удалось загрузить работу')
+    } finally {
+      if (aliveRef.current) setSubmitting(false)
+    }
+  }
+
+  return (
+    <Modal
+      open
+      onClose={busy ? undefined : onClose}
+      title="Новая работа"
+      subtitle={`Водяной знак JewelCast добавляется автоматически · ${Math.min(safeCount, safeLimit)} из ${safeLimit}`}
+      width="max-w-2xl"
+      busy={busy}
+      footer={
+        <div className="flex flex-col-reverse gap-2 xs:flex-row">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            className="h-11 rounded-lg border border-border px-4 text-sm text-silver transition hover:border-silver/50 disabled:opacity-40"
+          >
+            Отмена
+          </button>
+          <button
+            type="submit"
+            form={formId}
+            disabled={busy || atLimit}
+            className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-silver text-sm font-semibold text-bg transition hover:opacity-90 disabled:opacity-50"
+          >
+            {busy ? <Spinner className="h-4 w-4" /> : null}
+            {submitting ? 'Загружаем…' : preparing ? 'Готовим изображение…' : 'Опубликовать работу'}
+          </button>
+        </div>
+      }
+    >
+      <form id={formId} onSubmit={submit} noValidate className="space-y-4">
+        {atLimit ? (
+          <div role="alert" className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-3.5 py-2.5 text-xs leading-relaxed text-amber-100">
+            Достигнут лимит: можно загрузить не больше {safeLimit} работ. Удалите одну работу, чтобы добавить новую.
+          </div>
+        ) : null}
+
+        <div>
+          <label htmlFor={inputId} className="sr-only">Изображение работы</label>
+          <input
+            ref={fileInputRef}
+            id={inputId}
+            type="file"
+            accept={PORTFOLIO_IMAGE_ACCEPT}
+            onChange={pickImage}
+            disabled={busy || atLimit}
+            tabIndex={-1}
+            className="sr-only"
+          />
+
+          {prepared ? (
+            <div className="space-y-2">
+              <div className="relative overflow-hidden rounded-xl border border-border bg-black/70">
+                <img
+                  src={prepared.dataUrl}
+                  alt="Предпросмотр работы с водяным знаком JewelCast"
+                  className="mx-auto block max-h-72 w-full object-contain"
+                />
+                <PortfolioWatermark prominent />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] leading-relaxed text-muted">
+                  {prepared.width} × {prepared.height} px · JPEG · водяной знак JewelCast
+                </span>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={busy || atLimit}
+                  className="h-11 rounded-lg border border-border px-3 text-xs font-medium text-silver transition hover:border-silver/50 disabled:opacity-40"
+                >
+                  Заменить изображение
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-2xl border border-dashed border-border bg-bg/40 px-4 py-6 text-center">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-border bg-panel text-silver">
+                {preparing ? <Spinner className="h-5 w-5" /> : <UploadIcon className="h-5 w-5" />}
+              </div>
+              <div className="mt-3 text-sm font-semibold text-white">
+                {preparing ? 'Готовим изображение…' : 'Выберите рендер или фотографию'}
+              </div>
+              <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-muted">
+                JPEG, PNG или WebP до 12 МБ. Уменьшим до 1600 px по большей стороне, впечатаем водяной знак JewelCast и сохраним в JPEG.
+              </p>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={busy || atLimit}
+                className="mt-4 inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-silver/30 bg-silver/10 px-4 text-xs font-semibold text-silver transition hover:bg-silver/15 disabled:opacity-50"
+              >
+                {preparing ? <Spinner className="h-4 w-4" /> : <UploadIcon className="h-4 w-4" />}
+                {preparing ? 'Подождите…' : 'Выбрать изображение'}
+              </button>
+            </div>
+          )}
+        </div>
+
+        <label className="block">
+          <span className="mb-1.5 flex items-center justify-between gap-2 text-[11px] uppercase tracking-wider text-muted">
+            <span>Название</span>
+            <span>{title.length}/80</span>
+          </span>
+          <input
+            ref={titleRef}
+            value={title}
+            onChange={(event) => {
+              setTitle(event.target.value)
+              if (error) setError('')
+            }}
+            maxLength={80}
+            disabled={busy}
+            placeholder="Например, Кольцо «Аврора»"
+            className="h-11 w-full rounded-lg border border-border bg-bg px-3.5 text-base text-text placeholder:text-muted/60 outline-none transition focus:border-silver/60 focus:ring-1 focus:ring-silver/20 disabled:opacity-50 desktop:text-sm"
+          />
+        </label>
+
+        <label className="block">
+          <span className="mb-1.5 flex items-center justify-between gap-2 text-[11px] uppercase tracking-wider text-muted">
+            <span>
+              Описание <span className="normal-case tracking-normal">(необязательно)</span>
+            </span>
+            <span>{description.length}/400</span>
+          </span>
+          <textarea
+            value={description}
+            onChange={(event) => {
+              setDescription(event.target.value)
+              if (error) setError('')
+            }}
+            rows={3}
+            maxLength={400}
+            disabled={busy}
+            placeholder="Материалы, идея, размеры или особенности работы…"
+            className="w-full resize-y rounded-lg border border-border bg-bg px-3.5 py-2.5 text-base text-text placeholder:text-muted/60 outline-none transition focus:border-silver/60 focus:ring-1 focus:ring-silver/20 disabled:opacity-50 desktop:text-sm"
+          />
+        </label>
+
+        {error ? (
+          <div role="alert" className="break-words rounded-lg border border-danger/30 bg-danger/10 px-3.5 py-2.5 text-xs leading-relaxed text-danger">
+            {error}
+          </div>
+        ) : null}
+      </form>
+    </Modal>
+  )
+}
+
+export function PortfolioAddWorkModal({ open, onClose, onUpload, count = 0, limit = 12 }) {
+  if (!open) return null
+  return <PortfolioUploadContent onClose={onClose} onUpload={onUpload} count={count} limit={limit} />
+}
+
+function PortfolioEditContent({ work, onClose, onSave }) {
+  const [title, setTitle] = useState(work.title || '')
+  const [description, setDescription] = useState(work.description || '')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const titleRef = useRef(null)
+  const aliveRef = useRef(true)
+  const formId = useId().replace(/[^a-zA-Z0-9_-]/g, '')
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+    }
+  }, [])
+
+  const submit = async (event) => {
+    event.preventDefault()
+    if (busy) return
+    const cleanTitle = title.trim()
+    if (!cleanTitle) {
+      setError('Укажите название работы')
+      titleRef.current?.focus()
+      return
+    }
+    if (cleanTitle.length > 80) {
+      setError('Название должно быть не длиннее 80 символов')
+      return
+    }
+    const cleanDescription = description.trim()
+    if (cleanDescription.length > 400) {
+      setError('Описание должно быть не длиннее 400 символов')
+      return
+    }
+
+    setError('')
+    setBusy(true)
+    try {
+      await onSave(work.id, { title: cleanTitle, description: cleanDescription })
+      if (!aliveRef.current) return
+      onClose?.()
+    } catch (err) {
+      if (!aliveRef.current) return
+      setError(err?.message || 'Не удалось сохранить изменения')
+    } finally {
+      if (aliveRef.current) setBusy(false)
+    }
+  }
+
+  return (
+    <Modal
+      open
+      onClose={busy ? undefined : onClose}
+      title="Редактировать работу"
+      subtitle="Название и описание видны гостям в галерее"
+      width="max-w-xl"
+      busy={busy}
+      footer={
+        <div className="flex flex-col-reverse gap-2 xs:flex-row">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            className="h-11 rounded-lg border border-border px-4 text-sm text-silver transition hover:border-silver/50 disabled:opacity-40"
+          >
+            Отмена
+          </button>
+          <button
+            type="submit"
+            form={formId}
+            disabled={busy}
+            className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-silver text-sm font-semibold text-bg transition hover:opacity-90 disabled:opacity-50"
+          >
+            {busy ? <Spinner className="h-4 w-4" /> : null}
+            {busy ? 'Сохраняем…' : 'Сохранить'}
+          </button>
+        </div>
+      }
+    >
+      <form id={formId} onSubmit={submit} noValidate className="space-y-4">
+        <label className="block">
+          <span className="mb-1.5 flex items-center justify-between gap-2 text-[11px] uppercase tracking-wider text-muted">
+            <span>Название</span>
+            <span>{title.length}/80</span>
+          </span>
+          <input
+            ref={titleRef}
+            value={title}
+            onChange={(event) => {
+              setTitle(event.target.value)
+              if (error) setError('')
+            }}
+            maxLength={80}
+            disabled={busy}
+            placeholder="Название работы"
+            className="h-11 w-full rounded-lg border border-border bg-bg px-3.5 text-base text-text placeholder:text-muted/60 outline-none transition focus:border-silver/60 focus:ring-1 focus:ring-silver/20 disabled:opacity-50 desktop:text-sm"
+          />
+        </label>
+
+        <label className="block">
+          <span className="mb-1.5 flex items-center justify-between gap-2 text-[11px] uppercase tracking-wider text-muted">
+            <span>
+              Описание <span className="normal-case tracking-normal">(необязательно)</span>
+            </span>
+            <span>{description.length}/400</span>
+          </span>
+          <textarea
+            value={description}
+            onChange={(event) => {
+              setDescription(event.target.value)
+              if (error) setError('')
+            }}
+            rows={4}
+            maxLength={400}
+            disabled={busy}
+            placeholder="Короткое описание работы…"
+            className="w-full resize-y rounded-lg border border-border bg-bg px-3.5 py-2.5 text-base text-text placeholder:text-muted/60 outline-none transition focus:border-silver/60 focus:ring-1 focus:ring-silver/20 disabled:opacity-50 desktop:text-sm"
+          />
+        </label>
+
+        {error ? (
+          <div role="alert" className="break-words rounded-lg border border-danger/30 bg-danger/10 px-3.5 py-2.5 text-xs leading-relaxed text-danger">
+            {error}
+          </div>
+        ) : null}
+      </form>
+    </Modal>
+  )
+}
+
+export function PortfolioWorkEditModal({ open, work, onClose, onSave }) {
+  if (!open || !work) return null
+  return <PortfolioEditContent work={work} onClose={onClose} onSave={onSave} />
+}

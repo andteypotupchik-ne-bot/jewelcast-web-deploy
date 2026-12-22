@@ -30,6 +30,42 @@ const TABS = [
   { id: 'analytics', label: 'Аналитика', icon: ChartIcon },
 ]
 
+function isShareAlive(model) {
+  if (!model?.shareToken) return false
+  if (model.shareRevokedAt || model.shareFinishedAt) return false
+  if (model.shareExpiresAt) {
+    const expiresAt = new Date(model.shareExpiresAt).getTime()
+    if (Number.isFinite(expiresAt) && expiresAt < Date.now()) return false
+  }
+  if (typeof model.shareAlive === 'boolean') return model.shareAlive
+  return true
+}
+
+function describeRequestError(error, fallback) {
+  const message = typeof error?.message === 'string' ? error.message.trim() : ''
+  const status = Number(error?.status)
+  const hasServerMessage = message && message !== 'Что-то пошло не так' && message !== 'Ошибка запроса'
+  if (status === 401) return 'Сессия истекла — войдите заново'
+  if (status === 403) return hasServerMessage ? message : 'Недостаточно прав для этого действия'
+  if (status === 404) return hasServerMessage ? message : 'Модель не найдена'
+  if (status === 410) return hasServerMessage ? message : 'Модель больше недоступна'
+  if (status === 429) return hasServerMessage ? message : 'Слишком много запросов. Попробуйте позже.'
+  if (status >= 500) return hasServerMessage ? message : 'Сервер временно недоступен. Попробуйте позже.'
+  if (!status && (error instanceof TypeError || /failed to fetch|networkerror|network request failed|load failed/i.test(message))) {
+    return 'Нет связи с сервером. Проверьте подключение и попробуйте ещё раз.'
+  }
+  return hasServerMessage ? message : fallback
+}
+
+function PencilIcon({ className = 'w-4 h-4' }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z" />
+      <path d="m13.5 6.5 3 3" />
+    </svg>
+  )
+}
+
 export default function ModelWorkspace() {
   const { id } = useParams()
   const { user } = useAuth()
@@ -38,6 +74,7 @@ export default function ModelWorkspace() {
   const setModel = useStore((s) => s.setModel)
   const clearModel = useStore((s) => s.clearModel)
   const setStonesTable = useStore((s) => s.setStonesTable)
+  const setStonesUrl = useStore((s) => s.setStonesUrl)
   const clearMeasurements = useStore((s) => s.clearMeasurements)
   const setActiveTool = useStore((s) => s.setActiveTool)
   const setIsExporting = useStore((s) => s.setIsExporting)
@@ -51,28 +88,46 @@ export default function ModelWorkspace() {
   const modelUrl = useStore((s) => s.modelUrl)
   const isTouchUi = useMediaQuery('(max-width: 1023px), (pointer: coarse)')
   const streamConnectedRef = useRef(false)
+  const loadSeqRef = useRef(0)
+  const dataRef = useRef(null)
+  const moreButtonRef = useRef(null)
+  const moreMenuRef = useRef(null)
+  const panelButtonRef = useRef(null)
+  const sheetRef = useRef(null)
+  const sheetCloseRef = useRef(null)
 
   const [data, setData] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [fatal, setFatal] = useState(null)
+  const [loadError, setLoadError] = useState('')
   const [selectedPart, setSelectedPart] = useState('assembly')
   const [error, setError] = useState('')
   const [tab, setTab] = useState('info')
   const [panelOpen, setPanelOpen] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
   const [share, setShare] = useState({ open: false, token: '' })
+  const [sharing, setSharing] = useState(false)
   const [stonesOpen, setStonesOpen] = useState(false)
   const [download, setDownload] = useState({ open: false, kind: 'model' })
   const [downloading, setDownloading] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
   const [commentPoint, setCommentPoint] = useState(null)
   const [commentOpen, setCommentOpen] = useState(false)
   const [savingComment, setSavingComment] = useState(false)
   const [selectedComment, setSelectedComment] = useState(null)
   const [commentToDelete, setCommentToDelete] = useState(null)
+  const [commentDeleteError, setCommentDeleteError] = useState('')
   const [busyCommentId, setBusyCommentId] = useState('')
   const [toast, setToast] = useState('')
+  const [renameOpen, setRenameOpen] = useState(false)
+  const [renameValue, setRenameValue] = useState('')
+  const [renameBusy, setRenameBusy] = useState(false)
+  const [renameError, setRenameError] = useState('')
 
   const model = data?.model
+  dataRef.current = data
   const parts = model?.parts || []
   const stonesFileUrl = model?.stones
     ? `/api/models/${model.id}/stones?v=${encodeURIComponent(model.stones.createdAt || model.stones.size || '')}`
@@ -96,21 +151,95 @@ export default function ModelWorkspace() {
   }, [model?.comments])
 
   const load = useCallback(async () => {
+    const targetId = id
+    const seq = ++loadSeqRef.current
     try {
-      const result = await api.getModel(id)
+      const result = await api.getModel(targetId)
+      if (seq !== loadSeqRef.current) return
+      const nextModel = result?.model
+      if (!nextModel || nextModel.id !== targetId) {
+        if (dataRef.current?.model?.id === targetId) {
+          setLoadError('Получены некорректные данные модели. Показаны последние загруженные данные.')
+        } else {
+          setFatal({ message: 'Не удалось загрузить модель', retryable: true })
+        }
+        return
+      }
       setData(result)
-      setStonesTable(result?.model?.stonesTable || [])
-      setError('')
+      setStonesTable(nextModel.stonesTable || [])
+      setFatal(null)
+      setLoadError('')
     } catch (err) {
-      setError(err.message || 'Не удалось открыть модель')
+      if (seq !== loadSeqRef.current) return
+      const status = Number(err?.status)
+      if (status === 404 || status === 403 || status === 410) {
+        setData(null)
+        setStonesTable([])
+        setSelectedComment(null)
+        setCommentToDelete(null)
+        setCommentDeleteError('')
+        setCommentOpen(false)
+        setShare({ open: false, token: '' })
+        setDeleteOpen(false)
+        setDeleteError('')
+        setPanelOpen(false)
+        setMoreOpen(false)
+        setRenameOpen(false)
+        setFatal({
+          message: describeRequestError(err, status === 404 ? 'Модель не найдена' : 'Модель недоступна'),
+          retryable: false,
+        })
+        setError('')
+        setLoadError('')
+        return
+      }
+      const message = describeRequestError(err, 'Не удалось открыть модель')
+      if (dataRef.current?.model?.id === targetId) {
+        setLoadError(`${message} Показаны последние загруженные данные.`)
+      } else {
+        setFatal({ message, retryable: true })
+      }
+    } finally {
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }, [id, setStonesTable])
 
   useEffect(() => {
+    loadSeqRef.current += 1
     setData(null)
+    setStonesTable([])
+    setFatal(null)
+    setLoadError('')
     setError('')
+    setLoading(true)
+    setSelectedPart('assembly')
+    setSelectedComment(null)
+    setCommentToDelete(null)
+    setCommentDeleteError('')
+    setCommentOpen(false)
+    setShare({ open: false, token: '' })
+    setDeleteOpen(false)
+    setDeleteError('')
+    setPanelOpen(false)
+    setMoreOpen(false)
+    setRenameOpen(false)
+    setRenameError('')
+    setRenameBusy(false)
+    setSharing(false)
     load()
-  }, [load])
+    return () => {
+      loadSeqRef.current += 1
+    }
+  }, [id, load, setStonesTable])
+
+  const retryLoad = () => {
+    if (loading) return
+    setFatal(null)
+    setError('')
+    setLoadError('')
+    setLoading(true)
+    load()
+  }
 
   useEffect(() => {
     // Резервный опрос нужен только если живой SSE-поток не подключён.
@@ -137,23 +266,69 @@ export default function ModelWorkspace() {
     if (!panelOpen && !moreOpen) return undefined
     const onKey = (event) => {
       if (event.key !== 'Escape') return
-      setPanelOpen(false)
-      setMoreOpen(false)
+      if (moreOpen) {
+        setMoreOpen(false)
+        moreButtonRef.current?.focus?.()
+      }
+      if (panelOpen) setPanelOpen(false)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [panelOpen, moreOpen])
 
   useEffect(() => {
-    if (!model?.id) return
+    if (!isTouchUi || !panelOpen) return undefined
+    const previous = document.activeElement
+    const frame = requestAnimationFrame(() => {
+      sheetCloseRef.current?.focus?.({ preventScroll: true })
+    })
+    return () => {
+      cancelAnimationFrame(frame)
+      if (previous && typeof previous.focus === 'function' && document.contains(previous)) {
+        try {
+          previous.focus({ preventScroll: true })
+        } catch {
+          previous.focus()
+        }
+      }
+    }
+  }, [isTouchUi, panelOpen])
+
+  useEffect(() => {
+    if (!moreOpen) return undefined
+    const frame = requestAnimationFrame(() => {
+      const first = moreMenuRef.current?.querySelector('[role="menuitem"]:not([disabled])')
+      first?.focus?.({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [moreOpen])
+
+  useEffect(() => {
+    if (!model?.id) return undefined
     const source = new EventSource(`/api/models/${model.id}/stream`)
     streamConnectedRef.current = false
-    source.onopen = () => { streamConnectedRef.current = true }
-    source.onerror = () => { streamConnectedRef.current = false }
+    let disposed = false
+    source.onopen = () => { if (!disposed) streamConnectedRef.current = true }
+    source.onerror = () => { if (!disposed) streamConnectedRef.current = false }
     let refreshTimer = null
+    let lastRefreshAt = 0
+    const THROTTLE_MS = 600
+    // Обновляем модель по любому событию правок (включая свои действия из других
+    // вкладок), но не чаще раза в THROTTLE_MS — без debounce-голодания.
     const scheduleRefresh = () => {
-      clearTimeout(refreshTimer)
-      refreshTimer = setTimeout(() => load(), 220)
+      if (disposed || refreshTimer) return
+      const wait = Math.max(0, THROTTLE_MS - (Date.now() - lastRefreshAt))
+      if (wait === 0) {
+        lastRefreshAt = Date.now()
+        load()
+        return
+      }
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null
+        if (disposed) return
+        lastRefreshAt = Date.now()
+        load()
+      }, wait)
     }
     source.onmessage = (event) => {
       let payload
@@ -163,14 +338,7 @@ export default function ModelWorkspace() {
         return
       }
       if (!payload || payload.kind === 'connected') return
-      // Свои действия с правками уже применены локально — не перечитываем тяжёлую
-      // модель целиком из-за эха SSE; чужие изменения и опрос раз в 20 с подстрахуют.
-      const ownCommentChange = (
-        payload.kind === 'comment-added'
-        || payload.kind === 'comment-updated'
-        || payload.kind === 'comment-deleted'
-      ) && payload.authorType === 'designer'
-      if (!ownCommentChange) scheduleRefresh()
+      scheduleRefresh()
       if (payload.kind === 'event' && payload.event) {
         const ev = payload.event
         if (ev.meta?.kind === 'designer') return
@@ -187,6 +355,7 @@ export default function ModelWorkspace() {
       }
     }
     return () => {
+      disposed = true
       streamConnectedRef.current = false
       clearTimeout(refreshTimer)
       source.close()
@@ -198,10 +367,10 @@ export default function ModelWorkspace() {
   }, [id])
 
   useEffect(() => {
-    if (!model) return
+    if (!model) return undefined
     if (selectedPart !== 'assembly' && !(model.parts || []).some((part) => part.id === selectedPart)) {
       setSelectedPart('assembly')
-      return
+      return undefined
     }
     const part = selectedPart === 'assembly' ? null : (model.parts || []).find((item) => item.id === selectedPart)
     const url = part
@@ -227,39 +396,50 @@ export default function ModelWorkspace() {
       setIsExporting(false)
       setClippingEnabled(false)
     }
+    // stonesFileUrl намеренно не входит в зависимости: обновление файла камней
+    // не должно пересоздавать модель и сбрасывать измерения.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model?.id, selectedPart, stonesFileUrl])
+  }, [model?.id, selectedPart])
+
+  useEffect(() => {
+    setStonesUrl(activePart ? null : stonesFileUrl)
+  }, [activePart, stonesFileUrl, setStonesUrl])
 
   const annotations = activeComments
   const unresolvedCount = annotations.filter((comment) => !comment.resolved && !comment.hidden).length
 
   const openShare = async () => {
+    if (!model || sharing) return
+    setError('')
+    if (demoReadOnly && !isShareAlive(model)) {
+      setError('В демо-режиме нельзя создавать новые ссылки. Зарегистрируйте свой кабинет, чтобы делиться моделями.')
+      return
+    }
     try {
       let token = model.shareToken
-      const linkExpired = model.shareExpiresAt && new Date(model.shareExpiresAt).getTime() < Date.now()
-      if (!model.shareAlive || linkExpired) {
-        if (demoReadOnly) {
-          setError('В демо-режиме нельзя создавать новые ссылки. Зарегистрируйте свой кабинет, чтобы делиться моделями.')
-          return
-        }
+      if (!isShareAlive(model)) {
+        setSharing(true)
         const result = await api.shareModel(model.id)
         token = result.token
-        setData((prev) => ({
+        setData((prev) => prev?.model ? {
           ...prev,
           model: {
             ...prev.model,
             shareToken: token,
             shareRevokedAt: null,
+            shareFinishedAt: null,
             shareExpiresAt: result.shareExpiresAt ?? null,
             shareHasPassword: Boolean(result.shareHasPassword),
             shareDownloadsDisabled: Boolean(result.shareDownloadsDisabled),
             shareAlive: true,
           },
-        }))
+        } : prev)
       }
       setShare({ open: true, token })
     } catch (err) {
-      setError(err.message || 'Не удалось создать ссылку')
+      setError(describeRequestError(err, 'Не удалось создать ссылку'))
+    } finally {
+      setSharing(false)
     }
   }
 
@@ -271,11 +451,14 @@ export default function ModelWorkspace() {
 
   const handleAnnotationClick = useCallback((point) => {
     if (demoReadOnly) return
+    setError('')
     setCommentPoint(point)
     setCommentOpen(true)
   }, [demoReadOnly])
 
   const startComment = () => {
+    if (demoReadOnly) return
+    setError('')
     setPanelOpen(false)
     setTab('comments')
     setActiveTool('comment')
@@ -300,6 +483,8 @@ export default function ModelWorkspace() {
   }
 
   const saveComment = async ({ text, sketch, point }) => {
+    if (!model || savingComment) return
+    setError('')
     setSavingComment(true)
     try {
       const result = await api.addDesignerComment(model.id, { text, sketch, point, partId: selectedPart })
@@ -315,13 +500,15 @@ export default function ModelWorkspace() {
       setPanelOpen(true)
       setToast('Правка добавлена — метка стоит на модели')
     } catch (err) {
-      setError(err.message || 'Не удалось сохранить правку')
+      setError(describeRequestError(err, 'Не удалось сохранить правку'))
     } finally {
       setSavingComment(false)
     }
   }
 
   const resolveComment = async (comment) => {
+    if (!model) return
+    setError('')
     setBusyCommentId(comment.id)
     try {
       const result = await api.resolveComment(model.id, comment.id, !comment.resolved)
@@ -331,13 +518,15 @@ export default function ModelWorkspace() {
       }
       setToast(comment.resolved ? 'Правка возвращена в работу' : 'Правка отмечена решённой')
     } catch (err) {
-      setError(err.message || 'Не удалось обновить правку')
+      setError(describeRequestError(err, 'Не удалось обновить правку'))
     } finally {
       setBusyCommentId('')
     }
   }
 
   const replyComment = async (comment, reply) => {
+    if (!model) return
+    setError('')
     setBusyCommentId(comment.id)
     try {
       const result = await api.updateComment(model.id, comment.id, { reply })
@@ -347,13 +536,15 @@ export default function ModelWorkspace() {
       }
       setToast(reply ? 'Ответ сохранён' : 'Ответ удалён')
     } catch (err) {
-      setError(err.message || 'Не удалось сохранить ответ')
+      setError(describeRequestError(err, 'Не удалось сохранить ответ'))
     } finally {
       setBusyCommentId('')
     }
   }
 
   const moderateComment = async (comment) => {
+    if (!model) return
+    setError('')
     setBusyCommentId(comment.id)
     try {
       const nextHidden = !comment.hidden
@@ -364,46 +555,66 @@ export default function ModelWorkspace() {
       if (selectedComment?.id === comment.id) setSelectedComment(null)
       setToast(nextHidden ? 'Правка скрыта от клиента' : 'Правка снова видна клиенту')
     } catch (err) {
-      setError(err.message || 'Не удалось изменить видимость правки')
+      setError(describeRequestError(err, 'Не удалось изменить видимость правки'))
     } finally {
       setBusyCommentId('')
     }
   }
 
-  const togglePortfolio = async () => {
-    try {
-      const next = !model.portfolioVisible
-      await api.updateModel(model.id, { portfolioVisible: next })
-      await load()
-      setToast(next ? 'Модель добавлена в портфолио' : 'Модель скрыта из портфолио')
-    } catch (err) {
-      setError(err.message || 'Не удалось обновить портфолио')
-    }
+  const openDelete = () => {
+    setError('')
+    setDeleteError('')
+    setDeleteOpen(true)
+  }
+
+  const closeDelete = () => {
+    if (deleting) return
+    setDeleteOpen(false)
+    setDeleteError('')
   }
 
   const deleteComment = async () => {
-    if (!commentToDelete) return
+    if (!commentToDelete || busyCommentId) return
     const target = commentToDelete
+    setError('')
+    setCommentDeleteError('')
     setBusyCommentId(target.id)
     try {
       await api.deleteComment(model.id, target.id)
       updateComments((comments) => comments.filter((item) => item.id !== target.id))
       if (selectedComment?.id === target.id) setSelectedComment(null)
       setCommentToDelete(null)
+      setCommentDeleteError('')
       setToast('Правка удалена')
     } catch (err) {
-      setError(err.message || 'Не удалось удалить правку')
+      setCommentDeleteError(describeRequestError(err, 'Не удалось удалить правку'))
     } finally {
       setBusyCommentId('')
     }
   }
 
   const downloadModel = async ({ shrinkPct }) => {
+    if (!model || downloading) return
+    if (demoReadOnly) {
+      setError('В демо-режиме скачивание файла из кабинета недоступно.')
+      return
+    }
+    setError('')
     setDownloading(true)
     try {
       const partQuery = selectedPart === 'assembly' ? '' : `?part=${encodeURIComponent(selectedPart)}`
       const response = await fetch(`/api/models/${model.id}/model${partQuery}`, { credentials: 'include' })
-      if (!response.ok) throw new Error('Не удалось получить файл модели')
+      if (!response.ok) {
+        let payload = null
+        try {
+          payload = await response.json()
+        } catch {
+          payload = null
+        }
+        const error = new Error(payload?.message || '')
+        error.status = response.status
+        throw error
+      }
       const buffer = await response.arrayBuffer()
       const geometry = new STLLoader().parse(buffer)
       const factor = shrinkFactor(shrinkPct)
@@ -416,13 +627,17 @@ export default function ModelWorkspace() {
       downloadSTL(geometry, factor, `${base}${partSuffix}${suffix}.stl`)
       setDownload({ open: false, kind: 'model' })
     } catch (err) {
-      setError(err.message || 'Ошибка скачивания')
+      setError(describeRequestError(err, 'Не удалось скачать модель'))
     } finally {
       setDownloading(false)
     }
   }
 
   const downloadCard = ({ format = 'png', inkSaver = false } = {}) => {
+    if (demoReadOnly) {
+      setError('В демо-режиме экспорт техкарты из кабинета недоступен.')
+      return
+    }
     setExportInkSaver(Boolean(inkSaver))
     setExportShrink(0)
     setExportFormat(format)
@@ -431,17 +646,71 @@ export default function ModelWorkspace() {
   }
 
   const confirmDelete = async () => {
+    if (!model || deleting) return
     setDeleting(true)
+    setDeleteError('')
+    setError('')
     try {
       await api.deleteModel(model.id)
       navigate('/library', { replace: true })
     } catch (err) {
-      setError(err.message || 'Не удалось удалить модель')
+      setDeleteError(describeRequestError(err, 'Не удалось удалить модель'))
+    } finally {
       setDeleting(false)
     }
   }
 
-  if (!model && !error) {
+  const openRename = () => {
+    if (!model || demoReadOnly) return
+    setError('')
+    setRenameValue(model.name || '')
+    setRenameError('')
+    setRenameOpen(true)
+  }
+
+  const closeRename = () => {
+    if (renameBusy) return
+    setRenameOpen(false)
+    setRenameError('')
+  }
+
+  const submitRename = async () => {
+    if (!model || renameBusy) return
+    const targetId = model.id
+    const previousName = model.name || ''
+    const nextName = renameValue.trim()
+    if (!nextName) {
+      setRenameError('Введите название модели')
+      return
+    }
+    if (nextName.length > 160) {
+      setRenameError('Название слишком длинное (максимум 160 символов)')
+      return
+    }
+    if (nextName === previousName) {
+      setRenameOpen(false)
+      setRenameError('')
+      return
+    }
+    setRenameBusy(true)
+    setRenameError('')
+    setError('')
+    setData((prev) => prev?.model && prev.model.id === targetId ? { ...prev, model: { ...prev.model, name: nextName } } : prev)
+    try {
+      const result = await api.updateModel(targetId, { name: nextName })
+      const savedName = result?.model?.name || nextName
+      setData((prev) => prev?.model && prev.model.id === targetId ? { ...prev, model: { ...prev.model, name: savedName } } : prev)
+      setRenameOpen(false)
+      setToast('Название модели сохранено')
+    } catch (err) {
+      setData((prev) => prev?.model && prev.model.id === targetId ? { ...prev, model: { ...prev.model, name: previousName } } : prev)
+      setRenameError(describeRequestError(err, 'Не удалось переименовать модель'))
+    } finally {
+      setRenameBusy(false)
+    }
+  }
+
+  if (!model && !fatal) {
     return (
       <div className="brand-bg viewport-shell flex items-center justify-center bg-bg text-muted">
         <Spinner className="w-6 h-6" />
@@ -453,15 +722,85 @@ export default function ModelWorkspace() {
     return (
       <div className="brand-bg viewport-shell flex flex-col items-center justify-center gap-4 bg-bg px-6 text-center">
         <Logo />
-        <div className="text-sm text-danger">{error || 'Модель не найдена'}</div>
-        <button onClick={() => navigate('/library')} className="h-11 px-4 rounded-lg bg-silver text-bg text-sm font-semibold">
-          Вернуться в библиотеку
-        </button>
+        <div role="alert" className="text-sm text-danger">{fatal?.message || 'Модель не найдена'}</div>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {fatal?.retryable && (
+            <button
+              type="button"
+              onClick={retryLoad}
+              disabled={loading}
+              className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-50 inline-flex items-center gap-2"
+            >
+              {loading && <Spinner className="w-4 h-4" />}
+              Повторить
+            </button>
+          )}
+          <button type="button" onClick={() => navigate('/library')} className="h-11 px-4 rounded-lg bg-silver text-bg text-sm font-semibold">
+            Вернуться в библиотеку
+          </button>
+        </div>
       </div>
     )
   }
 
   const menuItem = 'w-full min-h-12 px-3 rounded-xl text-sm text-silver hover:bg-panelLight active:bg-panelLight transition-colors flex items-center gap-3 text-left'
+  const shareAlive = isShareAlive(model)
+  const demoShareBlocked = demoReadOnly && !shareAlive
+  const shareDisabled = sharing || demoShareBlocked
+  const shareTitle = demoShareBlocked ? 'В демо-режиме нельзя создать новую ссылку' : 'Ссылка клиенту'
+
+  const handleMoreMenuKeyDown = (event) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation()
+      setMoreOpen(false)
+      moreButtonRef.current?.focus?.()
+      return
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    const items = Array.from(moreMenuRef.current?.querySelectorAll('[role="menuitem"]:not([disabled])') || [])
+    if (!items.length) return
+    const current = items.indexOf(document.activeElement)
+    let next = current
+    if (event.key === 'ArrowDown') next = current < 0 ? 0 : (current + 1) % items.length
+    else if (event.key === 'ArrowUp') next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = items.length - 1
+    items[next]?.focus?.()
+  }
+
+  const handleSheetKeyDown = (event) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation()
+      setPanelOpen(false)
+      return
+    }
+    if (event.key !== 'Tab') return
+    const root = sheetRef.current
+    if (!root) return
+    const items = Array.from(root.querySelectorAll(
+      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    )).filter((element) => {
+      const rect = element.getBoundingClientRect()
+      return rect.width > 0 && rect.height > 0
+    })
+    if (!items.length) {
+      event.preventDefault()
+      return
+    }
+    const first = items[0]
+    const last = items[items.length - 1]
+    if (!root.contains(document.activeElement)) {
+      event.preventDefault()
+      first.focus()
+    } else if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault()
+      last.focus()
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault()
+      first.focus()
+    }
+  }
 
   return (
     <div className="brand-bg viewport-shell flex flex-col bg-bg text-text overflow-hidden">
@@ -477,7 +816,20 @@ export default function ModelWorkspace() {
             <ArrowLeftIcon className="w-4 h-4" />
           </button>
           <div className="min-w-0 flex-1">
-            <div className="text-sm font-semibold text-white truncate leading-tight max-[359px]:whitespace-normal max-[359px]:line-clamp-2">{model.name}</div>
+            <div className="flex items-center gap-1 min-w-0">
+              <div className="text-sm font-semibold text-white truncate leading-tight max-[359px]:whitespace-normal max-[359px]:line-clamp-2">{model.name}</div>
+              {!demoReadOnly && (
+                <button
+                  type="button"
+                  onClick={openRename}
+                  title="Переименовать модель"
+                  aria-label="Переименовать модель"
+                  className="hidden desktop:flex w-8 h-8 rounded-lg text-muted hover:text-silver hover:bg-panelLight transition items-center justify-center shrink-0"
+                >
+                  <PencilIcon className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
             <div className="text-[11px] text-muted truncate leading-tight mt-0.5 max-[319px]:hidden">
               {demoReadOnly
                 ? 'Демо-режим · только просмотр'
@@ -507,39 +859,45 @@ export default function ModelWorkspace() {
           <button
             type="button"
             onClick={openShare}
-            className="h-10 px-3 rounded-xl bg-silver text-bg text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 transition"
+            disabled={shareDisabled}
+            title={shareTitle}
+            aria-label="Ссылка клиенту"
+            aria-busy={sharing || undefined}
+            className="h-10 px-3 rounded-xl bg-silver text-bg text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 transition disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <LinkIcon className="w-4 h-4" />
+            {sharing ? <Spinner className="w-4 h-4" /> : <LinkIcon className="w-4 h-4" />}
             Ссылка клиенту
           </button>
-          <button
-            type="button"
-            onClick={() => setDownload({ open: true, kind: 'model' })}
-            title="Скачать модель"
-            aria-label="Скачать модель"
-            className="w-11 h-11 rounded-xl border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center"
-          >
-            <DownloadIcon className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setDownload({ open: true, kind: 'card' })}
-            title="Скачать техкарту"
-            aria-label="Скачать техкарту"
-            className="w-11 h-11 rounded-xl border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center"
-          >
-            <RulerIcon className="w-4 h-4" />
-          </button>
           {!demoReadOnly && (
-            <button
-              type="button"
-              onClick={() => setDeleteOpen(true)}
-              title="Удалить модель"
-              aria-label="Удалить модель"
-              className="w-11 h-11 rounded-xl border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center"
-            >
-              <TrashIcon className="w-4 h-4" />
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setDownload({ open: true, kind: 'model' })}
+                title="Скачать модель"
+                aria-label="Скачать модель"
+                className="w-11 h-11 rounded-xl border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center"
+              >
+                <DownloadIcon className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setDownload({ open: true, kind: 'card' })}
+                title="Скачать техкарту"
+                aria-label="Скачать техкарту"
+                className="w-11 h-11 rounded-xl border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center"
+              >
+                <RulerIcon className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={openDelete}
+                title="Удалить модель"
+                aria-label="Удалить модель"
+                className="w-11 h-11 rounded-xl border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center"
+              >
+                <TrashIcon className="w-4 h-4" />
+              </button>
+            </>
           )}
           <Logo compact className="ml-1" />
         </div>
@@ -549,15 +907,21 @@ export default function ModelWorkspace() {
           <button
             type="button"
             onClick={openShare}
-            title="Ссылка клиенту"
+            disabled={shareDisabled}
+            title={shareTitle}
             aria-label="Ссылка клиенту"
-            className="w-11 h-11 rounded-xl bg-silver text-bg hover:opacity-90 active:scale-[0.98] transition flex items-center justify-center shrink-0"
+            aria-busy={sharing || undefined}
+            className="w-11 h-11 rounded-xl bg-silver text-bg hover:opacity-90 active:scale-[0.98] transition flex items-center justify-center shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <LinkIcon className="w-4 h-4" />
+            {sharing ? <Spinner className="w-4 h-4" /> : <LinkIcon className="w-4 h-4" />}
           </button>
           <button
+            ref={panelButtonRef}
             type="button"
             onClick={() => { setMoreOpen(false); setPanelOpen(true) }}
+            aria-haspopup="dialog"
+            aria-expanded={panelOpen}
+            aria-controls="model-mobile-panel"
             className="h-11 px-3 rounded-xl border border-border text-xs text-silver hover:border-silver/40 transition-colors inline-flex items-center gap-1.5 shrink-0"
           >
             Панель
@@ -567,14 +931,17 @@ export default function ModelWorkspace() {
               </span>
             )}
           </button>
+          {!demoReadOnly && (
           <div className="relative">
             <button
+              ref={moreButtonRef}
               type="button"
               onClick={() => setMoreOpen((open) => !open)}
               title="Ещё"
               aria-label="Ещё"
               aria-haspopup="menu"
               aria-expanded={moreOpen}
+              aria-controls="model-more-menu"
               className={`w-11 h-11 rounded-xl border border-border text-muted hover:text-silver hover:border-silver/40 transition-colors flex items-center justify-center ${moreOpen ? 'bg-panelLight text-white border-silver/40' : ''}`}
             >
               <MoreIcon className="w-5 h-5" />
@@ -583,10 +950,22 @@ export default function ModelWorkspace() {
               <>
                 <div className="fixed inset-0 z-30 cursor-default" aria-hidden="true" onClick={() => setMoreOpen(false)} />
                 <div
+                  ref={moreMenuRef}
+                  id="model-more-menu"
                   role="menu"
                   aria-label="Дополнительные действия"
+                  onKeyDown={handleMoreMenuKeyDown}
                   className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(280px,calc(100vw-24px))] rounded-2xl border border-border bg-panel p-1.5 shadow-2xl animate-fade-in"
                 >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => { setMoreOpen(false); openRename() }}
+                    className={menuItem}
+                  >
+                    <PencilIcon className="w-4 h-4 text-muted shrink-0" />
+                    <span className="flex-1">Переименовать</span>
+                  </button>
                   <button
                     type="button"
                     role="menuitem"
@@ -608,33 +987,30 @@ export default function ModelWorkspace() {
                       <span className="block text-[10px] text-muted mt-0.5">PNG или PDF A4</span>
                     </span>
                   </button>
-                  {!demoReadOnly && (
-                    <>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => { setMoreOpen(false); setStonesOpen(true) }}
-                        className={menuItem}
-                      >
-                        <DiamondIcon className="w-4 h-4 shrink-0 text-sky-200" />
-                        <span className="flex-1">Импортировать камни</span>
-                      </button>
-                      <div className="my-1.5 h-px bg-border" />
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => { setMoreOpen(false); setDeleteOpen(true) }}
-                        className={`${menuItem} text-danger hover:bg-danger/10`}
-                      >
-                        <TrashIcon className="w-4 h-4 shrink-0" />
-                        <span className="flex-1">Удалить модель</span>
-                      </button>
-                    </>
-                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => { setMoreOpen(false); setStonesOpen(true) }}
+                    className={menuItem}
+                  >
+                    <DiamondIcon className="w-4 h-4 shrink-0 text-sky-200" />
+                    <span className="flex-1">Импортировать камни</span>
+                  </button>
+                  <div className="my-1.5 h-px bg-border" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => { setMoreOpen(false); openDelete() }}
+                    className={`${menuItem} text-danger hover:bg-danger/10`}
+                  >
+                    <TrashIcon className="w-4 h-4 shrink-0" />
+                    <span className="flex-1">Удалить модель</span>
+                  </button>
                 </div>
               </>
             )}
           </div>
+          )}
         </div>
       </header>
 
@@ -646,6 +1022,7 @@ export default function ModelWorkspace() {
             onAnnotationClick={demoReadOnly ? undefined : handleAnnotationClick}
             onSelectAnnotation={handleSelectComment}
             fallbackTestObject={false}
+            onError={(message) => setToast(message || 'Не удалось сформировать техкарту')}
           />
           {!modelUrl && (
             <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none px-4">
@@ -667,7 +1044,7 @@ export default function ModelWorkspace() {
         {!isTouchUi && (
         <aside className="brand-panel hidden desktop:flex w-[360px] shrink-0 bg-panel border-l border-border flex-col min-h-0">
           <PanelTabs tab={tab} setTab={setTab} commentsCount={annotations.filter((c) => !c.resolved && !c.hidden).length} />
-          <div className="flex-1 min-h-0 overflow-y-auto">
+          <div className="flex-1 min-h-0 overflow-y-auto" role="tabpanel">
             {tab === 'info' && (
               <ModelInfoPanel
                 model={model}
@@ -675,9 +1052,8 @@ export default function ModelWorkspace() {
                 stats={activeStats}
                 meshCheck={activeMesh}
                 partName={activePartName}
-                onTogglePortfolio={demoReadOnly ? undefined : togglePortfolio}
-                onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
-                onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
+                onDownloadModel={demoReadOnly ? undefined : () => setDownload({ open: true, kind: 'model' })}
+                onDownloadCard={demoReadOnly ? undefined : () => setDownload({ open: true, kind: 'card' })}
                 onImportStones={demoReadOnly ? undefined : () => setStonesOpen(true)}
               />
             )}
@@ -692,7 +1068,7 @@ export default function ModelWorkspace() {
                 selectedId={selectedComment?.id}
                 onSelect={setSelectedComment}
                 onResolve={demoReadOnly ? undefined : resolveComment}
-                onDelete={demoReadOnly ? undefined : setCommentToDelete}
+                onDelete={demoReadOnly ? undefined : (comment) => { setCommentDeleteError(''); setCommentToDelete(comment) }}
                 onReply={demoReadOnly ? undefined : replyComment}
                 onModerate={demoReadOnly ? undefined : moderateComment}
                 onStartComment={demoReadOnly ? undefined : startComment}
@@ -709,8 +1085,14 @@ export default function ModelWorkspace() {
 
       {isTouchUi && panelOpen && (
         <div className="fixed inset-0 z-[70] desktop:hidden">
-          <button type="button" aria-label="Закрыть панель" className="absolute inset-0 bg-black/65 desktop:backdrop-blur-[2px]" onClick={() => setPanelOpen(false)} />
+          <button type="button" tabIndex={-1} aria-label="Закрыть панель" className="absolute inset-0 bg-black/65 desktop:backdrop-blur-[2px]" onClick={() => setPanelOpen(false)} />
           <div
+            ref={sheetRef}
+            id="model-mobile-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Панель модели"
+            onKeyDown={handleSheetKeyDown}
             className="brand-glass absolute inset-x-0 bottom-0 mx-auto w-full sm:max-w-2xl h-[min(82dvh,720px)] max-h-[calc(100dvh-24px)] bg-panel border-t border-border rounded-t-2xl flex flex-col shadow-2xl overflow-hidden animate-slide-up"
             style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
           >
@@ -725,7 +1107,7 @@ export default function ModelWorkspace() {
                 {!demoReadOnly && (
                   <button
                     type="button"
-                    onClick={() => { setPanelOpen(false); setDeleteOpen(true) }}
+                    onClick={() => { setPanelOpen(false); openDelete() }}
                     title="Удалить модель"
                     aria-label="Удалить модель"
                     className="w-11 h-11 rounded-xl border border-border text-muted hover:text-danger hover:border-danger/40 transition flex items-center justify-center"
@@ -734,6 +1116,7 @@ export default function ModelWorkspace() {
                   </button>
                 )}
                 <button
+                  ref={sheetCloseRef}
                   type="button"
                   onClick={() => setPanelOpen(false)}
                   aria-label="Закрыть панель"
@@ -744,7 +1127,7 @@ export default function ModelWorkspace() {
               </div>
             </div>
             <PanelTabs tab={tab} setTab={setTab} commentsCount={annotations.filter((c) => !c.resolved && !c.hidden).length} />
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain" role="tabpanel">
               {tab === 'info' && (
                 <ModelInfoPanel
                   model={model}
@@ -752,9 +1135,8 @@ export default function ModelWorkspace() {
                   stats={activeStats}
                   meshCheck={activeMesh}
                   partName={activePartName}
-                  onTogglePortfolio={demoReadOnly ? undefined : togglePortfolio}
-                  onDownloadModel={() => setDownload({ open: true, kind: 'model' })}
-                  onDownloadCard={() => setDownload({ open: true, kind: 'card' })}
+                  onDownloadModel={demoReadOnly ? undefined : () => setDownload({ open: true, kind: 'model' })}
+                  onDownloadCard={demoReadOnly ? undefined : () => setDownload({ open: true, kind: 'card' })}
                   onImportStones={demoReadOnly ? undefined : () => { setPanelOpen(false); setStonesOpen(true) }}
                 />
               )}
@@ -769,7 +1151,7 @@ export default function ModelWorkspace() {
                   selectedId={selectedComment?.id}
                   onSelect={setSelectedComment}
                   onResolve={demoReadOnly ? undefined : resolveComment}
-                  onDelete={demoReadOnly ? undefined : setCommentToDelete}
+                  onDelete={demoReadOnly ? undefined : (comment) => { setCommentDeleteError(''); setCommentToDelete(comment) }}
                   onReply={demoReadOnly ? undefined : replyComment}
                   onModerate={demoReadOnly ? undefined : moderateComment}
                   onStartComment={demoReadOnly ? undefined : startComment}
@@ -802,24 +1184,29 @@ export default function ModelWorkspace() {
         shareHasPassword={model.shareHasPassword}
         shareDownloadsDisabled={model.shareDownloadsDisabled}
         onShareSettings={(settings) => {
-          setData((prev) => ({
+          setData((prev) => prev?.model ? {
             ...prev,
             model: {
               ...prev.model,
               shareExpiresAt: settings.shareExpiresAt ?? null,
               shareHasPassword: Boolean(settings.shareHasPassword),
               shareDownloadsDisabled: Boolean(settings.shareDownloadsDisabled),
-              shareAlive: Boolean(prev.model.shareToken && !prev.model.shareRevokedAt && !(settings.shareExpiresAt && new Date(settings.shareExpiresAt).getTime() < Date.now())),
+              shareAlive: Boolean(
+                prev.model.shareToken
+                && !prev.model.shareRevokedAt
+                && !prev.model.shareFinishedAt
+                && !(settings.shareExpiresAt && new Date(settings.shareExpiresAt).getTime() < Date.now()),
+              ),
             },
-          }))
+          } : prev)
         }}
-        onRevoke={async () => {
+        onRevoke={demoReadOnly ? undefined : async () => {
           try {
             await api.revokeShare(model.id)
-            setData((prev) => ({ ...prev, model: { ...prev.model, shareRevokedAt: new Date().toISOString(), shareAlive: false } }))
+            setData((prev) => prev?.model ? { ...prev, model: { ...prev.model, shareRevokedAt: new Date().toISOString(), shareAlive: false } } : prev)
             setShare({ open: false, token: '' })
           } catch (err) {
-            setError(err.message || 'Не удалось отозвать ссылку')
+            throw new Error(describeRequestError(err, 'Не удалось отозвать ссылку'))
           }
         }}
       />
@@ -847,35 +1234,50 @@ export default function ModelWorkspace() {
 
       <Modal
         open={deleteOpen}
-        onClose={() => setDeleteOpen(false)}
-        title="Удалить модель?"
-        subtitle={`«${model.name}» исчезнет из библиотеки и по ссылке`}
+        onClose={closeDelete}
+        title="Удалить модель навсегда?"
+        subtitle={`«${model.name}» будет удалена без возможности восстановления`}
+        busy={deleting}
         footer={
           <div className="flex gap-2">
             <button
               type="button"
               onClick={confirmDelete}
               disabled={deleting}
-              className="flex-1 h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 inline-flex items-center justify-center gap-2 disabled:opacity-50"
+              className="flex-1 h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
             >
-              {deleting && <Spinner className="w-4 h-4" />} Удалить
+              {deleting && <Spinner className="w-4 h-4" />}
+              Удалить навсегда
             </button>
-            <button type="button" onClick={() => setDeleteOpen(false)} className="h-11 px-4 rounded-lg border border-border text-silver text-sm">
-              Отмена
+            <button
+              type="button"
+              onClick={closeDelete}
+              disabled={deleting}
+              className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
+            >
+              Оставить
             </button>
           </div>
         }
       >
         <p className="text-sm text-muted leading-relaxed">
-          Ссылка перестанет работать. У клиентов, которые уже скачали файл, модель останется.
+          Модель исчезнет из библиотеки и портфолио, публичная ссылка перестанет работать,
+          а правки, аналитика и файлы будут удалены без возможности восстановления.
+          У клиентов, которые уже скачали модель, копия файла останется.
         </p>
+        {deleteError && (
+          <div role="alert" className="mt-3 text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
+            {deleteError}
+          </div>
+        )}
       </Modal>
 
       <Modal
         open={Boolean(commentToDelete)}
-        onClose={() => setCommentToDelete(null)}
+        onClose={busyCommentId === commentToDelete?.id ? undefined : () => { setCommentToDelete(null); setCommentDeleteError('') }}
         title="Удалить правку?"
         subtitle={commentToDelete?.text ? `«${commentToDelete.text.slice(0, 80)}${commentToDelete.text.length > 80 ? '…' : ''}»` : 'Текст и рисунок будут удалены'}
+        busy={Boolean(commentToDelete) && busyCommentId === commentToDelete?.id}
         footer={
           <div className="flex gap-2">
             <button
@@ -887,7 +1289,12 @@ export default function ModelWorkspace() {
               {busyCommentId === commentToDelete?.id && <Spinner className="w-4 h-4" />}
               Удалить правку
             </button>
-            <button type="button" onClick={() => setCommentToDelete(null)} className="h-11 px-4 rounded-lg border border-border text-silver text-sm">
+            <button
+              type="button"
+              onClick={() => { setCommentToDelete(null); setCommentDeleteError('') }}
+              disabled={busyCommentId === commentToDelete?.id}
+              className="h-11 px-4 rounded-lg border border-border text-silver text-sm transition disabled:opacity-40"
+            >
               Отмена
             </button>
           </div>
@@ -896,27 +1303,102 @@ export default function ModelWorkspace() {
         <p className="text-sm text-muted leading-relaxed">
           Метка на модели и комментарий исчезнут для дизайнера и клиента.
         </p>
+        {commentDeleteError && (
+          <div role="alert" className="mt-3 text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
+            {commentDeleteError}
+          </div>
+        )}
       </Modal>
 
-      {(toast || (error && model)) && (
+      <Modal
+        open={renameOpen}
+        onClose={closeRename}
+        title="Переименовать модель"
+        subtitle="Новое название появится в библиотеке, в шапке и у клиента по ссылке"
+        busy={renameBusy}
+        footer={
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={submitRename}
+              disabled={renameBusy}
+              className="flex-1 h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+            >
+              {renameBusy && <Spinner className="w-4 h-4" />}
+              {renameBusy ? 'Сохраняем…' : 'Сохранить'}
+            </button>
+            <button
+              type="button"
+              onClick={closeRename}
+              disabled={renameBusy}
+              className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
+            >
+              Отмена
+            </button>
+          </div>
+        }
+      >
+        <label className="block">
+          <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">Название модели</span>
+          <input
+            value={renameValue}
+            onChange={(event) => {
+              setRenameValue(event.target.value)
+              if (renameError) setRenameError('')
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter') return
+              event.preventDefault()
+              submitRename()
+            }}
+            disabled={renameBusy}
+            maxLength={160}
+            autoFocus
+            aria-invalid={Boolean(renameError)}
+            aria-describedby={renameError ? 'rename-model-error' : undefined}
+            placeholder="Например, Кольцо «Волна»"
+            className="w-full h-11 bg-bg border border-border rounded-lg px-3 text-base desktop:text-sm text-text placeholder:text-muted/60 outline-none focus:border-silver/60 transition disabled:opacity-50"
+          />
+        </label>
+        {renameError && (
+          <div id="rename-model-error" role="alert" className="mt-3 text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
+            {renameError}
+          </div>
+        )}
+      </Modal>
+
+      {(toast || error || loadError) && (
         <div
-          className="fixed inset-x-0 z-[80] flex flex-col items-center gap-2 px-4 pointer-events-none"
+          className="fixed inset-x-0 z-[300] flex flex-col items-center gap-2 px-4 pointer-events-none"
           style={{ bottom: 'calc(96px + env(safe-area-inset-bottom, 0px))' }}
         >
           {toast && (
-            <div className="brand-glass pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg px-3.5 py-2 shadow-xl animate-fade-in inline-flex items-center gap-2">
+            <div role="status" className="brand-glass pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg px-3.5 py-2 shadow-xl animate-fade-in inline-flex items-center gap-2">
               <CheckIcon className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
               {toast}
             </div>
           )}
-          {error && model && (
-            <div className="brand-glass !border-danger/40 pointer-events-auto max-w-[min(92vw,440px)] text-xs text-danger bg-panel border rounded-lg pl-3.5 pr-1 py-1 shadow-xl animate-fade-in flex items-start gap-2">
+          {error && (
+            <div role="alert" className="brand-glass !border-danger/40 pointer-events-auto max-w-[min(92vw,440px)] text-xs text-danger bg-panel border rounded-lg pl-3.5 pr-1 py-1 shadow-xl animate-fade-in flex items-start gap-2">
               <span className="flex-1 text-left leading-relaxed py-1.5">{error}</span>
               <button
                 type="button"
                 onClick={() => setError('')}
                 aria-label="Скрыть ошибку"
                 className="w-11 h-11 -my-1.5 rounded-lg text-danger/70 hover:text-danger hover:bg-danger/10 flex items-center justify-center transition-colors shrink-0"
+              >
+                <CloseIcon className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+          {loadError && (
+            <div role="alert" className="brand-glass !border-amber-400/40 pointer-events-auto max-w-[min(92vw,440px)] text-xs text-amber-200 bg-panel border rounded-lg pl-3.5 pr-1 py-1 shadow-xl animate-fade-in flex items-start gap-2">
+              <span className="flex-1 text-left leading-relaxed py-1.5">{loadError}</span>
+              <button
+                type="button"
+                onClick={() => setLoadError('')}
+                aria-label="Скрыть уведомление"
+                className="w-11 h-11 -my-1.5 rounded-lg text-amber-200/70 hover:text-amber-200 hover:bg-amber-400/10 flex items-center justify-center transition-colors shrink-0"
               >
                 <CloseIcon className="w-4 h-4" />
               </button>
@@ -930,13 +1412,15 @@ export default function ModelWorkspace() {
 
 function PanelTabs({ tab, setTab, commentsCount = 0 }) {
   return (
-    <div className="grid grid-cols-3 border-b border-border shrink-0">
+    <div role="tablist" aria-label="Разделы панели модели" className="grid grid-cols-3 border-b border-border shrink-0">
       {TABS.map((item) => {
         const active = tab === item.id
         return (
           <button
             key={item.id}
             type="button"
+            role="tab"
+            aria-selected={active}
             onClick={() => setTab(item.id)}
             className={`h-12 flex items-center justify-center gap-1.5 text-[11px] font-medium border-b-2 transition-colors ${
               active ? 'brand-tab-active border-silver text-white bg-panelLight/40' : 'border-transparent text-muted hover:text-silver'

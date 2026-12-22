@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import express from 'express'
-import { db, save, flushRemoteSave, isAdminUser, isOwnerUser, isDemoUser, envAdminEmails } from './db.js'
+import { db, save, flushRemoteSave, isAdminUser, isOwnerUser, isDemoUser } from './db.js'
+import { isValidEmailAddress } from './validation.js'
 import { deleteUploadFile, getFileStorageBackend } from './files.js'
 import { pgConfigured, isPgReady } from './pg.js'
 import { createPreviewToken } from './preview.js'
@@ -133,11 +134,7 @@ function addAudit(req, action, target = {}, meta = {}) {
 
 async function persistNow() {
   save()
-  try {
-    await flushRemoteSave()
-  } catch (error) {
-    console.error('Admin: не удалось сохранить состояние в Postgres:', error.message)
-  }
+  await flushRemoteSave()
 }
 
 function buildOverview({ metrics, streamCounts }) {
@@ -145,9 +142,17 @@ function buildOverview({ metrics, streamCounts }) {
   const users = Array.isArray(db.users) ? db.users : []
   const models = Array.isArray(db.models) ? db.models : []
   const activeModels = models.filter((model) => !model.deletedAt)
-  const activeSessions = Object.values(db.sessions || {}).filter(
-    (session) => session && now - dateMs(session.createdAt) <= SESSION_TTL,
-  ).length
+  const adminTtlHours = Number(process.env.ADMIN_SESSION_TTL_HOURS)
+  const adminTtlMs = (Number.isFinite(adminTtlHours) && adminTtlHours >= 1
+    ? Math.min(7 * 24, Math.max(1, adminTtlHours)) * 60 * 60 * 1000
+    : 12 * 60 * 60 * 1000)
+  const usersById = new Map(users.map((user) => [user.id, user]))
+  const activeSessions = Object.values(db.sessions || {}).filter((session) => {
+    if (!session) return false
+    const age = now - dateMs(session.createdAt)
+    const isAdmin = session.adminSession === true || isAdminUser(usersById.get(session.userId))
+    return age >= 0 && age <= (isAdmin ? adminTtlMs : SESSION_TTL)
+  }).length
 
   let views = 0
   let downloads = 0
@@ -374,7 +379,7 @@ function buildAnalytics(days) {
   }
 }
 
-export function createAdminRouter({ metrics, streamCounts, closeUserStreams, closeOwnerModelStreams, closeModelStreams, checkRateLimit }) {
+export function createAdminRouter({ metrics, streamCounts, closeUserStreams, closeOwnerModelStreams, closeModelStreams, checkRateLimit, revokeUserSecrets = () => {}, isModelUploadBusy = () => false }) {
   const router = express.Router()
 
   const writeLimit = (req, res, next) => {
@@ -478,14 +483,13 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
       }))
     res.json({
       admins,
-      ownerEmails: envAdminEmails(),
       total: admins.length,
     })
   })
 
   router.post('/admins', writeLimit, async (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 254)
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    if (!isValidEmailAddress(email)) {
       return res.status(400).json({ error: 'bad_email', message: 'Укажите корректный email' })
     }
     const target = (db.users || []).find((user) => String(user.email || '').toLowerCase() === email)
@@ -503,6 +507,9 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
     }
     if (target.blocked) {
       return res.status(400).json({ error: 'user_blocked', message: 'Нельзя назначить администратором заблокированного пользователя' })
+    }
+    if (target.emailVerified !== true) {
+      return res.status(400).json({ error: 'email_not_verified', message: 'Нельзя назначить администратором пользователя без подтверждённого email' })
     }
     target.isAdmin = true
     for (const session of Object.values(db.sessions || {})) {
@@ -541,12 +548,21 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
       return res.status(400).json({ error: 'last_admin', message: 'Нельзя снять последнего администратора' })
     }
     delete target.isAdmin
-    for (const session of Object.values(db.sessions || {})) {
-      if (session?.userId === target.id) delete session.adminSession
+    const revokedKeys = []
+    for (const [token, session] of Object.entries(db.sessions || {})) {
+      if (session?.userId === target.id) {
+        delete db.sessions[token]
+        revokedKeys.push(token)
+      }
     }
-    addAudit(req, 'admin.remove', { type: 'user', id: target.id, label: target.email }, { email: target.email })
+    revokeUserSecrets(target)
+    closeUserStreams(target.id)
+    for (const model of db.models || []) {
+      if (model.ownerId === target.id) closeOwnerModelStreams(model.id)
+    }
+    addAudit(req, 'admin.remove', { type: 'user', id: target.id, label: target.email }, { email: target.email, revokedSessions: revokedKeys.length })
     await persistNow()
-    res.json({ ok: true })
+    res.json({ ok: true, revokedSessions: revokedKeys.length })
   })
 
   router.get('/audit', (req, res) => {
@@ -590,6 +606,7 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
       target.blocked = true
       target.blockedAt = new Date().toISOString()
       target.blockedReason = String(req.body?.reason || '').trim().slice(0, 200) || 'Нарушение правил сервиса'
+      revokeUserSecrets(target)
       for (const [token, session] of Object.entries(db.sessions || {})) {
         if (session?.userId === target.id) {
           delete db.sessions[token]
@@ -629,6 +646,7 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
         revokedSessions += 1
       }
     }
+    revokeUserSecrets(target)
     closeUserStreams(target.id)
     for (const model of db.models || []) {
       if (model.ownerId === target.id) closeOwnerModelStreams(model.id)
@@ -671,6 +689,9 @@ export function createAdminRouter({ metrics, streamCounts, closeUserStreams, clo
   router.delete('/models/:id', writeLimit, async (req, res) => {
     const model = (db.models || []).find((item) => item.id === req.params.id && !item.deletedAt)
     if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+    if (isModelUploadBusy(model)) {
+      return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения загрузки файлов модели' })
+    }
     model.deletedAt = new Date().toISOString()
     model.shareRevokedAt = model.shareRevokedAt || model.deletedAt
     model.updatedAt = model.deletedAt

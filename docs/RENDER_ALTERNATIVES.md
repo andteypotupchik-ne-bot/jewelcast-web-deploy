@@ -1,19 +1,20 @@
 # Замена Render: сравнение хостингов и план переезда
 
-Дата: 20.12.2026. Цены и лимиты взяты с официальных страниц провайдеров (ссылки ниже);
-они меняются, перед оплатой проверяйте актуальные условия и регион.
+Дата: 20.12.2026 (обновлено 22.12.2026). Цены и лимиты взяты с официальных страниц
+провайдеров (ссылки ниже); они меняются, перед оплатой проверяйте актуальные условия и
+регион.
 
 ## Итог: выбран Northflank Sandbox + Cloudflare R2 (переезд выполнен 20.12.2026)
 
 - **Приложение:** https://p01--jewelcast-web--7gtw4fb4c5f8.code.run (Northflank, Free Sandbox: `nf-compute-20` 0.2 vCPU / 512 МБ, always-on, авто-деплой из `main` через Dockerfile).
-- **База:** Northflank addon `jewelcast-db`, PostgreSQL 17, 6 ГБ NVMe, приватная сеть; состояние и файлы перенесены с Render через `npm run backup` + `restore-db.mjs --from-s3`; настроен недельный snapshot-бэкап (120 дней хранения).
-- **Файлы:** Cloudflare R2, бакет `jewelcast-files`, 10 ГБ free-tier, zero egress, CORS только для домена приложения и localhost; прямая загрузка STL из браузера по presigned PUT проверена на проде.
+- **База:** Northflank addon `jewelcast-db`, PostgreSQL 17, 6 ГБ NVMe, приватная сеть; состояние и файлы перенесены с Render через бэкап и `restore-db.mjs --from-s3`; настроен недельный snapshot-бэкап (120 дней хранения).
+- **Файлы:** Cloudflare R2, бакет `jewelcast-files`, 10 ГБ free-tier, zero egress, CORS только для домена приложения и localhost; прямая загрузка STL из браузера по presigned PUT проверена на проде; изображения портфолио хранятся там же.
 - **Стоимость:** $0 в рамках Sandbox-лимитов (нужна карта для верификации); R2 $0 в рамках 10 ГБ.
-- **Render:** веб-сервис Suspended, Postgres оставлен холодным резервом; старый `keepalive.yml` удалён.
-- **Почта:** временно заглушка (`EMAIL_ENABLED=false`): Resend-ключ и тестовый `EMAIL_FROM` сохранены, но письма не отправляются; на странице входа показывается «сервис писем настраивается». На неделе нужно купить домен, подтвердить его в Resend и включить почту (убрать `EMAIL_ENABLED=false`). Telegram-бот `@jewelcast_bot` работает.
+- **Render:** веб-сервис Suspended, Postgres оставлен холодным резервом и приложением не используется.
+- **Почта:** временно заглушка (`EMAIL_ENABLED=false`): ключ Resend и тестовый `EMAIL_FROM` сохранены, но письма не отправляются; на странице входа показывается «сервис писем настраивается». Пока почта выключена, новая регистрация при включённой по умолчанию `REGISTRATION_2FA_REQUIRED` и сброс пароля отвечают `503`. Для запуска почты нужно купить домен, подтвердить его в Resend (или настроить SMTP), заменить `EMAIL_FROM` и убрать `EMAIL_ENABLED=false`. Telegram-бот `@jewelcast_bot` работает.
 - **Осталось подключить:** домен для почты, при желании `SENTRY_DSN` и `METRICS_TOKEN`.
 
-## Почему текущий Render Free — временное решение
+## Почему Render Free — временное решение
 
 - веб-сервис на Free засыпает после ~15 минут простоя, первый запрос ждёт до ~50 секунд;
 - 512 МБ RAM — загрузка STL через base64 в JSON может упираться в память;
@@ -25,14 +26,21 @@
 ## Что уже сделано в коде для переносимости
 
 - **S3/R2 для файлов**: задайте `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION`,
-  `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` — новые STL пишутся в объектное хранилище,
-  а браузер загружает их напрямую в S3 по presigned PUT (сервер проверяет размер и сигнатуру);
+  `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` — новые STL и изображения портфолио пишутся в
+  объектное хранилище, а браузер загружает STL напрямую в S3 по presigned PUT (сервер
+  проверяет размер, сигнатуру и подписывает `Content-Length`/`Content-Type`);
   старые файлы из Postgres читаются как fallback (`server/s3.js`, `server/files.js`).
+- **Письма**: SMTP (приоритетно) или Resend API; для входа, подтверждения email,
+  сброса пароля, 2FA-кодов и уведомлений. В production без провайдера email-эндпоинты
+  отвечают `503`; `EMAIL_DEV_MODE=1` действует только вне production.
 - **Sentry** (опционально): `SENTRY_DSN` — ошибки сервера уходят в Sentry.
 - **Метрики**: `METRICS_TOKEN` + `GET /api/metrics` (запросы, ошибки, SSE-подключения,
-  память, хранилище); `GET /api/health` проверяет БД и показывает тип файлового бэкенда.
-- **Бэкапы**: `npm run backup -- --s3` выгружает состояние и файлы в S3/R2; есть
-  GitHub Actions `backup.yml` (по расписанию, если заданы секреты).
+  память, хранилище); `GET /api/health` проверяет БД (отдаёт `503` при недоступной БД) и
+  показывает тип файлового бэкенда.
+- **Бэкапы**: `npm run backup -- --s3` выгружает состояние и файлы в S3/R2 с
+  `manifest.json` (размеры и SHA-256 состояния и каждого файла) в уникальный
+  timestamp-префикс `backups/<timestamp>/`; `restore-db.mjs` проверяет хеши перед
+  записью. Есть GitHub Actions `backup.yml` (по расписанию, если заданы секреты).
 - **Docker**: `Dockerfile`, `.dockerignore`, `docker-compose.yml` (app + Postgres),
   `.env.example` — можно деплоить на любой PaaS с Docker, Fly.io, Northflank, Amvera,
   Timeweb или собственный VPS.
@@ -63,7 +71,8 @@
   Отлично подходит под `S3_*` настройки JewelCast — трафик STL клиентам не тарифицируется.
 - **Timeweb S3 / Amvera S3 / AWS S3 / MinIO** — то же API, можно использовать любой
   S3-совместимый бакет (в `server/s3.js` уже поддержаны кастомный endpoint и path-style).
-- **Resend** — письма (подтверждение email, сброс пароля, уведомления о правках).
+- **SMTP или Resend** — письма (подтверждение email, сброс пароля, 2FA-коды, уведомления о
+  правках); SMTP имеет приоритет, если заданы `SMTP_HOST`/`SMTP_USER`/`SMTP_PASS`.
 - **Sentry** — ошибки; в коде уже есть опциональная интеграция по `SENTRY_DSN`.
 
 ## Рекомендации
@@ -86,31 +95,44 @@
 
 ## План переезда (пример для Northflank/Railway/Fly/Amvera)
 
-1. **Сделать бэкап текущей базы**: `DATABASE_URL=... npm run backup -- --out backups/before-move --s3`
-   (или без `--s3`, затем вручную скопировать папку).
+1. **Сделать бэкап текущей базы**: `DATABASE_URL=... npm run backup -- --s3`
+   (кладёт состояние, файлы и `manifest.json` с SHA-256 в уникальный
+   `s3://<bucket>/backups/<timestamp>/`; локальная копия — `backups/jewelcast-<timestamp>`).
 2. **Создать Postgres** у нового провайдера и **S3-бакет** (R2/Timeweb S3), завести ключи.
-3. **Задеплоить приложение** из ветки `render-deploy` (содержит `Dockerfile`):
+3. **Задеплоить приложение** из ветки `main` репозитория деплоя (содержит `Dockerfile`):
    - build command: `npm ci && npm run build` (или Dockerfile);
    - start command: `npm start`;
-   - health check: `/api/health`;
+   - health check: `/api/health` (при недоступной БД отвечает `503`);
    - порт из `PORT` (по умолчанию 3001).
-4. **Задать переменные окружения** (см. `.env.example`): `APP_URL` (новый домен),
-   `DATABASE_URL`, `DATABASE_SSL`, `S3_*`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`,
-   `RESEND_API_KEY`, `EMAIL_FROM`, `SUPPORT_EMAIL`, `SENTRY_DSN`, `METRICS_TOKEN`.
-   Для Postgres на том же частном хосте (docker-compose) — `DATABASE_SSL=false`.
-5. **Восстановить данные**: `DATABASE_URL=<новый> npm run restore -- backups/before-move --yes`
-   (файлы из `files/` загрузятся в `jewelcast_files`; новые загрузки после переезда пойдут в S3,
-   а старые будут читаться из Postgres как fallback — можно затем разово перенести файлы в S3,
-   скачав их через `ensureLocalFile`/`npm run backup`).
-6. **Проверить**: `/api/health` (`db: ok`, `files: s3|postgres`), `/api/config`, вход демо,
-   публичная ссылка `/#/v/demo-link`, скачивание STL, SSE, отправка тестового письма,
-   метрики `/api/metrics` с токеном.
+4. **Задать переменные окружения** (см. `.env.example`): `NODE_ENV=production`,
+   **обязательный `APP_URL`** (новый публичный https-домен — из него строятся ссылки в
+   письмах и вебхук Telegram), `TRUST_PROXY` (`1` за reverse-proxy хостинга, `0` при
+   прямом доступе к контейнеру), `DATABASE_URL`, `DATABASE_SSL` (и при необходимости
+   `DATABASE_SSL_REJECT_UNAUTHORIZED=false`), `S3_*`, `EMAIL_ENABLED`/SMTP или Resend
+   (`RESEND_API_KEY`, `EMAIL_FROM`), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`,
+   `SUPPORT_EMAIL`, `SENTRY_DSN`, `METRICS_TOKEN`. `EMAIL_DEV_MODE` используйте только
+   локально — в production он игнорируется. Секреты храните только в Environment
+   хостинга.
+5. **Восстановить данные при остановленном приложении**: остановите/не запускайте сервис
+   на время restore (или задайте `SKIP_SHUTDOWN_SAVE=1` перед остановкой, чтобы старый
+   процесс не перезаписал БД своим состоянием), затем выполните
+   `DATABASE_URL=<новый> npm run restore -- --from-s3 backups/<timestamp>/ --yes`
+   (скрипт проверит размеры и SHA-256 из `manifest.json`; файлы из `files/` вернутся в S3,
+   а при отсутствии S3 — в `jewelcast_files` как fallback; новые загрузки после переезда
+   пойдут в S3). После restore запустите сервис и снимите `SKIP_SHUTDOWN_SAVE`, если он
+   был задан.
+6. **Проверить**: `/api/health` (`db: ok`, `files: s3`), `/api/config`, вход демо,
+   публичная ссылка `/#/v/demo-link`, скачивание STL, SSE, портфолио-галерею
+   `/#/p/:userId`, отправку тестового письма (если почта настроена), метрики
+   `/api/metrics` с токеном.
 7. **Переключить Telegram webhook**: при старте сервер сам вызовет `setWebhook` на новый
-   `APP_URL` (или задайте `TELEGRAM_WEBHOOK_URL`).
-8. **Обновить DNS/домен** и `keepalive.yml` (если новый провайдер не требует пингов —
-   вообще убрать пинги; на Northflank/Railway Hobby/Fly сервис не засыпает).
+   `APP_URL` (или задайте `TELEGRAM_WEBHOOK_URL`; `TELEGRAM_AUTO_WEBHOOK=false` отключает
+   автоустановку).
+8. **Обновить DNS/домен** и убедиться, что новый хостинг не усыпляет сервис (на
+   Northflank/Railway Hobby/Fly сервис не засыпает).
 9. **Настроить бэкапы**: секреты `DATABASE_URL`, `S3_BUCKET`, `S3_*` в GitHub Actions для
-   `backup.yml` (или cron на VPS).
+   `backup.yml` (или cron/задача хостинга); для продакшена желательно отдельное
+   хранилище/бакет и ключи для бэкапов с минимальными правами и жизненным циклом.
 10. **Удалить старый сервис Render** после нескольких дней стабильной работы.
 
 ## Что учесть по данным

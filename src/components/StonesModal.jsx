@@ -16,7 +16,23 @@ function newRow(size = '', count = '') {
 
 function initialRows(model) {
   const list = Array.isArray(model?.stonesTable) ? model.stonesTable : []
-  return list.map((row) => newRow(row?.size || '', row?.count || ''))
+  return list.slice(0, MAX_TABLE_ROWS).map((row) => newRow(
+    row?.size == null ? '' : String(row.size),
+    row?.count == null ? '' : String(row.count),
+  ))
+}
+
+function describeRequestError(error, fallback) {
+  const message = typeof error?.message === 'string' ? error.message.trim() : ''
+  const status = Number(error?.status)
+  const hasServerMessage = message && message !== 'Что-то пошло не так' && message !== 'Ошибка запроса'
+  if (status === 403) return hasServerMessage ? message : 'Недостаточно прав для этого действия'
+  if (status === 429) return hasServerMessage ? message : 'Слишком много запросов. Попробуйте позже.'
+  if (status === 401) return hasServerMessage ? message : 'Сессия истекла — войдите заново'
+  if (!status && (error instanceof TypeError || /failed to fetch|networkerror|network request failed|load failed/i.test(message))) {
+    return 'Нет связи с сервером. Проверьте подключение и попробуйте ещё раз.'
+  }
+  return message || fallback
 }
 
 export default function StonesModal({ open, onClose, model, onChanged }) {
@@ -28,27 +44,49 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
   const [removeArmed, setRemoveArmed] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [focusKey, setFocusKey] = useState('')
   const fileRef = useRef(null)
+  const rowsRef = useRef(null)
+  const errorRef = useRef(null)
+  const aliveRef = useRef(true)
+  const openRef = useRef(open)
+  const sessionRef = useRef(0)
+  const opRef = useRef(0)
+  const busyRef = useRef(false)
 
   const busy = uploading || saving || removing
   const hasStones = Boolean(model?.stones)
 
   useEffect(() => {
-    if (!open) return
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    openRef.current = open
+    sessionRef.current += 1
+    const session = sessionRef.current
+    opRef.current += 1
+    busyRef.current = false
+    if (!open) return undefined
     setRows(initialRows(model))
+    setDirect(null)
     setError('')
     setNotice('')
     setRemoveArmed(false)
     setUploading(false)
     setSaving(false)
     setRemoving(false)
+    setFocusKey('')
     let alive = true
     api.getConfig()
       .then((data) => {
-        if (alive) setDirect(Boolean(data?.uploads?.direct))
+        if (alive && aliveRef.current && sessionRef.current === session) setDirect(Boolean(data?.uploads?.direct))
       })
       .catch(() => {
-        if (alive) setDirect(false)
+        if (alive && aliveRef.current && sessionRef.current === session) setDirect(false)
       })
     return () => {
       alive = false
@@ -56,40 +94,83 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, model?.id])
 
+  useEffect(() => {
+    if (!error) return
+    errorRef.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [error])
+
+  useEffect(() => {
+    if (!focusKey) return undefined
+    const frame = requestAnimationFrame(() => {
+      const input = rowsRef.current?.querySelector(`input[data-row-key="${focusKey}"]`)
+      if (input) {
+        input.focus()
+        input.scrollIntoView?.({ block: 'nearest' })
+      }
+      setFocusKey((current) => (current === focusKey ? '' : current))
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [focusKey, rows])
+
+  const beginOp = () => {
+    if (busyRef.current) return 0
+    busyRef.current = true
+    opRef.current += 1
+    return opRef.current
+  }
+
+  const isCurrent = (op) => aliveRef.current && openRef.current && opRef.current === op
+
   const patchRow = (key, patch) => {
     setRows((current) => current.map((row) => (row.key === key ? { ...row, ...patch } : row)))
     setNotice('')
+    setError('')
+    setRemoveArmed(false)
   }
 
   const addRow = () => {
-    if (rows.length >= MAX_TABLE_ROWS) return
-    setRows((current) => [...current, newRow()])
+    if (busyRef.current || rows.length >= MAX_TABLE_ROWS) return
+    const row = newRow()
+    setRows((current) => (current.length >= MAX_TABLE_ROWS ? current : [...current, row]))
+    setFocusKey(row.key)
     setNotice('')
+    setError('')
+    setRemoveArmed(false)
   }
 
   const removeRow = (key) => {
+    if (busyRef.current) return
     setRows((current) => current.filter((row) => row.key !== key))
     setNotice('')
+    setError('')
+    setRemoveArmed(false)
   }
 
   const uploadFile = async (file) => {
-    if (!file || busy) return
-    if (!file.name.toLowerCase().endsWith('.stl')) {
-      setError('Импортировать можно только STL-файл камней')
+    if (!file || busyRef.current || !model?.id) return
+    setRemoveArmed(false)
+    const reject = (message) => {
+      setNotice('')
+      setError(message)
+    }
+    if (typeof file.name !== 'string' || !file.name.toLowerCase().endsWith('.stl')) {
+      reject('Импортировать можно только STL-файл камней')
       return
     }
     if (!file.size) {
-      setError('Файл камней пустой')
+      reject('Файл камней пустой')
       return
     }
     if (file.size > MAX_STONES_MB * 1024 * 1024) {
-      setError(`Файл камней больше ${MAX_STONES_MB} МБ`)
+      reject(`Файл камней больше ${MAX_STONES_MB} МБ`)
       return
     }
     if (direct === null) {
-      setError('Подождите секунду — проверяем хранилище')
+      reject('Подождите секунду — проверяем хранилище')
       return
     }
+    const op = beginOp()
+    if (!op) return
     setUploading(true)
     setError('')
     setNotice('')
@@ -103,61 +184,98 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
           headers: presigned.headers || { 'Content-Type': 'model/stl' },
           body: file,
         })
-        if (!response.ok) throw new Error(`Не удалось загрузить камни в хранилище (${response.status})`)
+        if (!response.ok) {
+          const error = new Error(`Не удалось загрузить камни в хранилище (${response.status})`)
+          error.status = response.status
+          throw error
+        }
+        if (!isCurrent(op)) return
         payload = { fileName: file.name, directKey: presigned.key }
       } else {
-        payload = { fileName: file.name, dataBase64: await fileToBase64(file) }
+        const dataBase64 = await fileToBase64(file)
+        if (!isCurrent(op)) return
+        payload = { fileName: file.name, dataBase64 }
       }
       const result = await api.uploadStones(model.id, payload)
-      onChanged?.(result?.model)
-      setNotice('STL камней импортирован — камни показаны в 3D как бриллианты, без сглаживания')
+      if (result?.model) onChanged?.(result.model)
+      if (isCurrent(op)) setNotice('STL камней импортирован — камни показаны в 3D как бриллианты, без сглаживания')
     } catch (err) {
-      setError(err.message || 'Не удалось импортировать камни')
+      if (isCurrent(op)) setError(describeRequestError(err, 'Не удалось импортировать камни'))
     } finally {
-      setUploading(false)
+      if (opRef.current === op) {
+        busyRef.current = false
+        if (isCurrent(op)) setUploading(false)
+      }
     }
   }
 
   const removeStones = async () => {
-    if (busy || !hasStones) return
+    if (busyRef.current || !hasStones || !model?.id) return
     if (!removeArmed) {
       setRemoveArmed(true)
       return
     }
+    const op = beginOp()
+    if (!op) return
     setRemoving(true)
     setError('')
     setNotice('')
     setRemoveArmed(false)
     try {
       const result = await api.deleteStones(model.id)
-      onChanged?.(result?.model)
-      setNotice('STL камней удалён из 3D')
+      if (result?.model) onChanged?.(result.model)
+      if (isCurrent(op)) setNotice('STL камней удалён из 3D')
     } catch (err) {
-      setError(err.message || 'Не удалось удалить камни')
+      if (isCurrent(op)) setError(describeRequestError(err, 'Не удалось удалить камни'))
     } finally {
-      setRemoving(false)
+      if (opRef.current === op) {
+        busyRef.current = false
+        if (isCurrent(op)) setRemoving(false)
+      }
     }
   }
 
   const saveTable = async () => {
-    if (busy) return
+    if (busyRef.current || !model?.id) return
+    if (rows.length > MAX_TABLE_ROWS) {
+      setError(`В таблице не больше ${MAX_TABLE_ROWS} строк`)
+      return
+    }
+    const incompleteIndex = rows.findIndex((row) => {
+      const size = row.size.trim()
+      const count = row.count.trim()
+      return Boolean(size) !== Boolean(count)
+    })
+    if (incompleteIndex >= 0) {
+      setNotice('')
+      setError(`Строка ${incompleteIndex + 1}: укажите и размер камня, и количество — или очистите строку`)
+      return
+    }
+    const op = beginOp()
+    if (!op) return
     setSaving(true)
     setError('')
     setNotice('')
+    setRemoveArmed(false)
     try {
       const clean = rows
         .map((row) => ({ size: row.size.trim(), count: row.count.trim() }))
         .filter((row) => row.size || row.count)
       const result = await api.updateModel(model.id, { stonesTable: clean })
-      onChanged?.(result?.model)
-      setRows(initialRows(result?.model || { stonesTable: clean }))
-      setNotice(clean.length
-        ? 'Таблица камней сохранена — клиент увидит её и она попадёт на техкарту'
-        : 'Таблица очищена — клиент не увидит блок камней')
+      if (result?.model) onChanged?.(result.model)
+      if (isCurrent(op)) {
+        setRows(initialRows(result?.model || { stonesTable: clean }))
+        setNotice(clean.length
+          ? 'Таблица камней сохранена — клиент увидит её и она попадёт на техкарту'
+          : 'Таблица очищена — клиент не увидит блок камней')
+      }
     } catch (err) {
-      setError(err.message || 'Не удалось сохранить таблицу камней')
+      if (isCurrent(op)) setError(describeRequestError(err, 'Не удалось сохранить таблицу камней'))
     } finally {
-      setSaving(false)
+      if (opRef.current === op) {
+        busyRef.current = false
+        if (isCurrent(op)) setSaving(false)
+      }
     }
   }
 
@@ -231,7 +349,7 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
                   className="h-11 desktop:h-9 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-1.5"
                 >
                   {uploading ? <Spinner className="w-3.5 h-3.5" /> : <UploadIcon className="w-3.5 h-3.5" />}
-                  Заменить STL
+                  {uploading ? 'Заменяем STL…' : 'Заменить STL'}
                 </button>
                 <button
                   type="button"
@@ -268,6 +386,7 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
             ref={fileRef}
             type="file"
             accept=".stl"
+            disabled={busy || direct === null}
             className="hidden"
             onChange={(event) => {
               const file = event.target.files?.[0]
@@ -305,7 +424,7 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
               Таблица пуста. Клиент не увидит блок камней, пока вы не добавите хотя бы одну строку.
             </div>
           ) : (
-            <div className="mt-3 space-y-2">
+            <div ref={rowsRef} className="mt-3 space-y-2">
               <div className="grid grid-cols-[1fr_110px_44px] gap-2 px-1 text-[10px] uppercase tracking-wider text-muted">
                 <span>Размер камня</span>
                 <span>Кол-во</span>
@@ -315,6 +434,7 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
                 <div key={row.key} className="grid grid-cols-[1fr_110px_44px] gap-2 items-center">
                   <input
                     value={row.size}
+                    data-row-key={row.key}
                     onChange={(event) => patchRow(row.key, { size: event.target.value })}
                     maxLength={40}
                     disabled={busy}
@@ -346,12 +466,12 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
             </div>
           )}
           <div className="mt-2 text-[10px] text-muted">
-            До {MAX_TABLE_ROWS} строк. Пустые строки не сохраняются.
+            До {MAX_TABLE_ROWS} строк. Пустые строки не сохраняются; в заполненной строке нужны и размер, и количество.
           </div>
         </section>
 
         {error && (
-          <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
+          <div ref={errorRef} role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
             {error}
           </div>
         )}

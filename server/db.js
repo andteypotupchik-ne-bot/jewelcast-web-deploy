@@ -56,20 +56,23 @@ function applyState(state) {
 
 export async function hydrateFromPostgres() {
   if (!isPgReady()) return false
+  let state
   try {
-    const state = await loadState()
-    if (!state) {
-      applyState(EMPTY_DB)
-      console.log('Postgres: сохранённого состояния нет, будет создана демо-база')
-      return false
-    }
-    applyState(state)
-    console.log(`Postgres: загружено состояние — ${db.models.length} моделей, ${db.users.length} пользователей`)
-    return true
+    state = await loadState()
   } catch (error) {
     console.error('Не удалось загрузить состояние из Postgres:', error.message)
+    // Ошибка чтения не означает пустую базу: продолжать старт и сохранять
+    // демо/пустое состояние поверх реального нельзя — fail closed.
+    throw error
+  }
+  if (!state) {
+    applyState(EMPTY_DB)
+    console.log('Postgres: сохранённого состояния нет, будет создана демо-база')
     return false
   }
+  applyState(state)
+  console.log(`Postgres: загружено состояние — ${db.models.length} моделей, ${db.users.length} пользователей`)
+  return true
 }
 
 let saveTimer = null
@@ -192,6 +195,7 @@ export function isDemoUser(user) {
 // зарегистрировать чужой адрес до владельца и получить админку без доступа к почте.
 export function isOwnerUser(user) {
   if (!user) return false
+  if (isDemoUser(user)) return false
   if (user.emailVerified !== true) return false
   return adminEmails().has(String(user.email || '').trim().toLowerCase())
 }
@@ -240,6 +244,15 @@ export function publicUser(user) {
     portfolio: user.portfolio || '',
     portfolioLink: cleanPortfolioLink(user.portfolioLink),
     portfolioLinks: sanitizePortfolioLinks(user.portfolioLinks, user.portfolioLink),
+    portfolioWorks: (Array.isArray(user.portfolioWorks) ? user.portfolioWorks : []).map((work) => ({
+      id: work.id,
+      title: String(work.title || '').slice(0, 80),
+      description: String(work.description || '').slice(0, 400),
+      imageUrl: `/api/portfolio/${user.id}/works/${work.id}/image`,
+      width: Number.isFinite(Number(work.width)) ? Number(work.width) : null,
+      height: Number.isFinite(Number(work.height)) ? Number(work.height) : null,
+      createdAt: work.createdAt || null,
+    })),
     notifyEmail: user.notifyEmail !== false,
     createdAt: user.createdAt,
     emailVerified: Boolean(user.emailVerified),

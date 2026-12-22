@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import { api, formatDate } from '../api'
@@ -45,12 +45,49 @@ function readTelegramIntent(consume = false) {
   }
 }
 
-function linkActive(model) {
-  if (!model) return false
-  if (!model.shareToken || model.shareRevokedAt) return false
-  if (model.shareExpiresAt && new Date(model.shareExpiresAt).getTime() < Date.now()) return false
-  if (typeof model.shareAlive === 'boolean') return model.shareAlive
-  return true
+function linkState(model) {
+  if (!model || !model.shareToken) return 'none'
+  if (model.shareFinishedAt) return 'finished'
+  if (model.shareRevokedAt) return 'revoked'
+  if (model.shareExpiresAt) {
+    const expiresAt = new Date(model.shareExpiresAt).getTime()
+    if (Number.isFinite(expiresAt) && expiresAt < Date.now()) return 'expired'
+  }
+  if (model.shareAlive === false) return 'expired'
+  return 'active'
+}
+
+function linkPresentation(model) {
+  const state = linkState(model)
+  if (state === 'active') {
+    return { state, label: 'Ссылка активна', dot: 'bg-emerald-400', text: 'text-muted', badge: '', badgeTone: 'default' }
+  }
+  if (state === 'finished') {
+    return { state, label: 'Клиент завершил — нужна новая ссылка', dot: 'bg-amber-400', text: 'text-amber-200', badge: 'ссылка закрыта', badgeTone: 'gold' }
+  }
+  if (state === 'revoked') {
+    return { state, label: 'Ссылка отозвана', dot: 'bg-rose-400', text: 'text-rose-200', badge: 'ссылка отозвана', badgeTone: 'danger' }
+  }
+  if (state === 'expired') {
+    return { state, label: 'Срок ссылки истёк', dot: 'bg-amber-400', text: 'text-amber-200', badge: 'срок истёк', badgeTone: 'gold' }
+  }
+  return { state: 'none', label: 'Ссылка не создана', dot: 'bg-border', text: 'text-muted', badge: '', badgeTone: 'default' }
+}
+
+function describeRequestError(error, fallback) {
+  const message = typeof error?.message === 'string' ? error.message.trim() : ''
+  const status = Number(error?.status)
+  const hasServerMessage = message && message !== 'Что-то пошло не так' && message !== 'Ошибка запроса'
+  if (status === 401) return 'Сессия истекла — войдите заново'
+  if (status === 403) return hasServerMessage ? message : 'Недостаточно прав для этого действия'
+  if (status === 404) return hasServerMessage ? message : 'Модель не найдена'
+  if (status === 410) return hasServerMessage ? message : 'Модель больше недоступна'
+  if (status === 429) return hasServerMessage ? message : 'Слишком много запросов. Попробуйте позже.'
+  if (status >= 500) return hasServerMessage ? message : 'Сервер временно недоступен. Попробуйте позже.'
+  if (!status && (error instanceof TypeError || /failed to fetch|networkerror|network request failed|load failed/i.test(message))) {
+    return 'Нет связи с сервером. Проверьте подключение и попробуйте ещё раз.'
+  }
+  return hasServerMessage ? message : fallback
 }
 const TOUR_STEPS = [
   {
@@ -109,7 +146,10 @@ export default function Library() {
   const { user, logout } = useAuth()
   const navigate = useNavigate()
   const [data, setData] = useState(null)
-  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [deleteError, setDeleteError] = useState('')
   const [uploadOpen, setUploadOpen] = useState(false)
   const [share, setShare] = useState({ open: false, token: '', modelName: '', id: '' })
   const [deleteTarget, setDeleteTarget] = useState(null)
@@ -128,19 +168,35 @@ export default function Library() {
   const [tgLinked, setTgLinked] = useState(false)
   const [profileMenuOpen, setProfileMenuOpen] = useState(false)
   const isDesktopPointer = useDesktopPointer()
+  const loadSeqRef = useRef(0)
+  const notifOpenRef = useRef(false)
+  const notifButtonRef = useRef(null)
+  const profileButtonRef = useRef(null)
+
+  useEffect(() => {
+    notifOpenRef.current = notifOpen
+  }, [notifOpen])
 
   useEffect(() => {
     if (isDesktopPointer) setProfileMenuOpen(false)
   }, [isDesktopPointer])
 
   useEffect(() => {
-    if (!profileMenuOpen) return undefined
+    if (!profileMenuOpen && !notifOpen) return undefined
     const onKey = (event) => {
-      if (event.key === 'Escape') setProfileMenuOpen(false)
+      if (event.key !== 'Escape') return
+      if (notifOpen) {
+        setNotifOpen(false)
+        notifButtonRef.current?.focus?.()
+      }
+      if (profileMenuOpen) {
+        setProfileMenuOpen(false)
+        profileButtonRef.current?.focus?.()
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [profileMenuOpen])
+  }, [profileMenuOpen, notifOpen])
 
   const tourSteps = useMemo(() => TOUR_STEPS.map((step) => (
     step.target === 'help' && !isDesktopPointer
@@ -168,17 +224,27 @@ export default function Library() {
   }, [refreshTelegramStatus])
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current
+    setLoading(true)
+    setLoadError('')
     try {
       const result = await api.listModels()
+      if (seq !== loadSeqRef.current) return
       setData(result)
-      setError('')
+      setLoadError('')
     } catch (err) {
-      setError(err.message || 'Не удалось загрузить библиотеку')
+      if (seq !== loadSeqRef.current) return
+      setLoadError(describeRequestError(err, 'Не удалось загрузить библиотеку'))
+    } finally {
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }, [])
 
   useEffect(() => {
     load()
+    return () => {
+      loadSeqRef.current += 1
+    }
   }, [load])
 
   useEffect(() => {
@@ -186,6 +252,12 @@ export default function Library() {
     const timer = setTimeout(() => setLiveToast(''), 3400)
     return () => clearTimeout(timer)
   }, [liveToast])
+
+  useEffect(() => {
+    if (!actionError) return
+    const timer = setTimeout(() => setActionError(''), 7000)
+    return () => clearTimeout(timer)
+  }, [actionError])
 
   useEffect(() => {
     try {
@@ -200,11 +272,27 @@ export default function Library() {
   }, [])
 
   useEffect(() => {
+    let disposed = false
     const source = new EventSource('/api/stream')
     let refreshTimer = null
+    let lastRefreshAt = 0
+    const THROTTLE_MS = 800
+    // Троттлинг с trailing-запросом: поток событий не «голодает» и не отменяет
+    // запланированную загрузку бесконечным debounce-сбросом.
     const scheduleLoad = () => {
-      clearTimeout(refreshTimer)
-      refreshTimer = setTimeout(() => load(), 240)
+      if (disposed || refreshTimer) return
+      const wait = Math.max(0, THROTTLE_MS - (Date.now() - lastRefreshAt))
+      if (wait === 0) {
+        lastRefreshAt = Date.now()
+        load()
+        return
+      }
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null
+        if (disposed) return
+        lastRefreshAt = Date.now()
+        load()
+      }, wait)
     }
     source.onmessage = (event) => {
       let payload
@@ -234,11 +322,12 @@ export default function Library() {
           modelId: payload.modelId,
         }
         setNotifications((prev) => [item, ...prev].slice(0, 30))
-        setUnread((value) => value + 1)
+        if (!notifOpenRef.current) setUnread((value) => value + 1)
         setLiveToast(text)
       }
     }
     return () => {
+      disposed = true
       clearTimeout(refreshTimer)
       source.close()
     }
@@ -294,8 +383,8 @@ export default function Library() {
     const list = models.filter((model) => {
       if (search && !`${model.name} ${model.fileName}`.toLowerCase().includes(search)) return false
       if (filter === 'comments' && !(model.counts?.comments > 0)) return false
-      if (filter === 'live' && !linkActive(model)) return false
-      if (filter === 'draft' && linkActive(model)) return false
+      if (filter === 'live' && linkState(model) !== 'active') return false
+      if (filter === 'draft' && linkState(model) !== 'none') return false
       return true
     })
     const sorted = [...list]
@@ -306,31 +395,29 @@ export default function Library() {
     return sorted
   }, [models, query, sort, filter])
 
-  const filterCounts = useMemo(
-    () => ({
-      all: models.length,
-      comments: models.filter((model) => model.counts?.comments > 0).length,
-      live: models.filter((model) => linkActive(model)).length,
-      draft: models.filter((model) => !linkActive(model)).length,
-    }),
-    [models],
-  )
+  const filterCounts = useMemo(() => {
+    const counts = { all: models.length, comments: 0, live: 0, draft: 0 }
+    for (const model of models) {
+      if (model.counts?.comments > 0) counts.comments += 1
+      const state = linkState(model)
+      if (state === 'active') counts.live += 1
+      else if (state === 'none') counts.draft += 1
+    }
+    return counts
+  }, [models])
 
   const isFiltering = Boolean(query.trim()) || filter !== 'all'
 
   const openShare = async (model) => {
-    if (isDemo && model.shareFinishedAt && !linkActive(model)) {
-      setError('Клиент закрыл ссылку кнопкой «Всё готово». В демо-режиме новую ссылку создать нельзя.')
+    if (isDemo && linkState(model) !== 'active') {
+      setActionError('В демо-режиме нельзя создавать новые ссылки. Зарегистрируйте свой кабинет, чтобы делиться моделями.')
       return
     }
-    if (isDemo && !linkActive(model)) {
-      setError('В демо-режиме нельзя создавать новые ссылки. Зарегистрируйте свой кабинет, чтобы делиться моделями.')
-      return
-    }
+    setActionError('')
     setBusyId(model.id)
     try {
       let token = model.shareToken
-      if (!linkActive(model)) {
+      if (linkState(model) !== 'active') {
         const result = await api.shareModel(model.id)
         token = result.token
         setData((prev) => prev && {
@@ -349,21 +436,40 @@ export default function Library() {
       }
       setShare({ open: true, token, modelName: model.name, id: model.id })
     } catch (err) {
-      setError(err.message || 'Не удалось создать ссылку')
+      setActionError(describeRequestError(err, 'Не удалось создать ссылку'))
     } finally {
       setBusyId('')
     }
   }
 
+  const openDelete = (model) => {
+    setActionError('')
+    setDeleteError('')
+    setDeleteTarget(model)
+  }
+
+  const closeDelete = () => {
+    if (removing) return
+    setDeleteTarget(null)
+    setDeleteError('')
+  }
+
   const confirmDelete = async () => {
-    if (!deleteTarget) return
+    if (!deleteTarget || removing) return
+    const target = deleteTarget
     setRemoving(true)
+    setDeleteError('')
+    setActionError('')
     try {
-      await api.deleteModel(deleteTarget.id)
+      await api.deleteModel(target.id)
+      setData((prev) => prev && {
+        ...prev,
+        models: prev.models.filter((model) => model.id !== target.id),
+      })
       setDeleteTarget(null)
       await load()
     } catch (err) {
-      setError(err.message || 'Не удалось удалить модель')
+      setDeleteError(describeRequestError(err, 'Не удалось удалить модель'))
     } finally {
       setRemoving(false)
     }
@@ -411,10 +517,20 @@ export default function Library() {
           <div className="flex items-center gap-1.5 desktop:gap-3 shrink-0">
             <div className="relative">
               <button
+                ref={notifButtonRef}
                 type="button"
-                onClick={() => { setNotifOpen((open) => !open); setUnread(0); setProfileMenuOpen(false) }}
+                onClick={() => {
+                  const next = !notifOpen
+                  notifOpenRef.current = next
+                  setNotifOpen(next)
+                  if (next) setUnread(0)
+                  setProfileMenuOpen(false)
+                }}
                 title="Уведомления"
                 aria-label="Уведомления"
+                aria-haspopup="true"
+                aria-expanded={notifOpen}
+                aria-controls="library-notifications"
                 className="relative w-11 h-11 desktop:w-9 desktop:h-9 rounded-xl desktop:rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition flex items-center justify-center"
               >
                 <BellIcon className="w-4 h-4" />
@@ -429,10 +545,16 @@ export default function Library() {
                   <button
                     type="button"
                     aria-label="Закрыть уведомления"
+                    tabIndex={-1}
                     className="fixed inset-0 z-40 cursor-default"
                     onClick={() => setNotifOpen(false)}
                   />
-                <div className="brand-glass fixed right-3 top-[calc(4.5rem+env(safe-area-inset-top,0px))] desktop:absolute desktop:right-0 desktop:top-[calc(100%+8px)] w-[min(92vw,340px)] desktop:w-[min(88vw,340px)] bg-panel border border-border rounded-xl shadow-2xl z-50 overflow-hidden">
+                <div
+                  id="library-notifications"
+                  role="dialog"
+                  aria-label="Уведомления"
+                  className="brand-glass fixed right-3 top-[calc(4.5rem+env(safe-area-inset-top,0px))] desktop:absolute desktop:right-0 desktop:top-[calc(100%+8px)] w-[min(92vw,340px)] desktop:w-[min(88vw,340px)] bg-panel border border-border rounded-xl shadow-2xl z-50 overflow-hidden"
+                >
                   <div className="flex items-center justify-between px-3 py-1.5 border-b border-border">
                     <span className="text-[10px] uppercase tracking-[0.16em] text-muted">Уведомления</span>
                     <button
@@ -494,12 +616,12 @@ export default function Library() {
             <button
               type="button"
               onClick={() => navigate(`/p/${user.id}`)}
-              title="Моё публичное портфолио"
-              aria-label="Моё публичное портфолио"
+              title="Моё портфолио"
+              aria-label="Моё портфолио"
               className="hidden desktop:inline-flex h-11 min-w-11 px-3 desktop:h-9 desktop:px-3 rounded-xl desktop:rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition items-center justify-center gap-1.5 shrink-0"
             >
               <PortfolioIcon className="w-4 h-4" />
-              <span className="hidden xl:inline text-xs font-semibold">Портфолио</span>
+              <span className="hidden xl:inline text-xs font-semibold">Моё портфолио</span>
             </button>
             <button
               type="button"
@@ -523,6 +645,7 @@ export default function Library() {
             </button>
             <div className="relative">
               <button
+                ref={profileButtonRef}
                 type="button"
                 data-tour="profile"
                 onClick={() => {
@@ -537,6 +660,7 @@ export default function Library() {
                 aria-label={isDesktopPointer ? 'Открыть профиль' : 'Меню профиля'}
                 aria-haspopup={isDesktopPointer ? undefined : 'menu'}
                 aria-expanded={isDesktopPointer ? undefined : profileMenuOpen}
+                aria-controls={isDesktopPointer ? undefined : 'library-profile-menu'}
                 className="flex items-center gap-2 min-h-11 desktop:min-h-0 desktop:pl-3 desktop:pr-2 desktop:py-1 desktop:-my-1 desktop:rounded-lg desktop:border-l desktop:border-border hover:bg-panelLight/60 transition-colors text-left rounded-xl"
               >
                 <span className="w-11 h-11 desktop:w-8 desktop:h-8 rounded-full overflow-hidden bg-panelLight border border-border flex items-center justify-center text-silver text-[11px] font-bold uppercase shrink-0">
@@ -558,10 +682,12 @@ export default function Library() {
                   <button
                     type="button"
                     aria-label="Закрыть меню"
+                    tabIndex={-1}
                     className="fixed inset-0 z-40 cursor-default"
                     onClick={() => setProfileMenuOpen(false)}
                   />
                   <div
+                    id="library-profile-menu"
                     role="menu"
                     aria-label="Меню профиля"
                     className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(84vw,280px)] overflow-hidden rounded-2xl border border-border bg-panel shadow-2xl animate-fade-in"
@@ -587,7 +713,7 @@ export default function Library() {
                         className="flex min-h-12 w-full items-center gap-2.5 rounded-xl px-3 text-left text-sm text-silver hover:bg-panelLight transition-colors"
                       >
                         <PortfolioIcon className="w-4 h-4 text-muted shrink-0" />
-                        <span className="flex-1">Портфолио</span>
+                        <span className="flex-1">Моё портфолио</span>
                         <span className="text-[10px] text-muted">публичное</span>
                       </button>
                       <button
@@ -698,21 +824,35 @@ export default function Library() {
               </button>
             )}
           </div>
-          <div data-tour="stats" className="grid grid-cols-4 gap-2 md:gap-3 rounded-xl">
-            {stats.map((stat) => (
-              <div key={stat.label} className="brand-card bg-panel border border-border rounded-xl px-3 py-2.5 min-w-[74px]">
-                <stat.icon className="w-4 h-4 text-silver/70" />
-                <div className="text-lg font-bold text-white leading-tight mt-1.5">{stat.value}</div>
-                <div className="text-[10px] text-muted">{stat.label}</div>
-              </div>
-            ))}
-          </div>
+          {data && (
+            <div data-tour="stats" className="grid grid-cols-4 gap-2 md:gap-3 rounded-xl">
+              {stats.map((stat) => (
+                <div key={stat.label} className="brand-card bg-panel border border-border rounded-xl px-3 py-2.5 min-w-[74px]">
+                  <stat.icon className="w-4 h-4 text-silver/70" />
+                  <div className="text-lg font-bold text-white leading-tight mt-1.5">{stat.value}</div>
+                  <div className="text-[10px] text-muted">{stat.label}</div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
-        {error && (
-          <div className="mt-6 text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">{error}</div>
+        {data && loadError && (
+          <div role="alert" className="mt-6 flex flex-wrap items-center justify-between gap-2 text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2">
+            <span className="min-w-0 flex-1">{loadError}</span>
+            <button
+              type="button"
+              onClick={() => load()}
+              disabled={loading}
+              className="h-11 desktop:h-8 px-3 rounded-lg border border-danger/40 text-danger hover:bg-danger/10 transition inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              {loading && <Spinner className="w-3.5 h-3.5" />}
+              Повторить
+            </button>
+          </div>
         )}
 
+        {data && (
         <div data-tour="filters" className="mt-8 flex flex-col gap-3 rounded-xl">
           <div className="flex flex-col sm:flex-row gap-2">
             <div className="relative flex-1">
@@ -760,6 +900,7 @@ export default function Library() {
                     key={option.id}
                     type="button"
                     onClick={() => setFilter(option.id)}
+                    aria-pressed={active}
                     className={`h-11 px-3.5 desktop:h-8 desktop:px-3 rounded-full border text-xs desktop:text-[11px] font-medium whitespace-nowrap transition-colors ${
                       active
                         ? 'bg-silver text-bg border-silver'
@@ -783,9 +924,10 @@ export default function Library() {
             </div>
           </div>
         </div>
+        )}
 
         <div data-tour="models" className="rounded-2xl">
-        {!data && !error && (
+        {!data && !loadError && (
           <div className="mt-4 grid sm:grid-cols-2 lg:grid-cols-3 gap-4" aria-hidden="true">
             {Array.from({ length: 6 }).map((_, index) => (
               <div key={index} className="bg-panel border border-border rounded-2xl overflow-hidden animate-pulse">
@@ -798,6 +940,22 @@ export default function Library() {
                 </div>
               </div>
             ))}
+          </div>
+        )}
+
+        {!data && loadError && (
+          <div role="alert" className="mt-8 rounded-2xl border border-danger/30 bg-danger/5 px-6 py-12 text-center">
+            <div className="text-sm font-semibold text-danger">Не удалось загрузить библиотеку</div>
+            <div className="mt-1.5 text-xs text-muted leading-relaxed">{loadError}</div>
+            <button
+              type="button"
+              onClick={() => load()}
+              disabled={loading}
+              className="mt-4 h-11 px-4 rounded-lg bg-silver text-bg text-xs font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center gap-2"
+            >
+              {loading && <Spinner className="w-3.5 h-3.5" />}
+              Повторить
+            </button>
           </div>
         )}
 
@@ -831,15 +989,23 @@ export default function Library() {
             <div className="text-xs text-muted">
               {isDemo
                 ? 'В демо-режиме модели доступны только для просмотра'
-                : 'Выберите файл STL или перетащите его сюда — посчитаем объём и вес'}
+                : 'Нажмите, чтобы выбрать файл STL — посчитаем объём и вес'}
             </div>
           </button>
         )}
 
         <div className="mt-4 grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {filteredModels.map((model) => {
-            const linkAlive = linkActive(model)
-            const clientFinished = Boolean(model.shareFinishedAt) && !linkAlive
+            const link = linkPresentation(model)
+            const shareTitle = link.state === 'active'
+              ? 'Ссылка для клиента'
+              : link.state === 'finished'
+                ? 'Создать новую ссылку для клиента'
+                : link.state === 'expired'
+                  ? 'Создать новую ссылку (срок истёк)'
+                  : link.state === 'revoked'
+                    ? 'Создать новую ссылку (прежняя отозвана)'
+                    : 'Создать ссылку для клиента'
             return (
             <article
               key={model.id}
@@ -869,7 +1035,7 @@ export default function Library() {
                     </Badge>
                   )}
                   {model.partsCount > 0 && <Badge tone="silver">{model.partsCount} дет.</Badge>}
-                  {model.shareRevokedAt && <Badge>ссылка отозвана</Badge>}
+                  {link.badge && <Badge tone={link.badgeTone}>{link.badge}</Badge>}
                 </div>
                 <div className="absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-bg/80 to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
                 <div className="absolute bottom-2.5 right-2.5 h-7 px-2.5 rounded-md bg-bg/80 backdrop-blur border border-border text-[10px] text-silver items-center gap-1 hidden group-hover:inline-flex">
@@ -884,9 +1050,9 @@ export default function Library() {
                     <div className="text-[11px] text-muted mt-1 truncate" title={`${model.fileName} · ${formatDate(model.createdAt)}`}>
                       {model.fileName} · {formatDate(model.createdAt)}
                     </div>
-                    <div className={`mt-1.5 inline-flex items-center gap-1.5 text-[10px] ${clientFinished ? 'text-amber-200' : 'text-muted'}`}>
-                      <span className={`w-1.5 h-1.5 rounded-full ${linkAlive ? 'bg-emerald-400' : clientFinished ? 'bg-amber-400' : 'bg-border'}`} />
-                      {linkAlive ? 'Ссылка активна' : clientFinished ? 'Клиент завершил — нужна новая ссылка' : 'Ссылка не создана'}
+                    <div className={`mt-1.5 inline-flex items-center gap-1.5 text-[10px] ${link.text}`}>
+                      <span className={`w-1.5 h-1.5 rounded-full ${link.dot}`} />
+                      {link.label}
                     </div>
                   </div>
                 </div>
@@ -910,8 +1076,8 @@ export default function Library() {
                     type="button"
                     onClick={() => openShare(model)}
                     disabled={busyId === model.id}
-                    title={linkAlive ? 'Ссылка для клиента' : clientFinished ? 'Создать новую ссылку для клиента' : 'Создать ссылку для клиента'}
-                    aria-label={linkAlive ? 'Ссылка для клиента' : clientFinished ? 'Создать новую ссылку для клиента' : 'Создать ссылку для клиента'}
+                    title={shareTitle}
+                    aria-label={shareTitle}
                     className="h-11 px-2.5 desktop:w-9 desktop:h-9 desktop:px-0 rounded-lg border border-border text-muted hover:text-silver hover:border-silver/40 transition inline-flex items-center justify-center gap-1.5 disabled:opacity-40 shrink-0"
                   >
                     {busyId === model.id ? <Spinner className="w-4 h-4" /> : <LinkIcon className="w-4 h-4" />}
@@ -920,7 +1086,7 @@ export default function Library() {
                   {!isDemo && (
                     <button
                       type="button"
-                      onClick={() => setDeleteTarget(model)}
+                      onClick={() => openDelete(model)}
                       title="Удалить модель"
                       aria-label="Удалить модель"
                       className="h-11 px-2.5 desktop:w-9 desktop:h-9 desktop:px-0 rounded-lg border border-border text-muted hover:text-danger hover:border-danger/40 transition inline-flex items-center justify-center gap-1.5 shrink-0"
@@ -939,12 +1105,33 @@ export default function Library() {
       </main>
       <div className="safe-bottom-spacer" aria-hidden="true" />
 
-      {liveToast && (
-        <div className="fixed bottom-5 inset-x-0 z-[90] flex justify-center px-4 pointer-events-none">
-          <div className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg px-3.5 py-2 shadow-xl animate-fade-in inline-flex items-center gap-2">
-            <ClockIcon className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-            {liveToast}
-          </div>
+      {(liveToast || actionError) && (
+        <div className="fixed bottom-5 inset-x-0 z-[95] flex flex-col items-center gap-2 px-4 pointer-events-none">
+          {actionError && (
+            <div
+              role="alert"
+              className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-danger bg-panel border border-danger/40 rounded-lg pl-3.5 pr-1 py-1 shadow-xl animate-fade-in flex items-start gap-2"
+            >
+              <span className="flex-1 text-left leading-relaxed py-1.5">{actionError}</span>
+              <button
+                type="button"
+                onClick={() => setActionError('')}
+                aria-label="Скрыть ошибку"
+                className="w-11 h-11 -my-1.5 rounded-lg text-danger/70 hover:text-danger hover:bg-danger/10 flex items-center justify-center transition-colors shrink-0"
+              >
+                <CloseIcon className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+          {liveToast && (
+            <div
+              role="status"
+              className="pointer-events-auto max-w-[min(92vw,440px)] text-xs text-silver bg-panel border border-border rounded-lg px-3.5 py-2 shadow-xl animate-fade-in inline-flex items-center gap-2"
+            >
+              <ClockIcon className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+              {liveToast}
+            </div>
+          )}
         </div>
       )}
 
@@ -981,7 +1168,7 @@ export default function Library() {
             } : m)),
           })
         }}
-        onRevoke={async () => {
+        onRevoke={isDemo ? undefined : async () => {
           try {
             await api.revokeShare(share.id)
             setData((prev) => prev && {
@@ -990,16 +1177,16 @@ export default function Library() {
             })
             setShare({ open: false, token: '', modelName: '', id: '' })
           } catch (err) {
-            setError(err.message || 'Не удалось отозвать ссылку')
+            throw new Error(describeRequestError(err, 'Не удалось отозвать ссылку'))
           }
         }}
       />
 
       <Modal
         open={Boolean(deleteTarget)}
-        onClose={() => setDeleteTarget(null)}
-        title="Удалить модель?"
-        subtitle={deleteTarget ? `«${deleteTarget.name}» исчезнет из библиотеки` : undefined}
+        onClose={removing ? undefined : closeDelete}
+        title="Удалить модель навсегда?"
+        subtitle={deleteTarget ? `«${deleteTarget.name}» будет удалена без возможности восстановления` : undefined}
         footer={
           <div className="flex gap-2">
             <button
@@ -1013,8 +1200,9 @@ export default function Library() {
             </button>
             <button
               type="button"
-              onClick={() => setDeleteTarget(null)}
-              className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition"
+              onClick={closeDelete}
+              disabled={removing}
+              className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition disabled:opacity-40"
             >
               Оставить
             </button>
@@ -1022,9 +1210,15 @@ export default function Library() {
         }
       >
         <p className="text-sm text-muted leading-relaxed">
-          Публичная ссылка перестанет работать, а просмотры и правки будут потеряны.
-          У клиентов, которые уже скачали модель, файл останется.
+          Модель исчезнет из библиотеки и портфолио, публичная ссылка перестанет работать,
+          а правки, аналитика и файлы будут удалены без возможности восстановления.
+          У клиентов, которые уже скачали модель, копия файла останется.
         </p>
+        {deleteError && (
+          <div role="alert" className="mt-3 text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
+            {deleteError}
+          </div>
+        )}
       </Modal>
     </div>
   )

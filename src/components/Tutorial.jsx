@@ -5,15 +5,19 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
   const [index, setIndex] = useState(0)
   const [rect, setRect] = useState(null)
   const [cardHeight, setCardHeight] = useState(220)
+  const [wasOpen, setWasOpen] = useState(open)
   const cardRef = useRef(null)
   const scrollTimer = useRef(null)
 
-  useEffect(() => {
+  if (open !== wasOpen) {
+    setWasOpen(open)
     if (open) setIndex(0)
-  }, [open])
+  }
 
-  const step = steps[index]
   const total = steps.length
+  const safeIndex = total > 0 ? Math.min(Math.max(index, 0), total - 1) : 0
+  const step = steps[safeIndex]
+  const hasStep = Boolean(step)
 
   const measure = useCallback((scroll = false) => {
     if (scrollTimer.current) {
@@ -37,14 +41,20 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
     if (!scroll) return
     const r = el.getBoundingClientRect()
     if (r.top < 80 || r.bottom > window.innerHeight - 80) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      el.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
       scrollTimer.current = window.setTimeout(set, 380)
     }
   }, [step])
 
   useLayoutEffect(() => {
-    if (!open || !step) return
+    if (!open || !step) return undefined
     measure(true)
+    return () => {
+      if (scrollTimer.current) {
+        clearTimeout(scrollTimer.current)
+        scrollTimer.current = null
+      }
+    }
   }, [open, step, measure])
 
   useEffect(() => () => {
@@ -58,7 +68,7 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
   })
 
   useEffect(() => {
-    if (!open) return
+    if (!open) return undefined
     const update = () => measure(false)
     window.addEventListener('resize', update)
     window.addEventListener('scroll', update, true)
@@ -68,25 +78,88 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
     }
   }, [open, measure])
 
+  useEffect(() => {
+    if (!open || !hasStep) return undefined
+    const previous = document.activeElement
+    const card = cardRef.current
+    if (card && !card.contains(document.activeElement)) {
+      try {
+        card.focus({ preventScroll: true })
+      } catch {
+        card.focus()
+      }
+    }
+    return () => {
+      if (previous && typeof previous.focus === 'function' && document.contains(previous)) {
+        try {
+          previous.focus({ preventScroll: true })
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [open, hasStep])
+
   const finish = useCallback(() => onClose?.(), [onClose])
 
   useEffect(() => {
-    if (!open) return
+    if (!open) return undefined
     const handler = (event) => {
-      if (event.key === 'Escape') finish()
-      if (event.key === 'ArrowRight') {
-        if (index >= total - 1) finish()
-        else setIndex((current) => Math.min(total - 1, current + 1))
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        finish()
+        return
       }
-      if (event.key === 'ArrowLeft') setIndex((current) => Math.max(0, current - 1))
+      if (event.key === 'ArrowRight') {
+        if (total === 0) return
+        event.preventDefault()
+        event.stopPropagation()
+        if (safeIndex >= total - 1) finish()
+        else setIndex(Math.min(total - 1, safeIndex + 1))
+        return
+      }
+      if (event.key === 'ArrowLeft') {
+        if (total === 0) return
+        event.preventDefault()
+        event.stopPropagation()
+        setIndex(Math.max(0, safeIndex - 1))
+        return
+      }
+      if (event.key !== 'Tab') return
+      const card = cardRef.current
+      if (!card) return
+      const items = [...card.querySelectorAll('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+        .filter((el) => {
+          const box = el.getBoundingClientRect()
+          return box.width > 0 && box.height > 0
+        })
+      if (items.length === 0) {
+        event.preventDefault()
+        card.focus()
+        return
+      }
+      const first = items[0]
+      const last = items[items.length - 1]
+      const active = document.activeElement
+      if (!card.contains(active)) {
+        event.preventDefault()
+        ;(event.shiftKey ? last : first).focus()
+      } else if (event.shiftKey && (active === first || active === card)) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault()
+        first.focus()
+      }
     }
-    window.addEventListener('keydown', handler)
-    return () => window.removeEventListener('keydown', handler)
-  }, [open, index, total, finish])
+    window.addEventListener('keydown', handler, true)
+    return () => window.removeEventListener('keydown', handler, true)
+  }, [open, safeIndex, total, finish])
 
   if (!open || !step) return null
 
-  const isLast = index >= total - 1
+  const isLast = safeIndex >= total - 1
   const pad = 8
   const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1200
   const viewportH = typeof window !== 'undefined' ? window.innerHeight : 800
@@ -123,23 +196,24 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
         role="dialog"
         aria-modal="true"
         aria-label="Мини-туториал"
-        className="brand-glass fixed z-[150] bg-panel border border-border rounded-2xl shadow-2xl p-4 animate-fade-in"
+        tabIndex={-1}
+        className="brand-glass fixed z-[150] bg-panel border border-border rounded-2xl shadow-2xl p-4 animate-fade-in focus:outline-none"
         style={{ left, top, width, maxHeight: 'calc(100dvh - 24px)', overflowY: 'auto' }}
       >
         <div className="flex items-center justify-between gap-3">
           <div className="text-[10px] uppercase tracking-[0.18em] text-muted">
-            Мини-туториал · {index + 1} / {total}
+            Мини-туториал · {safeIndex + 1} / {total}
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1" aria-hidden="true">
             {steps.map((item, i) => (
               <span
                 key={`${item.target || 'step'}-${i}`}
-                className={`w-1.5 h-1.5 rounded-full ${i === index ? 'bg-silver' : 'bg-border'}`}
+                className={`w-1.5 h-1.5 rounded-full ${i === safeIndex ? 'bg-silver' : 'bg-border'}`}
               />
             ))}
           </div>
         </div>
-        <div className="mt-2.5 text-[15px] font-semibold text-white leading-snug">{step.title}</div>
+        <div className="mt-2.5 text-[15px] font-semibold text-white leading-snug" aria-live="polite">{step.title}</div>
         <p className="mt-1.5 text-[13px] text-muted leading-relaxed">{step.text}</p>
         {step.action && (
           <button
@@ -161,10 +235,16 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
             Пропустить
           </button>
           <div className="flex items-center gap-2">
-            {index > 0 && (
+            {safeIndex > 0 && (
               <button
                 type="button"
-                onClick={() => setIndex((current) => Math.max(0, current - 1))}
+                onClick={() => {
+                  const next = Math.max(0, safeIndex - 1)
+                  setIndex(next)
+                  if (next === 0) {
+                    window.requestAnimationFrame(() => cardRef.current?.focus?.({ preventScroll: true }))
+                  }
+                }}
                 className="h-11 px-4 rounded-xl border border-border text-xs text-silver hover:border-silver/50 transition"
               >
                 Назад
@@ -174,7 +254,7 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
               type="button"
               onClick={() => {
                 if (isLast) finish()
-                else setIndex((current) => current + 1)
+                else setIndex(Math.min(total - 1, safeIndex + 1))
               }}
               className="h-11 px-4 rounded-xl bg-silver text-bg text-xs font-semibold hover:opacity-90 transition"
             >

@@ -14,6 +14,25 @@ function decodePreviewResponse(bytes, viewerToken) {
   return Buffer.from(decodePreviewBuffer(new Uint8Array(bytes), viewerToken, 'jc1'))
 }
 
+function assertPreviewGeometry(bytes, viewerToken, original) {
+  const decoded = decodePreviewResponse(bytes, viewerToken)
+  const header = decoded.subarray(0, 80).toString('ascii').trim()
+  assert.match(header, /^JewelCast preview \| visitor:/)
+  assert.ok(header.includes('link:'))
+  assert.deepEqual(decoded.subarray(80), original.subarray(80))
+  return decoded
+}
+
+function assertPublicWatermark(headers, bytes, visitor, token) {
+  const header = bytes.subarray(0, 80).toString('ascii').trim()
+  const downloadId = headers.get('x-jewelcast-download-id') || ''
+  assert.match(downloadId, /^[a-f0-9]{12}$/)
+  assert.equal(
+    header,
+    `JewelCast STL | visitor:${String(visitor).slice(0, 16)} | link:${String(token).slice(0, 8)} | dl:${downloadId}`,
+  )
+}
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const rawFetch = globalThis.fetch
 const viewCookieJar = new Map()
@@ -82,6 +101,7 @@ async function startServer(extraEnv = {}, existingDataDir = null) {
     DATABASE_URL: '',
     TELEGRAM_BOT_TOKEN: '',
     TELEGRAM_AUTO_WEBHOOK: 'false',
+    EMAIL_DEV_MODE: '1',
     ...extraEnv,
   }
   const child = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -249,7 +269,7 @@ async function verifyEmailFor(srv, client, email) {
 }
 
 test('backend API: auth, security, SSE and public link flow', async (t) => {
-  const server = await startServer({ MAX_MODELS_PER_USER: '3', METRICS_TOKEN: 'test-metrics-token', ADMIN_EMAILS: 'admin@example.test' })
+  const server = await startServer({ MAX_MODELS_PER_USER: '3', MAX_PORTFOLIO_WORKS: '2', METRICS_TOKEN: 'test-metrics-token', ADMIN_EMAILS: 'admin@example.test' })
   t.after(() => server.stop())
   const { base } = server
 
@@ -738,7 +758,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(publicStones.headers.get('x-jewelcast-encoding'), 'jc1')
     const rawStones = Buffer.from(await publicStones.arrayBuffer())
     assert.notDeepEqual(rawStones, stonesB)
-    assert.deepEqual(decodePreviewResponse(rawStones, metaBody.stonesToken), stonesB)
+    assertPreviewGeometry(rawStones, metaBody.stonesToken, stonesB)
     // Одноразовые токены: повтор с тем же токеном отклоняется, нужен свежий из meta
     const reusedStonesToken = await fetch(`${base}/api/public/${shareToken}/stones`, {
       headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.stonesToken },
@@ -749,7 +769,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     })
     assert.equal(freshModel.status, 200)
     assert.equal(freshModel.headers.get('x-jewelcast-encoding'), 'jc1')
-    assert.deepEqual(decodePreviewResponse(await freshModel.arrayBuffer(), metaBody.viewerToken), mainBytes)
+    assertPreviewGeometry(await freshModel.arrayBuffer(), metaBody.viewerToken, mainBytes)
     const reusedViewer = await fetch(`${base}/api/public/${shareToken}/model`, {
       headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.viewerToken },
     })
@@ -1057,93 +1077,122 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(badAvatar.status, 400)
     assert.equal(badAvatar.data.error, 'bad_avatar')
 
-    const visibleUpload = await designer.request('/api/models', {
+    const galleryUpload = await designer.request('/api/models', {
       method: 'POST',
       json: {
-        name: 'Витринное кольцо',
+        name: '??????? ????',
         fileName: 'showcase.stl',
         dataBase64: tinyBinaryStl().toString('base64'),
-        portfolioVisible: true,
       },
     })
-    assert.equal(visibleUpload.status, 200)
-    assert.equal(visibleUpload.data.model.portfolioVisible, true)
-    const visibleId = visibleUpload.data.model.id
+    assert.equal(galleryUpload.status, 200)
+    assert.equal(galleryUpload.data.model.portfolioVisible, undefined)
     const hiddenUpload = await designer.request('/api/models', {
       method: 'POST',
       json: {
-        name: 'Скрытая модель',
+        name: '??????? ??????',
         fileName: 'hidden.stl',
         dataBase64: tinyBinaryStl().toString('base64'),
       },
     })
     assert.equal(hiddenUpload.status, 200)
-    assert.equal(hiddenUpload.data.model.portfolioVisible, false)
     const hiddenId = hiddenUpload.data.model.id
+
+    const pngBytes = Buffer.from('iVBORw0KGgo=', 'base64')
+    const emptyGallery = await fetch(`${base}/api/portfolio/${designerId}`).then((r) => r.json())
+    assert.deepEqual(emptyGallery.works, [])
+    assert.equal(emptyGallery.models, undefined)
+
+    const badWork = await designer.request('/api/me/portfolio/works', {
+      method: 'POST',
+      json: { imageDataUrl: 'data:image/svg+xml;base64,PHN2Zz4=', title: 'bad' },
+    })
+    assert.equal(badWork.status, 400)
+    assert.equal(badWork.data.error, 'bad_image')
+
+    const firstWork = await designer.request('/api/me/portfolio/works', {
+      method: 'POST',
+      json: {
+        imageDataUrl: `data:image/png;base64,${pngBytes.toString('base64')}`,
+        title: '?????? ? ???????????',
+        description: '????????? ??????',
+        width: 1200,
+        height: 1500,
+      },
+    })
+    assert.equal(firstWork.status, 200)
+    assert.equal(firstWork.data.user.portfolioWorks.length, 1)
+    const workId = firstWork.data.work.id
+    assert.match(firstWork.data.work.imageUrl, new RegExp(`^/api/portfolio/${designerId}/works/${workId}/image$`))
 
     const publicPortfolio = await fetch(`${base}/api/portfolio/${designerId}`)
     assert.equal(publicPortfolio.status, 200)
     const portfolioData = await publicPortfolio.json()
-    assert.equal(portfolioData.designer.portfolio, 'Делаю кольца и серьги на заказ.')
+    assert.equal(portfolioData.designer.portfolio, profile.data.user.portfolio)
     assert.equal(portfolioData.designer.portfolioLinks.length, 2)
     assert.equal(portfolioData.designer.portfolioLinks[0].label, 'Kwork')
-    assert.equal(portfolioData.models.length, 1)
-    assert.equal(portfolioData.models[0].name, 'Витринное кольцо')
-    assert.equal(portfolioData.models[0].id, visibleId)
-    assert.equal(typeof portfolioData.models[0].portfolioToken, 'string')
-    assert.equal('shareToken' in portfolioData.models[0], false)
-    const portfolioToken = portfolioData.models[0].portfolioToken
+    assert.equal(portfolioData.models, undefined)
+    assert.equal(portfolioData.works.length, 1)
+    assert.equal(portfolioData.works[0].id, workId)
+    assert.equal(portfolioData.works[0].title, '?????? ? ???????????')
+    assert.equal(portfolioData.works[0].storedName, undefined)
 
-    const portfolioMeta = await fetch(`${base}/api/public/${portfolioToken}`)
-    assert.equal(portfolioMeta.status, 200)
-    const meta = await portfolioMeta.json()
-    assert.equal(meta.portfolioView, true)
-    assert.equal(meta.adminPreview, undefined)
-    assert.deepEqual(meta.model.comments, [])
-    assert.equal(meta.visitor, null)
-    assert.match(meta.viewerToken, /^[a-f0-9]{48}$/)
+    const workImage = await fetch(`${base}${portfolioData.works[0].imageUrl}`)
+    assert.equal(workImage.status, 200)
+    assert.equal(workImage.headers.get('content-type'), 'image/png')
+    assert.deepEqual(Buffer.from(await workImage.arrayBuffer()), pngBytes)
 
-    const directDownload = await fetch(`${base}/api/public/${portfolioToken}/model?download=1`)
-    assert.equal(directDownload.status, 403)
-    assert.equal((await directDownload.json()).error, 'download_disabled')
-    const noViewerToken = await fetch(`${base}/api/public/${portfolioToken}/model`)
-    assert.equal(noViewerToken.status, 403)
-    const renderFile = await fetch(`${base}/api/public/${portfolioToken}/model`, {
-      headers: { 'x-jewelcast-view': meta.viewerToken, 'sec-fetch-site': 'same-origin' },
+    const editWork = await designer.request(`/api/me/portfolio/works/${workId}`, {
+      method: 'PATCH',
+      json: { title: '?????? (?????????)', description: '????? ????????' },
     })
-    assert.equal(renderFile.status, 200)
-    assert.equal(renderFile.headers.get('content-type'), 'application/octet-stream')
-    assert.equal(renderFile.headers.get('x-jewelcast-encoding'), 'jc1')
-    assert.equal(renderFile.headers.get('content-disposition'), null)
-    assert.equal(renderFile.headers.get('cache-control'), 'no-store')
-    const renderBytes = Buffer.from(await renderFile.arrayBuffer())
-    assert.notDeepEqual(renderBytes, tinyBinaryStl())
-    assert.deepEqual(decodePreviewResponse(renderBytes, meta.viewerToken), tinyBinaryStl())
+    assert.equal(editWork.status, 200)
+    assert.equal(editWork.data.work.title, '?????? (?????????)')
 
-    const portfolioEvent = await fetch(`${base}/api/public/${portfolioToken}/events`, {
+    const secondWork = await designer.request('/api/me/portfolio/works', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ visitorId: VISITOR_A, type: 'download-model' }),
+      json: { imageDataUrl: `data:image/png;base64,${pngBytes.toString('base64')}`, title: '?????? ??????' },
     })
-    assert.equal(portfolioEvent.status, 403)
-    assert.equal((await portfolioEvent.json()).error, 'portfolio_view_readonly')
-    const portfolioComment = await fetch(`${base}/api/public/${portfolioToken}/comments`, {
+    assert.equal(secondWork.status, 200)
+    const limitWork = await designer.request('/api/me/portfolio/works', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ visitorId: VISITOR_A, text: 'нельзя', point: { x: 0, y: 0, z: 0 } }),
+      json: { imageDataUrl: `data:image/png;base64,${pngBytes.toString('base64')}`, title: '?????? ??????' },
     })
-    assert.equal(portfolioComment.status, 403)
-    const portfolioDelete = await fetch(`${base}/api/public/${portfolioToken}/delete`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ visitorId: VISITOR_A }),
-    })
-    assert.equal(portfolioDelete.status, 403)
-    const portfolioStream = await fetch(`${base}/api/public/${portfolioToken}/stream`)
-    assert.equal(portfolioStream.status, 403)
-    assert.equal((await portfolioStream.json()).error, 'portfolio_view_readonly')
+    assert.equal(limitWork.status, 409)
+    assert.equal(limitWork.data.error, 'too_many_works')
 
-    // Обычная публичная ссылка по умолчанию без скачивания; после разрешения дизайнером STL скачивается.
+    const otherClient = createClient(base)
+    const otherReg = await otherClient.request('/api/auth/register', {
+      method: 'POST',
+      json: { email: 'portfolio-other@example.test', name: '??????', password: 'other-pass-123' },
+    })
+    assert.equal(otherReg.status, 200)
+    const foreignEdit = await otherClient.request(`/api/me/portfolio/works/${workId}`, {
+      method: 'PATCH',
+      json: { title: '?????' },
+    })
+    assert.equal(foreignEdit.status, 404)
+    const foreignDelete = await otherClient.request(`/api/me/portfolio/works/${workId}`, { method: 'DELETE' })
+    assert.equal(foreignDelete.status, 404)
+
+    const deleteWork = await designer.request(`/api/me/portfolio/works/${workId}`, { method: 'DELETE' })
+    assert.equal(deleteWork.status, 200)
+    assert.equal(deleteWork.data.user.portfolioWorks.length, 1)
+    const deletedImage = await fetch(`${base}/api/portfolio/${designerId}/works/${workId}/image`)
+    assert.equal(deletedImage.status, 404)
+
+    // ?????? 3D-????????? ??????? ?????????: portfolioVisible/portfolioToken ?? ????????? ??????
+    const legacyShow = await designer.request(`/api/models/${hiddenId}`, {
+      method: 'PATCH',
+      json: { portfolioVisible: true },
+    })
+    assert.equal(legacyShow.status, 200)
+    assert.equal(legacyShow.data.model.portfolioVisible, undefined)
+    const portfolioAfterLegacy = await fetch(`${base}/api/portfolio/${designerId}`).then((r) => r.json())
+    assert.equal(portfolioAfterLegacy.models, undefined)
+    assert.equal(portfolioAfterLegacy.works.length, 1)
+
+    // ?????? ?? ?????? ??-???????? ????????, ?? ????? ?????? ?? ????????? ??? ??????????
     const share = await designer.request(`/api/models/${hiddenId}/share`, { method: 'POST' })
     assert.equal(share.status, 200)
     assert.equal(share.data.shareDownloadsDisabled, true)
@@ -1158,28 +1207,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(shareDownload.status, 200)
     assert.match(shareDownload.headers.get('content-disposition') || '', /^attachment;/)
     const shareDownloadBytes = Buffer.from(await shareDownload.arrayBuffer())
-    assert.equal(
-      shareDownloadBytes.subarray(0, 80).toString('ascii').trim(),
-      `JewelCast STL | visitor:${'test-default-visitor-0001'.slice(0, 16)} | link:${share.data.token.slice(0, 8)} | allowed download`,
-    )
-
-    // Скрытие из портфолио закрывает портфолио-ссылку, возврат — открывает снова.
-    const hidden = await designer.request(`/api/models/${visibleId}`, {
-      method: 'PATCH',
-      json: { portfolioVisible: false },
-    })
-    assert.equal(hidden.status, 200)
-    const emptyPortfolio = await fetch(`${base}/api/portfolio/${designerId}`).then((r) => r.json())
-    assert.equal(emptyPortfolio.models.length, 0)
-    const closedMeta = await fetch(`${base}/api/public/${portfolioToken}`)
-    assert.equal(closedMeta.status, 404)
-    const shown = await designer.request(`/api/models/${visibleId}`, {
-      method: 'PATCH',
-      json: { portfolioVisible: true },
-    })
-    assert.equal(shown.status, 200)
-    const reopenedMeta = await fetch(`${base}/api/public/${portfolioToken}`)
-    assert.equal(reopenedMeta.status, 200)
+    assertPublicWatermark(shareDownload.headers, shareDownloadBytes, 'test-default-visitor-0001', share.data.token)
   })
 
   await t.test('admin panel: access control, analytics, moderation and audit', async () => {
@@ -1202,6 +1230,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     })
     assert.equal(victimRegister.status, 200)
     assert.equal(victimRegister.data.user.isAdmin, false)
+    await verifyEmailFor(server, victim, 'victim@example.test')
 
     // Доступ только для администратора
     assert.equal((await fetch(`${base}/api/admin/overview`)).status, 401)
@@ -1239,7 +1268,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     const ownerRow = adminsList.data.admins.find((item) => item.email === 'admin@example.test')
     assert.equal(ownerRow.isOwner, true)
     assert.equal(ownerRow.removable, false)
-    assert.equal(adminsList.data.ownerEmails.includes('admin@example.test'), true)
+    assert.equal(adminsList.data.ownerEmails, undefined)
     assert.equal((await victim.request('/api/admin/admins')).status, 403)
     assert.equal(
       (await victim.request('/api/admin/admins', { method: 'POST', json: { email: 'nobody@example.test' } })).status,
@@ -1282,8 +1311,17 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     )
     const removeVictimAdmin = await admin.request(`/api/admin/admins/${victimRegister.data.user.id}`, { method: 'DELETE' })
     assert.equal(removeVictimAdmin.status, 200)
+    assert.equal(removeVictimAdmin.data.revokedSessions >= 1, true)
+    // Снятие админ-прав также завершает сессии бывшего админа
+    assert.equal((await victim.request('/api/admin/overview')).status, 401)
+    assert.equal((await victim.request('/api/me')).data.user, null)
+    const victimRelogin = await victim.request('/api/auth/login', {
+      method: 'POST',
+      json: { email: 'victim@example.test', password: 'victim-pass-123' },
+    })
+    assert.equal(victimRelogin.status, 200)
+    assert.equal(victimRelogin.data.user.isAdmin, false)
     assert.equal((await victim.request('/api/admin/overview')).status, 403)
-    assert.equal((await victim.request('/api/me')).data.user.isAdmin, false)
     const removeVictimAgain = await admin.request(`/api/admin/admins/${victimRegister.data.user.id}`, { method: 'DELETE' })
     assert.equal(removeVictimAgain.status, 400)
     assert.equal(removeVictimAgain.data.error, 'not_admin')
@@ -1340,7 +1378,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(previewFile.headers.get('content-type'), 'application/octet-stream')
     assert.equal(previewFile.headers.get('x-jewelcast-encoding'), 'jc1')
     const previewBytes = Buffer.from(await previewFile.arrayBuffer())
-    assert.deepEqual(decodePreviewResponse(previewBytes, previewMeta.data.viewerToken), tinyBinaryStl())
+    assertPreviewGeometry(previewBytes, previewMeta.data.viewerToken, tinyBinaryStl())
     const previewComment = await admin.request(`/api/public/${previewToken}/comments`, {
       method: 'POST',
       json: { visitorId: VISITOR_A, text: 'нельзя', point: { x: 0, y: 0, z: 0 } },
@@ -1386,8 +1424,8 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     })
     assert.equal(blockedLogin.status, 403)
     assert.equal(blockedLogin.data.error, 'account_blocked')
-    const publicStillAlive = await fetch(`${base}/api/public/${victimToken}`, { headers: { 'x-visitor-id': VISITOR_A } })
-    assert.equal(publicStillAlive.status, 200)
+    const publicBlockedByOwner = await fetch(`${base}/api/public/${victimToken}`, { headers: { 'x-visitor-id': VISITOR_A } })
+    assert.equal(publicBlockedByOwner.status, 404)
 
     const unblock = await admin.request(`/api/admin/users/${victimRegister.data.user.id}/block`, {
       method: 'POST',
@@ -1395,6 +1433,8 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     })
     assert.equal(unblock.status, 200)
     assert.equal(unblock.data.user.blocked, false)
+    const publicRestored = await fetch(`${base}/api/public/${victimToken}`, { headers: { 'x-visitor-id': VISITOR_A } })
+    assert.equal(publicRestored.status, 200)
 
     const victimSecond = createClient(base)
     const relogin = await victimSecond.request('/api/auth/login', {
@@ -1703,7 +1743,7 @@ test('admin 2FA: setup, login challenge, recovery codes, disable and admin gate'
   assert.equal(badDisable.data.error, 'bad_password')
   const disable = await owner.request('/api/me/2fa/disable', {
     method: 'POST',
-    json: { password, code: generateTotp(setup.data.secret) },
+    json: { password, code: generateTotp(setup.data.secret, { offset: 1 }) },
   })
   assert.equal(disable.status, 200)
   assert.equal(disable.data.user.twoFactorEnabled, false)
@@ -1813,7 +1853,22 @@ test('email 2FA: enable by email code, login without authenticator app and disab
   const badDisable = await owner.request('/api/me/2fa/disable', { method: 'POST', json: { password: 'wrong-password' } })
   assert.equal(badDisable.status, 400)
   assert.equal(badDisable.data.error, 'bad_password')
-  const disable = await owner.request('/api/me/2fa/disable', { method: 'POST', json: { password } })
+  const disableStart = server.logs().length
+  const disableSetup = await owner.request('/api/me/2fa/email/disable/setup', { method: 'POST', json: { password } })
+  assert.equal(disableSetup.status, 200)
+  assert.equal(disableSetup.data.sent, true)
+  const disableCode = await waitForEmailCode(email, 'отключение 2FA', disableStart)
+  assert.match(disableCode, /^\d{6}$/)
+  const disableWithoutCode = await owner.request('/api/me/2fa/disable', { method: 'POST', json: { password } })
+  assert.equal(disableWithoutCode.status, 400)
+  assert.equal(disableWithoutCode.data.error, 'disable_code_required')
+  const disableBadCode = await owner.request('/api/me/2fa/disable', {
+    method: 'POST',
+    json: { password, code: '000000' },
+  })
+  assert.equal(disableBadCode.status, 400)
+  assert.equal(disableBadCode.data.error, 'bad_two_factor_code')
+  const disable = await owner.request('/api/me/2fa/disable', { method: 'POST', json: { password, code: disableCode } })
   assert.equal(disable.status, 200)
   assert.equal(disable.data.user.twoFactorEnabled, false)
   const afterDisable = await owner.request('/api/admin/overview')
@@ -1960,7 +2015,7 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   assert.equal(viewerGeometry.headers.get('x-jewelcast-encoding'), 'jc1')
   const garbledGeometry = Buffer.from(await viewerGeometry.arrayBuffer())
   assert.notDeepEqual(garbledGeometry, tinyBinaryStl())
-  assert.deepEqual(decodePreviewResponse(garbledGeometry, firstMeta.viewerToken), tinyBinaryStl())
+  assertPreviewGeometry(garbledGeometry, firstMeta.viewerToken, tinyBinaryStl())
   const defaultBlockedEvent = await fetch(`${base}/api/public/${token}/events`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
@@ -2009,10 +2064,7 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   assert.equal(allowedDownload.status, 200)
   assert.match(allowedDownload.headers.get('content-disposition') || '', /attachment/)
   const allowedBytes = Buffer.from(await allowedDownload.arrayBuffer())
-  assert.equal(
-    allowedBytes.subarray(0, 80).toString('ascii').trim(),
-    `JewelCast STL | visitor:${visitor.slice(0, 16)} | link:${token.slice(0, 8)} | allowed download`,
-  )
+  assertPublicWatermark(allowedDownload.headers, allowedBytes, visitor, token)
   assert.deepEqual(allowedBytes.subarray(80), tinyBinaryStl().subarray(80))
   const allowedEvent = await fetch(`${base}/api/public/${token}/events`, {
     method: 'POST',

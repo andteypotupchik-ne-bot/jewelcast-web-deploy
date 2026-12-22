@@ -10,6 +10,21 @@ const base = {
   'aria-hidden': true,
 }
 
+const HOST_PLATFORMS = [
+  { platform: 'instagram', name: 'Instagram', domains: ['instagram.com'] },
+  { platform: 'telegram', name: 'Telegram', domains: ['t.me', 'telegram.me'] },
+  { platform: 'whatsapp', name: 'WhatsApp', domains: ['wa.me', 'whatsapp.com'] },
+  { platform: 'vk', name: 'VK', domains: ['vk.com'] },
+  { platform: 'youtube', name: 'YouTube', domains: ['youtube.com', 'youtu.be'] },
+  { platform: 'tiktok', name: 'TikTok', domains: ['tiktok.com'] },
+  { platform: 'behance', name: 'Behance', domains: ['behance.net'] },
+  { platform: 'dribbble', name: 'Dribbble', domains: ['dribbble.com'] },
+  { platform: 'kwork', name: 'Kwork', domains: ['kwork.ru'] },
+  { platform: 'fl', name: 'FL.ru', domains: ['fl.ru'] },
+  { platform: 'freelancehunt', name: 'Freelancehunt', domains: ['freelancehunt.com'] },
+  { platform: 'etsy', name: 'Etsy', domains: ['etsy.com'] },
+]
+
 function LetterIcon({ children, className = '' }) {
   return (
     <span className={`${className} inline-flex items-center justify-center font-bold leading-none tracking-tight`} aria-hidden="true">
@@ -18,31 +33,60 @@ function LetterIcon({ children, className = '' }) {
   )
 }
 
-export function portfolioLinkMeta(url = '', label = '') {
-  const rawUrl = String(url || '').trim()
-  const rawLabel = String(label || '').trim()
-  const haystack = `${rawLabel} ${rawUrl}`.toLowerCase()
-  let host = ''
-  try {
-    host = new URL(rawUrl).hostname.replace(/^www\./i, '')
-  } catch {
-    host = ''
+// Синхронно с серверным sanitizeHttpUrl: только http(s), без пробелов и
+// управляющих символов, с ограничением длины. Возвращает безопасный href или null.
+export function safePortfolioHref(value, maxLength = 500) {
+  if (typeof value !== 'string') return null
+  const raw = value.trim()
+  if (!raw || raw.length > maxLength) return null
+  for (let index = 0; index < raw.length; index += 1) {
+    const code = raw.charCodeAt(index)
+    if (code <= 0x20 || code === 0x7f) return null
   }
-  const pick = (platform, name) => ({ platform, name, host, label: rawLabel, url: rawUrl })
-  if (haystack.includes('instagram') || haystack.includes('инстаграм') || haystack.includes('инст')) return pick('instagram', 'Instagram')
-  if (haystack.includes('telegram') || haystack.includes('телеграм') || host === 't.me') return pick('telegram', 'Telegram')
-  if (haystack.includes('whatsapp') || haystack.includes('whats app') || host === 'wa.me') return pick('whatsapp', 'WhatsApp')
-  if (host === 'vk.com' || host.endsWith('.vk.com') || haystack.includes('вконтакте')) return pick('vk', 'VK')
-  if (haystack.includes('youtube') || host === 'youtu.be') return pick('youtube', 'YouTube')
-  if (haystack.includes('tiktok') || haystack.includes('тикток')) return pick('tiktok', 'TikTok')
-  if (haystack.includes('pinterest') || haystack.includes('пинтерест')) return pick('pinterest', 'Pinterest')
-  if (haystack.includes('behance') || haystack.includes('бинэнс')) return pick('behance', 'Behance')
-  if (haystack.includes('dribbble')) return pick('dribbble', 'Dribbble')
-  if (haystack.includes('kwork')) return pick('kwork', 'Kwork')
-  if (host === 'fl.ru' || host.endsWith('.fl.ru') || rawLabel.toLowerCase() === 'fl.ru') return pick('fl', 'FL.ru')
-  if (haystack.includes('freelancehunt')) return pick('freelancehunt', 'Freelancehunt')
-  if (haystack.includes('etsy')) return pick('etsy', 'Etsy')
-  return pick('web', 'Сайт')
+  if (!/^https?:\/\//i.test(raw)) return null
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  } catch {
+    return null
+  }
+  return raw
+}
+
+export const sanitizePortfolioUrl = safePortfolioHref
+
+function hostMatches(host, domain) {
+  return host === domain || host.endsWith(`.${domain}`)
+}
+
+function isPinterestHost(host) {
+  return /(^|\.)pinterest\.[a-z]{2,}(\.[a-z]{2,})?$/.test(host)
+}
+
+function detectPlatform(host) {
+  if (!host) return { platform: 'web', name: 'Сайт' }
+  if (isPinterestHost(host)) return { platform: 'pinterest', name: 'Pinterest' }
+  for (const entry of HOST_PLATFORMS) {
+    if (entry.domains.some((domain) => hostMatches(host, domain))) {
+      return { platform: entry.platform, name: entry.name }
+    }
+  }
+  return { platform: 'web', name: 'Сайт' }
+}
+
+export function portfolioLinkMeta(url = '', label = '') {
+  const rawLabel = String(label || '').trim()
+  const href = safePortfolioHref(url)
+  let host = ''
+  if (href) {
+    try {
+      host = new URL(href).hostname.toLowerCase().replace(/^www\./, '').replace(/\.$/, '')
+    } catch {
+      host = ''
+    }
+  }
+  const { platform, name } = detectPlatform(host)
+  return { platform, name, host, label: rawLabel, url: href, href }
 }
 
 export function PortfolioLinkIcon({ url, label, className = 'w-4 h-4' }) {

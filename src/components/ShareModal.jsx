@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import Modal from './ui/Modal'
+import ConfirmDialog from './ui/ConfirmDialog'
 import { useAuth } from '../AuthContext'
 import { api } from '../api'
 import { CopyIcon, CheckIcon, LinkIcon, ChevronDownIcon } from './ui/icons'
@@ -13,6 +14,19 @@ function toLocalInput(value) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
+function describeRequestError(error, fallback) {
+  const message = typeof error?.message === 'string' ? error.message.trim() : ''
+  const status = Number(error?.status)
+  const hasServerMessage = message && message !== 'Что-то пошло не так' && message !== 'Ошибка запроса'
+  if (status === 403) return hasServerMessage ? message : 'Недостаточно прав для этого действия'
+  if (status === 429) return hasServerMessage ? message : 'Слишком много запросов. Попробуйте позже.'
+  if (status === 401) return hasServerMessage ? message : 'Сессия истекла — войдите заново'
+  if (!status && (error instanceof TypeError || /failed to fetch|networkerror|network request failed|load failed/i.test(message))) {
+    return 'Нет связи с сервером. Проверьте подключение и попробуйте ещё раз.'
+  }
+  return message || fallback
+}
+
 export default function ShareModal({
   open,
   onClose,
@@ -21,49 +35,100 @@ export default function ShareModal({
   modelName,
   shareExpiresAt,
   shareHasPassword,
-  shareDownloadsDisabled = false,
+  shareDownloadsDisabled = true,
   readOnly = false,
   onShareSettings,
   onRevoke,
 }) {
   const { user } = useAuth()
   const [copied, setCopied] = useState(false)
+  const [copyError, setCopyError] = useState('')
   const [revokeArmed, setRevokeArmed] = useState(false)
+  const [revoking, setRevoking] = useState(false)
+  const [revokeError, setRevokeError] = useState('')
   const [qr, setQr] = useState('')
   const [expiresAt, setExpiresAt] = useState('')
   const [password, setPassword] = useState('')
   const [removePassword, setRemovePassword] = useState(false)
-  const [downloadsDisabled, setDownloadsDisabled] = useState(false)
+  const [downloadsDisabled, setDownloadsDisabled] = useState(true)
   const [savingSettings, setSavingSettings] = useState(false)
   const [settingsMessage, setSettingsMessage] = useState('')
   const [settingsError, setSettingsError] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false)
+  const [minExpiresAt, setMinExpiresAt] = useState(() => toLocalInput(new Date()))
+  const aliveRef = useRef(true)
+  const sessionRef = useRef(0)
+  const initialSettingsRef = useRef({ expiresAt: '', downloadsDisabled: true })
+  const copyTimerRef = useRef(null)
+  const revokeTimerRef = useRef(null)
+  const savingRef = useRef(false)
+  const revokingRef = useRef(false)
 
   const link = useMemo(() => {
     if (!token) return ''
     return `${window.location.origin}/#/v/${token}`
   }, [token])
 
-  useEffect(() => {
-    if (!open) {
-      setCopied(false)
-      setRevokeArmed(false)
-      setPassword('')
-      setRemovePassword(false)
-      setSettingsMessage('')
-      setSettingsError('')
+  const clearCopyTimer = () => {
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
     }
+  }
+
+  const clearRevokeTimer = () => {
+    if (revokeTimerRef.current) {
+      clearTimeout(revokeTimerRef.current)
+      revokeTimerRef.current = null
+    }
+  }
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      if (revokeTimerRef.current) clearTimeout(revokeTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!open) return undefined
+    const updateMin = () => setMinExpiresAt(toLocalInput(new Date()))
+    updateMin()
+    const timer = setInterval(updateMin, 30_000)
+    return () => clearInterval(timer)
   }, [open])
 
   useEffect(() => {
-    if (!open) return
-    setExpiresAt(toLocalInput(shareExpiresAt))
+    sessionRef.current += 1
+    savingRef.current = false
+    revokingRef.current = false
+    clearCopyTimer()
+    clearRevokeTimer()
+    setCopied(false)
+    setCopyError('')
+    setRevokeArmed(false)
+    setRevoking(false)
+    setRevokeError('')
     setPassword('')
     setRemovePassword(false)
-    setDownloadsDisabled(Boolean(shareDownloadsDisabled))
     setSettingsMessage('')
     setSettingsError('')
-    setSettingsOpen(Boolean(shareExpiresAt || shareHasPassword || shareDownloadsDisabled))
+    setSavingSettings(false)
+    setCloseConfirmOpen(false)
+    if (!open) return
+    const downloadsDefault = shareDownloadsDisabled ?? true
+    const initialExpiresAt = toLocalInput(shareExpiresAt)
+    setExpiresAt(initialExpiresAt)
+    setDownloadsDisabled(Boolean(downloadsDefault))
+    initialSettingsRef.current = {
+      expiresAt: initialExpiresAt,
+      downloadsDisabled: Boolean(downloadsDefault),
+    }
+    setMinExpiresAt(toLocalInput(new Date()))
+    setSettingsOpen(Boolean(shareExpiresAt || shareHasPassword || downloadsDefault))
     // Обновляем поля только при открытии окна, чтобы не сбрасывать введённые значения
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
@@ -87,92 +152,231 @@ export default function ShareModal({
     }
   }, [open, link])
 
+  const markCopied = () => {
+    if (!aliveRef.current) return
+    setCopied(true)
+    setCopyError('')
+    clearCopyTimer()
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null
+      if (aliveRef.current) setCopied(false)
+    }, 2200)
+  }
+
   const copy = async () => {
+    if (!link) {
+      setCopyError('Ссылка ещё не создана')
+      return
+    }
     try {
+      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
       await navigator.clipboard.writeText(link)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2200)
+      markCopied()
+      return
     } catch {
-      const input = document.createElement('input')
-      input.value = link
-      document.body.appendChild(input)
-      input.select()
-      document.execCommand('copy')
-      input.remove()
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2200)
+      let input = null
+      try {
+        input = document.createElement('input')
+        input.value = link
+        input.setAttribute('readonly', '')
+        input.style.position = 'fixed'
+        input.style.top = '-1000px'
+        input.style.opacity = '0'
+        document.body.appendChild(input)
+        input.select()
+        input.setSelectionRange?.(0, link.length)
+        const ok = document.execCommand('copy')
+        if (!ok) throw new Error('copy failed')
+        markCopied()
+      } catch {
+        if (aliveRef.current) setCopyError('Не удалось скопировать ссылку — выделите её и скопируйте вручную')
+      } finally {
+        if (input) input.remove()
+      }
     }
   }
 
   const saveSettings = async () => {
-    if (!modelId) return
+    if (!modelId || savingRef.current) return
+    // Пароль не обрезаем: пробелы и регистр являются частью пароля.
+    if (password) {
+      if (password.length < 8) {
+        setSettingsMessage('')
+        setSettingsError('Минимум 8 символов')
+        return
+      }
+      if (password.length > 100) {
+        setSettingsMessage('')
+        setSettingsError('Максимум 100 символов')
+        return
+      }
+    }
+    let expiresIso = null
+    if (expiresAt) {
+      const date = new Date(expiresAt)
+      const time = date.getTime()
+      if (!Number.isFinite(time)) {
+        setSettingsMessage('')
+        setSettingsError('Некорректная дата окончания')
+        return
+      }
+      if (time <= Date.now()) {
+        setSettingsMessage('')
+        setSettingsError('Дата окончания должна быть в будущем')
+        return
+      }
+      expiresIso = date.toISOString()
+    }
+    const savedExpiresAt = expiresAt
+    const savedDownloadsDisabled = Boolean(downloadsDisabled)
+    const session = sessionRef.current
+    savingRef.current = true
     setSavingSettings(true)
     setSettingsError('')
     setSettingsMessage('')
     try {
-      let expiresIso = null
-      if (expiresAt) {
-        const date = new Date(expiresAt)
-        if (Number.isNaN(date.getTime())) throw new Error('Некорректная дата окончания')
-        expiresIso = date.toISOString()
-      }
-      const payload = { expiresAt: expiresIso, downloadsDisabled: Boolean(downloadsDisabled) }
-      if (removePassword) payload.password = null
-      else if (password.trim()) payload.password = password.trim()
+      const payload = { expiresAt: expiresIso, downloadsDisabled: savedDownloadsDisabled }
+      if (removePassword) payload.password = password || null
+      else if (password) payload.password = password
       const result = await api.updateShare(modelId, payload)
       onShareSettings?.(result)
+      if (!aliveRef.current || sessionRef.current !== session) return
       setPassword('')
       setRemovePassword(false)
+      const persistedDownloadsDisabled = typeof result?.shareDownloadsDisabled === 'boolean'
+        ? result.shareDownloadsDisabled
+        : savedDownloadsDisabled
+      if (typeof result?.shareDownloadsDisabled === 'boolean') {
+        setDownloadsDisabled(result.shareDownloadsDisabled)
+      }
+      initialSettingsRef.current = {
+        expiresAt: savedExpiresAt,
+        downloadsDisabled: persistedDownloadsDisabled,
+      }
       setSettingsMessage('Настройки ссылки сохранены')
     } catch (err) {
-      setSettingsError(err.message || 'Не удалось сохранить настройки')
+      if (aliveRef.current && sessionRef.current === session) {
+        setSettingsError(describeRequestError(err, 'Не удалось сохранить настройки'))
+      }
     } finally {
-      setSavingSettings(false)
+      if (sessionRef.current === session) {
+        savingRef.current = false
+        if (aliveRef.current) setSavingSettings(false)
+      }
     }
+  }
+
+  const handleRevoke = async () => {
+    if (revokingRef.current || !onRevoke) return
+    if (!revokeArmed) {
+      setRevokeError('')
+      setRevokeArmed(true)
+      clearRevokeTimer()
+      revokeTimerRef.current = setTimeout(() => {
+        revokeTimerRef.current = null
+        if (aliveRef.current) setRevokeArmed(false)
+      }, 5000)
+      return
+    }
+    clearRevokeTimer()
+    const session = sessionRef.current
+    revokingRef.current = true
+    setRevoking(true)
+    setRevokeArmed(false)
+    setRevokeError('')
+    try {
+      await onRevoke()
+    } catch (err) {
+      if (aliveRef.current && sessionRef.current === session) {
+        setRevokeError(describeRequestError(err, 'Не удалось отозвать ссылку'))
+      }
+    } finally {
+      if (sessionRef.current === session) {
+        revokingRef.current = false
+        if (aliveRef.current) setRevoking(false)
+      }
+    }
+  }
+
+  const initialSettings = initialSettingsRef.current
+  const dirty = Boolean(password)
+    || removePassword
+    || expiresAt !== initialSettings.expiresAt
+    || downloadsDisabled !== initialSettings.downloadsDisabled
+
+  const requestClose = () => {
+    if (typeof onClose !== 'function') return
+    if (dirty) {
+      setCloseConfirmOpen(true)
+      return
+    }
+    onClose()
+  }
+
+  const discardAndClose = () => {
+    setCloseConfirmOpen(false)
+    if (typeof onClose === 'function') onClose()
   }
 
   const shareText = encodeURIComponent(modelName ? `Модель «${modelName}» в JewelCast` : 'Модель в JewelCast')
   const encodedLink = encodeURIComponent(link)
   const hasPassword = Boolean(shareHasPassword) && !removePassword
+  const shareDisabled = !link
+  const passwordLabel = shareHasPassword
+    ? (removePassword
+      ? (password ? '(новый пароль)' : '(будет снят)')
+      : '(установлен)')
+    : '(необязательно)'
 
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title="Ссылка для клиента"
-      subtitle={modelName ? `Модель «${modelName}»` : undefined}
-      footer={
-        <div className="flex flex-col sm:flex-row gap-2">
-          <button
-            type="button"
-            onClick={copy}
-            className="w-full sm:flex-1 sm:w-auto h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition inline-flex items-center justify-center gap-2 shrink-0"
-          >
-            {copied ? <CheckIcon className="w-4 h-4" /> : <CopyIcon className="w-4 h-4" />}
-            {copied ? 'Скопировано' : 'Скопировать ссылку'}
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition"
-          >
-            Готово
-          </button>
-        </div>
-      }
-    >
+    <>
+      <Modal
+        open={open}
+        onClose={typeof onClose === 'function' ? requestClose : undefined}
+        title="Ссылка для клиента"
+        subtitle={modelName ? `Модель «${modelName}»` : undefined}
+        footer={
+          <div className="flex flex-col sm:flex-row gap-2">
+            <button
+              type="button"
+              onClick={copy}
+              disabled={!link}
+              className="w-full sm:flex-1 sm:w-auto h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2 shrink-0"
+            >
+              {copied ? <CheckIcon className="w-4 h-4" /> : <CopyIcon className="w-4 h-4" />}
+              {copied ? 'Скопировано' : 'Скопировать ссылку'}
+            </button>
+            <button
+              type="button"
+              onClick={requestClose}
+              className="h-11 px-4 rounded-lg border border-border text-silver text-sm hover:border-silver/50 transition"
+            >
+              Готово
+            </button>
+          </div>
+        }
+      >
       <div className="space-y-4">
         <div className="bg-bg border border-border rounded-lg p-1.5 pl-3 flex items-center gap-2">
           <input
             readOnly
             value={link}
+            aria-label="Ссылка для клиента"
             onFocus={(event) => event.target.select()}
             className="flex-1 min-w-0 h-11 bg-transparent text-base desktop:text-sm text-silver outline-none truncate"
           />
-          <button type="button" onClick={copy} className="w-11 h-11 rounded-lg text-muted hover:text-white hover:bg-panelLight transition-colors flex items-center justify-center shrink-0" title="Скопировать" aria-label="Скопировать ссылку">
+          <button
+            type="button"
+            onClick={copy}
+            disabled={!link}
+            className="w-11 h-11 rounded-lg text-muted hover:text-white hover:bg-panelLight transition-colors flex items-center justify-center shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+            title="Скопировать"
+            aria-label="Скопировать ссылку"
+          >
             {copied ? <CheckIcon className="w-4 h-4" /> : <CopyIcon className="w-4 h-4" />}
           </button>
         </div>
+        {copyError && <div role="alert" className="text-[11px] text-danger">{copyError}</div>}
 
         <div className="flex items-center gap-4">
           <div className="w-28 h-28 rounded-xl bg-white p-1.5 shrink-0 flex items-center justify-center">
@@ -186,20 +390,34 @@ export default function ShareModal({
             <div className="text-xs font-medium text-text">Поделиться ссылкой</div>
             <div className="flex flex-wrap gap-2">
               <a
-                href={`https://t.me/share/url?url=${encodedLink}&text=${shareText}`}
+                href={link ? `https://t.me/share/url?url=${encodedLink}&text=${shareText}` : undefined}
                 target="_blank"
                 rel="noreferrer"
-                onClick={(event) => event.stopPropagation()}
-                className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center gap-1.5"
+                aria-disabled={shareDisabled || undefined}
+                tabIndex={shareDisabled ? -1 : undefined}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  if (shareDisabled) event.preventDefault()
+                }}
+                className={`h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center gap-1.5 ${
+                  shareDisabled ? 'pointer-events-none opacity-40' : ''
+                }`}
               >
                 <LinkIcon className="w-3.5 h-3.5" /> Telegram
               </a>
               <a
-                href={`https://wa.me/?text=${encodeURIComponent(`${modelName ? `Модель «${modelName}»: ` : ''}${link}`)}`}
+                href={link ? `https://wa.me/?text=${encodeURIComponent(`${modelName ? `Модель «${modelName}»: ` : ''}${link}`)}` : undefined}
                 target="_blank"
                 rel="noreferrer"
-                onClick={(event) => event.stopPropagation()}
-                className="h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center gap-1.5"
+                aria-disabled={shareDisabled || undefined}
+                tabIndex={shareDisabled ? -1 : undefined}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  if (shareDisabled) event.preventDefault()
+                }}
+                className={`h-11 desktop:h-8 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center gap-1.5 ${
+                  shareDisabled ? 'pointer-events-none opacity-40' : ''
+                }`}
               >
                 <LinkIcon className="w-3.5 h-3.5" /> WhatsApp
               </a>
@@ -215,7 +433,7 @@ export default function ShareModal({
             <button
               type="button"
               aria-expanded={settingsOpen}
-              onClick={() => setSettingsOpen((open) => !open)}
+              onClick={() => setSettingsOpen((value) => !value)}
               className="flex min-h-11 w-full items-center justify-between gap-3 rounded-xl border border-border bg-bg/40 px-3 text-left transition-colors hover:border-silver/40"
             >
               <span className="text-xs font-medium text-silver">
@@ -232,20 +450,33 @@ export default function ShareModal({
                 <input
                   type="datetime-local"
                   value={expiresAt}
-                  onChange={(event) => { setExpiresAt(event.target.value); setSettingsMessage('') }}
+                  min={minExpiresAt}
+                  onChange={(event) => {
+                    setExpiresAt(event.target.value)
+                    setSettingsMessage('')
+                    setSettingsError('')
+                  }}
                   className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-2.5 text-base desktop:text-xs text-silver outline-none focus:border-silver/60"
                 />
+                <span className="block text-[10px] text-muted mt-1">Местное время. Пустое поле — бессрочно.</span>
               </label>
               <label className="block">
                 <span className="block text-[11px] text-muted mb-1">
-                  Пароль {hasPassword ? '(установлен)' : '(необязательно)'}
+                  Пароль {passwordLabel}
                 </span>
                 <input
                   type="password"
                   value={password}
                   disabled={hasPassword}
-                  onChange={(event) => { setPassword(event.target.value); setSettingsMessage('') }}
-                  placeholder={hasPassword ? '••••••' : 'Минимум 4 символа'}
+                  minLength={8}
+                  maxLength={100}
+                  autoComplete="new-password"
+                  onChange={(event) => {
+                    setPassword(event.target.value)
+                    setSettingsMessage('')
+                    setSettingsError('')
+                  }}
+                  placeholder={hasPassword ? '••••••' : (removePassword ? 'Оставьте пустым, чтобы снять' : 'Минимум 8 символов')}
                   className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-2.5 text-base desktop:text-xs text-silver placeholder:text-muted/50 outline-none focus:border-silver/60 disabled:opacity-50"
                 />
               </label>
@@ -254,7 +485,11 @@ export default function ShareModal({
               <input
                 type="checkbox"
                 checked={downloadsDisabled}
-                onChange={(event) => { setDownloadsDisabled(event.target.checked); setSettingsMessage('') }}
+                onChange={(event) => {
+                  setDownloadsDisabled(event.target.checked)
+                  setSettingsMessage('')
+                  setSettingsError('')
+                }}
                 className="w-6 h-6 mt-0.5 accent-silver shrink-0"
               />
               <span className="min-w-0">
@@ -277,7 +512,12 @@ export default function ShareModal({
               {hasPassword && (
                 <button
                   type="button"
-                  onClick={() => { setRemovePassword(true); setSettingsMessage('') }}
+                  onClick={() => {
+                    setRemovePassword(true)
+                    setPassword('')
+                    setSettingsMessage('')
+                    setSettingsError('')
+                  }}
                   className="h-11 desktop:h-9 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-muted hover:text-danger hover:border-danger/40 transition"
                 >
                   Снять пароль
@@ -286,7 +526,12 @@ export default function ShareModal({
               {removePassword && (
                 <button
                   type="button"
-                  onClick={() => setRemovePassword(false)}
+                  onClick={() => {
+                    setRemovePassword(false)
+                    setPassword('')
+                    setSettingsMessage('')
+                    setSettingsError('')
+                  }}
                   className="h-11 desktop:h-9 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver transition"
                 >
                   Вернуть пароль
@@ -294,9 +539,11 @@ export default function ShareModal({
               )}
             </div>
             {settingsError && <div className="text-[11px] text-danger" role="alert">{settingsError}</div>}
-            {settingsMessage && <div className="text-[11px] text-emerald-300">{settingsMessage}</div>}
+            {settingsMessage && <div role="status" className="text-[11px] text-emerald-300">{settingsMessage}</div>}
             <div className="text-[11px] text-muted leading-relaxed">
-              Если оставить поле пароля пустым, действующий пароль не изменится. Срок жизни можно снять, очистив дату.
+              {removePassword
+                ? 'Нажмите «Сохранить настройки», чтобы снять пароль. Если ввести новый пароль (минимум 8 символов), он заменит действующий.'
+                : 'Если оставить поле пароля пустым, действующий пароль не изменится. Новый пароль — минимум 8 символов, максимум 100. Срок жизни можно снять, очистив дату.'}
             </div>
               </div>
             )}
@@ -314,7 +561,7 @@ export default function ShareModal({
               ? 'Клиенту не нужна регистрация: он откроет модель в металле, сможет её покрутить и замерить, но скачивание STL и техкарты по ссылке сейчас запрещено.'
               : 'Клиенту не нужна регистрация: он откроет модель в металле, сможет её покрутить, замерить, скачать STL и техкарту.'}
           </p>
-          <p>Все просмотры и скачивания появятся в аналитике модели — вы увидите, кто и когда открывал ссылку.</p>
+          <p>В аналитике будет видно, сколько гостей открывало ссылку, когда и с каких устройств/источников (гости подписываются как „Гость 1“, „Гость 2“…).</p>
           {readOnly ? (
             <p className="text-amber-200/80">Демо-режим: ссылку можно копировать и отправлять, менять настройки и отзывать её нельзя.</p>
           ) : (
@@ -331,20 +578,35 @@ export default function ShareModal({
         </div>
 
         {onRevoke && !readOnly && (
-          <button
-            type="button"
-            onClick={() => {
-              if (revokeArmed) onRevoke()
-              else setRevokeArmed(true)
-            }}
-            className={`min-h-11 desktop:min-h-6 px-2 desktop:px-0 -mx-2 desktop:mx-0 rounded-lg text-xs desktop:text-[11px] transition-colors underline underline-offset-2 ${
-              revokeArmed ? 'text-danger' : 'text-muted hover:text-danger'
-            }`}
-          >
-            {revokeArmed ? 'Нажмите ещё раз, чтобы отозвать ссылку' : 'Отозвать ссылку — она сразу перестанет работать'}
-          </button>
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={handleRevoke}
+              disabled={revoking}
+              className={`min-h-11 desktop:min-h-6 px-2 desktop:px-0 -mx-2 desktop:mx-0 rounded-lg text-xs desktop:text-[11px] transition-colors underline underline-offset-2 disabled:opacity-50 ${
+                revokeArmed ? 'text-danger' : 'text-muted hover:text-danger'
+              }`}
+            >
+              {revoking
+                ? 'Отзываем ссылку…'
+                : revokeArmed
+                  ? 'Нажмите ещё раз, чтобы отозвать ссылку'
+                  : 'Отозвать ссылку — она сразу перестанет работать'}
+            </button>
+            {revokeError && <div role="alert" className="text-[11px] text-danger">{revokeError}</div>}
+          </div>
         )}
       </div>
-    </Modal>
+      </Modal>
+      <ConfirmDialog
+        open={closeConfirmOpen}
+        title="Несохранённые настройки"
+        message="Есть несохранённые настройки ссылки. Закрыть без сохранения?"
+        confirmLabel="Закрыть без сохранения"
+        cancelLabel="Остаться"
+        onConfirm={discardAndClose}
+        onClose={() => setCloseConfirmOpen(false)}
+      />
+    </>
   )
 }

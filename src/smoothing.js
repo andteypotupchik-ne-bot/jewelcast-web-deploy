@@ -22,7 +22,21 @@ const MIN_SHARP_BORDER_RATIO = 0.98
 
 export function applyAutoSmoothNormals(geometry, angleDeg = AUTO_SMOOTH_ANGLE_DEG) {
   const creaseAngle = THREE.MathUtils.degToRad(angleDeg)
+  // toCreasedNormals возвращает новую non-indexed геометрию для indexed-входа
+  // и тот же объект для уже non-indexed входа. Исходную geometry здесь не
+  // dispose'им: ей владеет вызывающий код (Viewport/воркер).
   const result = toCreasedNormals(geometry, creaseAngle)
+  try {
+    return applyFacetNormals(result)
+  } catch (error) {
+    // Если toCreasedNormals создал новый буфер, освобождаем его при ошибке;
+    // переданный вызывающим geometry не трогаем.
+    if (result && result !== geometry) result.dispose()
+    throw error
+  }
+}
+
+function applyFacetNormals(result) {
   const position = result.attributes?.position
   const normal = result.attributes?.normal
   if (!position || !normal) return result

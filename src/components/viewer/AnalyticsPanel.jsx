@@ -96,11 +96,31 @@ function describeReferrer(value) {
 function csvCell(value) {
   let text = String(value ?? '')
   if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`
-  return /[",\n;]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+  return /[",\n\r;]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+function csvDate(value) {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('ru-RU')
+}
+
+function safeFileName(value) {
+  const cleaned = String(value || 'model')
+    .replace(/[\\/:*?"<>|«»]/g, '')
+    .split('')
+    .filter((char) => {
+      const code = char.charCodeAt(0)
+      return code >= 32 && code !== 127
+    })
+    .join('')
+    .trim()
+  return cleaned || 'model'
 }
 
 export default function AnalyticsPanel({ counts, events = [], visitors = [], modelName = 'model' }) {
   const [filter, setFilter] = useState('all')
+  const eventList = Array.isArray(events) ? events : []
+  const visitorList = Array.isArray(visitors) ? visitors : []
   const cards = [
     { label: 'Просмотры', value: counts?.views ?? 0, icon: EyeIcon },
     { label: 'Скачивания', value: counts?.downloads ?? 0, icon: DownloadIcon },
@@ -109,21 +129,21 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
     { label: 'Гости', value: counts?.visitors ?? 0, icon: UserIcon },
   ]
 
-  const days = useMemo(() => buildDays(events), [events])
+  const days = useMemo(() => buildDays(eventList), [eventList])
   const maxDay = Math.max(1, ...days.map((day) => Math.max(day.views, day.downloads, day.comments)))
 
   const filteredEvents = useMemo(() => {
-    if (filter === 'all') return events
-    if (filter === 'download') return events.filter((e) => e.type === 'download-model' || e.type === 'download-card')
-    return events.filter((e) => e.type === filter)
-  }, [events, filter])
+    if (filter === 'all') return eventList
+    if (filter === 'download') return eventList.filter((e) => e.type === 'download-model' || e.type === 'download-card')
+    return eventList.filter((e) => e.type === filter)
+  }, [eventList, filter])
 
   const exportCsv = () => {
     const header = ['Дата', 'Тип', 'Событие', 'Гость', 'Усадка, %']
-    const rows = events.map((event) => {
+    const rows = eventList.map((event) => {
       const meta = eventMeta[event.type] || eventMeta.view
       return [
-        new Date(event.at).toLocaleString('ru-RU'),
+        csvDate(event.at),
         event.type,
         meta.label,
         event.visitorLabel || 'Дизайнер',
@@ -131,7 +151,7 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
       ].map(csvCell).join(';')
     })
     const csv = `\uFEFF${header.join(';')}\n${rows.join('\n')}`
-    const safe = String(modelName || 'model').replace(/[\\/:*?"<>|«»]/g, '').trim() || 'model'
+    const safe = safeFileName(modelName)
     downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `JewelCast_analytics_${safe}.csv`)
   }
 
@@ -142,7 +162,7 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
         <button
           type="button"
           onClick={exportCsv}
-          disabled={events.length === 0}
+          disabled={eventList.length === 0}
           className="min-h-11 desktop:min-h-0 px-2 -mx-2 rounded-lg text-xs desktop:text-[10px] text-muted hover:text-silver hover:bg-panelLight desktop:hover:bg-transparent transition-colors disabled:opacity-40 underline underline-offset-2 inline-flex items-center"
         >
           Экспорт CSV
@@ -170,7 +190,13 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
         </div>
         <div className="mt-3 flex items-end justify-between gap-1 h-24 px-1">
           {days.map((day) => (
-            <div key={day.key} className="flex-1 flex flex-col items-center gap-1.5 min-w-0" title={`${day.label}: просмотры ${day.views}, скачивания ${day.downloads}, правки ${day.comments}`}>
+            <div
+              key={day.key}
+              className="flex-1 flex flex-col items-center gap-1.5 min-w-0"
+              title={`${day.label}: просмотры ${day.views}, скачивания ${day.downloads}, правки ${day.comments}`}
+              role="img"
+              aria-label={`${day.label}: просмотры ${day.views}, скачивания ${day.downloads}, правки ${day.comments}`}
+            >
               <div className="flex items-end justify-center gap-[2px] h-[68px] w-full">
                 <div className="w-1.5 rounded-t bg-silver/80" style={{ height: `${Math.max(2, (day.views / maxDay) * 68)}px` }} />
                 <div className="w-1.5 rounded-t bg-emerald-400/80" style={{ height: `${Math.max(2, (day.downloads / maxDay) * 68)}px` }} />
@@ -184,7 +210,7 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
 
       <div className="px-4 pt-2 pb-2 flex items-center justify-between gap-2">
         <span className="text-[11px] uppercase tracking-[0.16em] text-muted">Активность</span>
-        <span className="text-[10px] text-muted">{filteredEvents.length} из {events.length}</span>
+        <span className="text-[10px] text-muted">{filteredEvents.length} из {eventList.length}</span>
       </div>
       <div className="px-3 pb-2 flex flex-wrap gap-1.5">
         {FILTERS.map((item) => (
@@ -192,6 +218,7 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
             key={item.id}
             type="button"
             onClick={() => setFilter(item.id)}
+            aria-pressed={filter === item.id}
             className={`h-11 desktop:h-6 px-3.5 desktop:px-2 rounded-full border text-xs desktop:text-[10px] font-medium transition-colors ${
               filter === item.id
                 ? 'bg-silver text-bg border-silver'
@@ -204,13 +231,24 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
       </div>
 
       <div className="px-3 pb-2 space-y-1.5">
-        {events.length === 0 && (
+        {eventList.length === 0 && (
           <div className="mt-6 text-center text-xs text-muted leading-relaxed">
             Событий пока нет.<br />Отправьте клиенту ссылку — здесь появятся просмотры и скачивания.
           </div>
         )}
-        {events.length > 0 && filteredEvents.length === 0 && (
-          <div className="mt-6 text-center text-xs text-muted">Событий этого типа пока нет.</div>
+        {eventList.length > 0 && filteredEvents.length === 0 && (
+          <div className="mt-6 text-center text-xs text-muted">
+            <div>Событий этого типа пока нет.</div>
+            {filter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setFilter('all')}
+                className="mt-3 h-11 px-4 desktop:h-8 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition"
+              >
+                Показать все
+              </button>
+            )}
+          </div>
         )}
 
         {filteredEvents.map((event) => {
@@ -240,20 +278,20 @@ export default function AnalyticsPanel({ counts, events = [], visitors = [], mod
         })}
       </div>
 
-      {visitors.length > 0 && (
+      {visitorList.length > 0 && (
         <div className="border-t border-border px-4 py-3">
           <div className="text-[10px] uppercase tracking-[0.16em] text-muted mb-2 flex items-center gap-1.5">
             <ClockIcon className="w-3 h-3" /> Гости
           </div>
           <div className="space-y-1.5 max-h-32 overflow-y-auto">
-            {visitors.map((visitor) => {
+            {visitorList.map((visitor) => {
               const device = describeAgent(visitor.userAgent)
               const source = describeReferrer(visitor.referrer)
               return (
                 <div key={visitor.id} className="text-[10px]">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-silver">{visitor.label}</span>
-                    <span className="text-muted">{formatDate(visitor.lastSeen)}</span>
+                    <span className="text-silver truncate min-w-0">{visitor.label}</span>
+                    <span className="text-muted shrink-0">{formatDate(visitor.lastSeen)}</span>
                   </div>
                   {(device || source) && (
                     <div className="text-muted/80 mt-0.5 truncate">

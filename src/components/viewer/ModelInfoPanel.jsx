@@ -3,6 +3,8 @@ import { formatBytes, formatDate } from '../../api'
 import { Badge } from '../ui/Bits'
 import { CubeIcon, RulerIcon, MessageIcon, DiamondIcon } from '../ui/icons'
 
+const DEFAULT_MATERIAL = { name: 'Серебро 925', density: 10.4, shrinkage: 4, color: '#D9DDE3' }
+
 export default function ModelInfoPanel({
   model,
   material,
@@ -16,12 +18,25 @@ export default function ModelInfoPanel({
   downloadsDisabled = false,
   showCommentsHint = true,
 }) {
-  if (!model?.stats) return null
+  if (!model) return null
   const displayStats = stats || model.stats
+  if (!displayStats) return null
   const displayMesh = meshCheck || model.meshCheck
-  const weight = calculateWeight(displayStats.volume, material?.density || 10.4)
-  const factor = shrinkFactor(material?.shrinkage || 0)
-  const stonesTable = Array.isArray(model.stonesTable) ? model.stonesTable : []
+  const activeMaterial = material || DEFAULT_MATERIAL
+  const volume = Number(displayStats.volume) || 0
+  const rawBbox = displayStats.bbox || {}
+  const bbox = {
+    x: Number(rawBbox.x) || 0,
+    y: Number(rawBbox.y) || 0,
+    z: Number(rawBbox.z) || 0,
+  }
+  const polygons = Number(displayStats.polygons) || 0
+  const weight = calculateWeight(volume, Number(activeMaterial.density) || 10.4)
+  const factor = shrinkFactor(activeMaterial.shrinkage || 0)
+  const meshKnown = Boolean(displayMesh && typeof displayMesh.isWatertight === 'boolean')
+  const meshOk = Boolean(displayMesh?.isWatertight)
+  const stonesTable = (Array.isArray(model.stonesTable) ? model.stonesTable : [])
+    .filter((row) => row && (String(row.size ?? '').trim() || String(row.count ?? '').trim()))
 
   return (
     <div className="p-4 space-y-4">
@@ -40,23 +55,23 @@ export default function ModelInfoPanel({
         </div>
         <div className="flex items-center justify-between mt-3 pt-3 border-t border-border/50 text-[11px]">
           <span className="text-muted flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full border border-white/10" style={{ backgroundColor: material?.color }} />
-            {material?.name}
+            <span className="w-2.5 h-2.5 rounded-full border border-white/10" style={{ backgroundColor: activeMaterial.color }} />
+            {activeMaterial.name}
           </span>
-          <span className="text-silver">усадка ~{Number(material?.shrinkage ?? 0).toFixed(1)}%</span>
+          <span className="text-silver">усадка ~{Number(activeMaterial.shrinkage ?? 0).toFixed(1)}%</span>
         </div>
       </div>
 
       <div>
         <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Геометрия</div>
         <div className="space-y-0.5 text-xs">
-          <Row label="Объём" value={`${displayStats.volume.toFixed(2)} мм³`} />
+          <Row label="Объём" value={`${volume.toFixed(2)} мм³`} />
           <Row
             label="Габариты"
-            value={`${displayStats.bbox.x.toFixed(1)} × ${displayStats.bbox.y.toFixed(1)} × ${displayStats.bbox.z.toFixed(1)} мм`}
+            value={`${bbox.x.toFixed(1)} × ${bbox.y.toFixed(1)} × ${bbox.z.toFixed(1)} мм`}
           />
-          <Row label="Полигоны" value={displayStats.polygons.toLocaleString('ru-RU')} />
-          <Row label="Под литьё" value={`${(displayStats.bbox.x * factor).toFixed(1)} × ${(displayStats.bbox.y * factor).toFixed(1)} × ${(displayStats.bbox.z * factor).toFixed(1)} мм`} />
+          <Row label="Полигоны" value={polygons.toLocaleString('ru-RU')} />
+          <Row label="Под литьё" value={`${(bbox.x * factor).toFixed(1)} × ${(bbox.y * factor).toFixed(1)} × ${(bbox.z * factor).toFixed(1)} мм`} />
         </div>
       </div>
 
@@ -64,9 +79,9 @@ export default function ModelInfoPanel({
         <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Целостность</div>
         <Row
           label="Сетка"
-          value={displayMesh?.isWatertight ? 'Герметична' : `${displayMesh?.openEdges || 0} дыр`}
-          color={displayMesh?.isWatertight ? 'text-white' : 'text-danger'}
-          badge={displayMesh?.isWatertight ? 'OK' : 'WARN'}
+          value={meshKnown ? (meshOk ? 'Герметична' : `${Number(displayMesh.openEdges) || 0} дыр`) : '—'}
+          color={meshKnown ? (meshOk ? 'text-white' : 'text-danger') : 'text-muted'}
+          badge={meshKnown ? (meshOk ? 'OK' : 'WARN') : undefined}
         />
       </div>
 
@@ -114,8 +129,8 @@ export default function ModelInfoPanel({
         <div className="space-y-0.5 text-xs">
           <Row label="Название" value={model.name || '—'} />
           <Row label="Имя" value={model.fileName || '—'} />
-          <Row label="Размер" value={formatBytes(model.size)} />
-          <Row label="Загружена" value={formatDate(model.createdAt)} />
+          <Row label="Размер" value={model.size ? formatBytes(model.size) : '—'} />
+          <Row label="Загружена" value={formatDate(model.createdAt) || '—'} />
           {model.ownerName && <Row label="Дизайнер" value={model.ownerName} />}
         </div>
       </div>
@@ -141,7 +156,7 @@ export default function ModelInfoPanel({
         </div>
       )}
 
-      {(onDownloadModel || onDownloadCard) && (
+      {(onDownloadModel || onDownloadCard) && !downloadsDisabled && (
         <div className="grid grid-cols-2 gap-2 pt-1">
           {onDownloadModel && (
             <button

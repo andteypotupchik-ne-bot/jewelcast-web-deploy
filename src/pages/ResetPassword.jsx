@@ -5,6 +5,15 @@ import { api } from '../api'
 import Logo from '../components/ui/Logo'
 import { Spinner } from '../components/ui/Bits'
 
+function resetErrorMessage(err) {
+  if (err?.status === 401) return 'Сессия истекла. Войдите снова.'
+  if (err?.status === 403) return err?.message || 'Недостаточно прав'
+  if (!err?.status && (err?.name === 'TypeError' || /fetch|network|load failed/i.test(err?.message || ''))) {
+    return 'Не удалось связаться с сервером. Проверьте соединение и попробуйте ещё раз.'
+  }
+  return err?.message || 'Не удалось сбросить пароль. Запросите новую ссылку.'
+}
+
 export default function ResetPassword() {
   const [params] = useSearchParams()
   const token = (params.get('token') || '').trim()
@@ -15,9 +24,11 @@ export default function ResetPassword() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [done, setDone] = useState(false)
+  const [requiresLogin, setRequiresLogin] = useState(false)
 
   const submit = async (event) => {
     event.preventDefault()
+    if (busy) return
     setError('')
     if (password.length < 8) {
       setError('Пароль должен быть не короче 8 символов')
@@ -29,11 +40,12 @@ export default function ResetPassword() {
     }
     setBusy(true)
     try {
-      await api.resetPassword({ token, password })
+      const result = await api.resetPassword({ token, password })
       await refresh()
+      setRequiresLogin(Boolean(result?.requiresLogin))
       setDone(true)
     } catch (err) {
-      setError(err.message || 'Не удалось сбросить пароль. Запросите новую ссылку.')
+      setError(resetErrorMessage(err))
     } finally {
       setBusy(false)
     }
@@ -70,16 +82,33 @@ export default function ResetPassword() {
               </div>
             ) : done ? (
               <div className="space-y-3">
-                <div className="text-xs text-emerald-300 bg-emerald-400/10 border border-emerald-400/25 rounded-lg px-3 py-2.5 leading-relaxed">
-                  Пароль изменён. Вы уже вошли в аккаунт — можно продолжить работу.
-                </div>
-                <button
-                  type="button"
-                  onClick={() => navigate('/library', { replace: true })}
-                  className="w-full h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
-                >
-                  Перейти в кабинет
-                </button>
+                {requiresLogin ? (
+                  <>
+                    <div role="status" className="text-xs text-emerald-300 bg-emerald-400/10 border border-emerald-400/25 rounded-lg px-3 py-2.5 leading-relaxed">
+                      Пароль изменён. Войдите с новым паролем — потребуется подтверждение 2FA
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => navigate('/')}
+                      className="w-full h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+                    >
+                      Ко входу
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <div role="status" className="text-xs text-emerald-300 bg-emerald-400/10 border border-emerald-400/25 rounded-lg px-3 py-2.5 leading-relaxed">
+                      Пароль изменён. Вы уже вошли в аккаунт — можно продолжить работу.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => navigate('/library', { replace: true })}
+                      className="w-full h-11 rounded-lg bg-silver text-bg text-sm font-semibold hover:opacity-90 transition"
+                    >
+                      Перейти в кабинет
+                    </button>
+                  </>
+                )}
               </div>
             ) : (
               <form onSubmit={submit} className="space-y-4">
@@ -109,7 +138,7 @@ export default function ResetPassword() {
                   />
                 </label>
                 {error && (
-                  <div className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
+                  <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
                     {error}
                   </div>
                 )}

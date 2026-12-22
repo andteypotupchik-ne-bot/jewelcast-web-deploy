@@ -1,8 +1,15 @@
 import * as THREE from 'three'
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
 export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height = 420) {
   let renderer = null
+  let roomEnvironment = null
+  let pmrem = null
+  let envTexture = null
+  let base = null
+  let geo = null
+  let material = null
   try {
     const scene = new THREE.Scene()
     const camera = new THREE.PerspectiveCamera(30, width / height, 0.1, 100)
@@ -14,11 +21,12 @@ export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height =
     renderer.toneMapping = THREE.ACESFilmicToneMapping
     renderer.toneMappingExposure = 1.2
 
-    const pmrem = new THREE.PMREMGenerator(renderer)
-    const envTexture = pmrem.fromScene(new RoomEnvironment(), 0.04).texture
+    pmrem = new THREE.PMREMGenerator(renderer)
+    roomEnvironment = new RoomEnvironment()
+    envTexture = pmrem.fromScene(roomEnvironment, 0.04).texture
     scene.environment = envTexture
 
-    const base = geometry.clone()
+    base = geometry.clone()
     base.computeBoundingBox()
     const bb = base.boundingBox
     const center = new THREE.Vector3()
@@ -30,18 +38,16 @@ export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height =
     base.scale(1.8 / maxSide, 1.8 / maxSide, 1.8 / maxSide)
     // Для маленькой миниатюры достаточно быстрого сглаживания по углу (toCreasedNormals):
     // полный расчёт фасеток камней на главном потоке заметно подвешивал загрузку больших STL.
-    const geo = toCreasedNormals(base, THREE.MathUtils.degToRad(60))
+    geo = toCreasedNormals(base, THREE.MathUtils.degToRad(60))
     geo.computeBoundingBox()
 
-    const mesh = new THREE.Mesh(
-      geo,
-      new THREE.MeshStandardMaterial({
-        color,
-        metalness: 1,
-        roughness: 0.22,
-        envMapIntensity: 1.25,
-      }),
-    )
+    material = new THREE.MeshStandardMaterial({
+      color,
+      metalness: 1,
+      roughness: 0.22,
+      envMapIntensity: 1.25,
+    })
+    const mesh = new THREE.Mesh(geo, material)
     scene.add(mesh)
 
     const key = new THREE.DirectionalLight(0xffffff, 2.2)
@@ -53,19 +59,24 @@ export function makeThumbnail(geometry, color = '#C0C5CE', width = 560, height =
 
     renderer.render(scene, camera)
     // WebP заметно легче PNG для состояния в БД; если браузер не умеет WebP, toDataURL вернёт PNG
-    const dataUrl = renderer.domElement.toDataURL('image/webp', 0.82)
-
-    geo.dispose()
-    if (base !== geo) base.dispose()
-    mesh.material.dispose()
-    envTexture.dispose()
-    pmrem.dispose()
-
-    return dataUrl
+    return renderer.domElement.toDataURL('image/webp', 0.82)
   } catch (error) {
     console.warn('Не удалось построить миниатюру:', error)
     return null
   } finally {
-    if (renderer) renderer.dispose()
+    if (geo && geo !== base) geo.dispose()
+    if (base) base.dispose()
+    if (material) material.dispose()
+    if (envTexture) envTexture.dispose()
+    if (roomEnvironment) roomEnvironment.dispose()
+    if (pmrem) pmrem.dispose()
+    if (renderer) {
+      try {
+        renderer.forceContextLoss?.()
+      } catch {
+        // Контекст мог быть уже потерян браузером
+      }
+      renderer.dispose()
+    }
   }
 }

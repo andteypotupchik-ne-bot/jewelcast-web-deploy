@@ -1,27 +1,60 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import Modal from '../ui/Modal'
 import SketchPad from './SketchPad'
 import { Spinner } from '../ui/Bits'
 import { MessageIcon } from '../ui/icons'
 
+const isFinePointer = () => (
+  typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: fine)').matches)
+)
+
 export default function CommentModal({ open, onClose, onSave, point, saving, title = 'Комментарий к модели', partName = '', hasParts = false }) {
   const [text, setText] = useState('')
   const [sketch, setSketch] = useState(null)
   const [padKey, setPadKey] = useState(0)
+  const [wasOpen, setWasOpen] = useState(open)
+  const submitLock = useRef(false)
+  const focusTimer = useRef(null)
+  const textareaRef = useRef(null)
 
-  useEffect(() => {
+  if (open !== wasOpen) {
+    setWasOpen(open)
     if (open) {
       setText('')
       setSketch(null)
       setPadKey((key) => key + 1)
     }
+  }
+
+  useEffect(() => {
+    if (open) submitLock.current = false
   }, [open])
+
+  useEffect(() => {
+    if (!open || !isFinePointer()) return
+    const field = textareaRef.current
+    if (!field) return
+    try {
+      field.focus({ preventScroll: true })
+    } catch {
+      field.focus()
+    }
+  }, [open])
+
+  useEffect(() => () => {
+    if (focusTimer.current) window.clearTimeout(focusTimer.current)
+  }, [])
 
   const canSave = Boolean(text.trim() || sketch)
 
   const submit = async () => {
-    if (!canSave) return
-    await onSave?.({ text: text.trim(), sketch, point })
+    if (!canSave || saving || submitLock.current) return
+    submitLock.current = true
+    try {
+      await onSave?.({ text: text.trim(), sketch, point })
+    } finally {
+      submitLock.current = false
+    }
   }
 
   return (
@@ -62,11 +95,14 @@ export default function CommentModal({ open, onClose, onSave, point, saving, tit
         <label className="block">
           <span className="block text-[11px] uppercase tracking-wider text-muted mb-1.5">Что поправить</span>
           <textarea
+            ref={textareaRef}
             value={text}
             onChange={(event) => setText(event.target.value)}
+            readOnly={saving}
             onFocus={(event) => {
               const field = event.currentTarget
-              window.setTimeout(() => {
+              if (focusTimer.current) window.clearTimeout(focusTimer.current)
+              focusTimer.current = window.setTimeout(() => {
                 if (document.activeElement === field) field.scrollIntoView({ block: 'center' })
               }, 280)
             }}

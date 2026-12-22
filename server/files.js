@@ -2,7 +2,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { UPLOAD_DIR } from './db.js'
 import { isPgReady, writeRemoteFile, readRemoteFile, deleteRemoteFile } from './pg.js'
-import { isS3Configured, putS3File, getS3File, deleteS3File } from './s3.js'
+import { isS3Configured, putS3File, downloadS3FileToFile, deleteS3File } from './s3.js'
+
+const localFileLoads = new Map()
 
 export function getFileStorageBackend() {
   if (isS3Configured()) return 's3'
@@ -23,9 +25,20 @@ export function localFilePath(name) {
   return resolved
 }
 
+function writeLocalAtomic(target, buffer) {
+  const temp = `${target}.${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`
+  try {
+    fs.writeFileSync(temp, buffer)
+    fs.renameSync(temp, target)
+  } catch (error) {
+    try { fs.rmSync(temp, { force: true }) } catch { /* ignore */ }
+    throw error
+  }
+}
+
 export async function saveUploadFile(name, buffer) {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true })
-  fs.writeFileSync(localFilePath(name), buffer)
+  writeLocalAtomic(localFilePath(name), buffer)
   if (isS3Configured()) {
     await putS3File(name, buffer)
     return
@@ -38,30 +51,44 @@ export async function saveUploadFile(name, buffer) {
 export async function ensureLocalFile(name) {
   const local = localFilePath(name)
   if (fs.existsSync(local)) return local
-  let buffer = null
-  if (isS3Configured()) {
-    try {
-      buffer = await getS3File(name)
-    } catch (error) {
-      console.error('Не удалось скачать файл из S3:', error.message)
-    }
-  }
-  // Фолбэк на старые файлы в Postgres — упрощает переезд с bytea на S3/R2
-  if (!buffer && isPgReady()) {
-    try {
-      buffer = await readRemoteFile(name)
-    } catch (error) {
-      console.error('Не удалось скачать файл из Postgres:', error.message)
-    }
-  }
-  if (!buffer) return null
-  try {
+  const existing = localFileLoads.get(local)
+  if (existing) return existing
+  const task = (async () => {
     fs.mkdirSync(UPLOAD_DIR, { recursive: true })
-    fs.writeFileSync(local, buffer)
-    return local
-  } catch (error) {
-    console.error('Не удалось сохранить локальный кэш файла:', error.message)
-    return null
+    const temp = `${local}.${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.download`
+    try {
+      if (isS3Configured()) {
+        try {
+          if (await downloadS3FileToFile(name, temp)) {
+            fs.renameSync(temp, local)
+            return local
+          }
+        } catch (error) {
+          console.error('Не удалось скачать файл из S3:', error.message)
+        }
+      }
+      // Фолбэк на старые файлы в Postgres — упрощает переезд с bytea на S3/R2
+      if (isPgReady()) {
+        try {
+          const buffer = await readRemoteFile(name)
+          if (buffer) {
+            writeLocalAtomic(local, buffer)
+            return local
+          }
+        } catch (error) {
+          console.error('Не удалось скачать файл из Postgres:', error.message)
+        }
+      }
+      return null
+    } finally {
+      try { fs.rmSync(temp, { force: true }) } catch { /* ignore */ }
+    }
+  })()
+  localFileLoads.set(local, task)
+  try {
+    return await task
+  } finally {
+    if (localFileLoads.get(local) === task) localFileLoads.delete(local)
   }
 }
 
