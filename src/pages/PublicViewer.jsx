@@ -30,6 +30,7 @@ const TABS = [
 
 const PUBLIC_TOUR_KEY = 'jewelcast_public_tour_v1'
 const TOUCH_HINT_KEY = 'jewelcast_public_touch_hint_v1'
+const WATERMARK_TILES = Array.from({ length: 12 }, (_, index) => index)
 const PUBLIC_TOUR_STEPS = [
   {
     target: 'client-view',
@@ -87,6 +88,7 @@ const MOBILE_PUBLIC_TOUR_STEPS = [
 
 export default function PublicViewer() {
   const { token } = useParams()
+  const copyMark = useMemo(() => `${getVisitorId().slice(0, 8)} · ${token.slice(0, 8)}`, [token])
   const setModel = useStore((s) => s.setModel)
   const clearModel = useStore((s) => s.clearModel)
   const setStonesTable = useStore((s) => s.setStonesTable)
@@ -651,7 +653,8 @@ export default function PublicViewer() {
         ? `_${activePart.name.replace(/[\\/:*?"<>|«»]/g, '').trim().replace(/\s+/g, '_')}`
         : ''
       const base = sourceName.replace(/\.stl$/i, '')
-      downloadSTL(geometry, factor, `${base}${partSuffix}${suffix}.stl`)
+      const watermark = `JewelCast STL | visitor:${getVisitorId().slice(0, 16)} | link:${token.slice(0, 8)}`
+      downloadSTL(geometry, factor, `${base}${partSuffix}${suffix}.stl`, watermark)
       await api.publicEvent(token, { type: 'download-model', shrinkPct }).catch(() => {})
       setDownload({ open: false, kind: 'model' })
       setToast('Модель скачана')
@@ -1049,6 +1052,15 @@ export default function PublicViewer() {
             fallbackTestObject={false}
             onUserInteract={handleUserInteract}
           />
+          <div className="pointer-events-none absolute inset-0 z-[6] overflow-hidden select-none" aria-hidden="true">
+            <div className="absolute inset-0 flex flex-wrap content-center justify-center gap-x-16 gap-y-14 -rotate-[24deg] scale-125 opacity-[0.06]">
+              {WATERMARK_TILES.map((index) => (
+                <span key={index} className="whitespace-nowrap text-[11px] font-semibold uppercase tracking-[0.28em] text-white">
+                  JewelCast · {copyMark}
+                </span>
+              ))}
+            </div>
+          </div>
           {!modelUrl && (
             <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none px-4">
               <div className="brand-glass flex items-center gap-2.5 rounded-2xl border border-border bg-panel/95 px-4 py-3 text-xs text-silver shadow-xl">

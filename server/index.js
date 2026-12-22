@@ -3070,6 +3070,7 @@ app.delete('/api/models/:id/comments/:commentId', requireUser, (req, res) => {
 /* ------------------------------- public -------------------------------- */
 
 app.get('/api/public/:token/stream', async (req, res) => {
+  if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (isPortfolioToken(req.params.token)) {
@@ -3109,6 +3110,66 @@ function isSameOriginBrowserRequest(req) {
   }
 }
 
+function requireBrowserContext(req, res) {
+  if (isSameOriginBrowserRequest(req)) return true
+  res.status(403).json({ error: 'browser_context_required', message: 'Откройте ссылку в браузере' })
+  return false
+}
+
+function publicStlWatermark(visitorId, accessToken) {
+  const visitor = String(visitorId || '').replace(/[^\x20-\x7E]/g, ' ').trim().slice(0, 16)
+  const link = String(accessToken || '').replace(/[^\x20-\x7E]/g, ' ').trim().slice(0, 8)
+  return `JewelCast STL | visitor:${visitor} | link:${link} | allowed download`
+}
+
+// Явно разрешённое скачивание тоже помечается водяным знаком в 80-байтном
+// заголовке бинарного STL: файл остаётся валидным, но его источник отслеживается.
+async function streamPublicStl(res, localFile, fileName, watermark) {
+  let handle = null
+  try {
+    handle = await fs.promises.open(localFile, 'r')
+    const stat = await handle.stat()
+    const probe = Buffer.alloc(84)
+    const { bytesRead } = await handle.read(probe, 0, 84, 0)
+    const triangles = bytesRead === 84 ? probe.readUInt32LE(80) : -1
+    const isBinaryStl = bytesRead === 84
+      && stat.size >= 84
+      && triangles >= 0
+      && triangles <= 2_000_000_000
+      && 84 + triangles * 50 === stat.size
+    res.setHeader('Content-Type', 'model/stl')
+    res.setHeader('Content-Disposition', contentDisposition(fileName, false))
+    res.setHeader('Cache-Control', 'no-store')
+    if (!isBinaryStl) {
+      await handle.close()
+      handle = null
+      res.sendFile(localFile)
+      return
+    }
+    const label = String(watermark || 'JewelCast STL').replace(/[^\x20-\x7E]/g, ' ').slice(0, 80)
+    const header = Buffer.alloc(84, 0x20)
+    header.write(label, 0, 'ascii')
+    probe.copy(header, 80, 80, 84)
+    res.setHeader('Content-Length', String(stat.size))
+    res.write(header)
+    const tail = handle.createReadStream({ start: 84, autoClose: true })
+    handle = null
+    res.on('close', () => tail.destroy())
+    tail.on('error', () => res.destroy())
+    tail.pipe(res)
+  } catch {
+    if (handle) {
+      try {
+        await handle.close()
+      } catch {
+        // файл уже закрыт
+      }
+    }
+    if (!res.headersSent) res.status(404).json({ error: 'file_missing', message: 'Файл модели не найден' })
+    else res.destroy()
+  }
+}
+
 function setViewCookie(res, accessToken, cookieSecret) {
   res.setHeader(
     'Set-Cookie',
@@ -3140,19 +3201,22 @@ function requireViewerSession(req, res, model, visitorId, kind = 'model') {
 }
 
 app.get('/api/public/:token', async (req, res) => {
+  if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (!checkRateLimit(`public-meta:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
-  }
-  if (!isSameOriginBrowserRequest(req)) {
-    return res.status(403).json({ error: 'browser_context_required', message: 'Откройте ссылку в браузере' })
   }
   const preview = Boolean(getPreviewToken(req.params.token))
   const portfolioView = isPortfolioToken(req.params.token)
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (!checkRateLimit(`public-meta-visitor-global:${visitorId}`, 120, 10 * 60 * 1000)
+    || !checkRateLimit(`public-meta-visitor:${model.id}:${visitorId}`, 60, 10 * 60 * 1000)
+    || !checkRateLimit(`public-meta-model:${model.id}`, 600, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
   if (preview || portfolioView) {
     const cookieSecret = crypto.randomBytes(16).toString('hex')
     const userAgent = req.headers['user-agent'] || ''
@@ -3251,12 +3315,25 @@ app.get('/api/public/:token', async (req, res) => {
 })
 
 app.get('/api/public/:token/model', async (req, res) => {
+  if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (!checkRateLimit(`public-file:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много скачиваний. Попробуйте позже.' })
   }
   const portfolioView = isPortfolioToken(req.params.token)
+  const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
+  const visitorId = sanitizeVisitorId(rawVisitor)
+  if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (!getPreviewToken(req.params.token) && !portfolioView) {
+    if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
+      return res.status(410).json({ error: 'deleted_for_visitor' })
+    }
+  }
+  if (!checkRateLimit(`public-file-visitor:${model.id}:${visitorId}`, 120, 10 * 60 * 1000)
+    || !checkRateLimit(`public-file-visitor-global:${visitorId}`, 180, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов модели. Попробуйте позже.' })
+  }
   const downloadRequested = req.query.download === '1'
   if (downloadRequested) {
     if (portfolioView || getPreviewToken(req.params.token)) {
@@ -3265,13 +3342,9 @@ app.get('/api/public/:token/model', async (req, res) => {
     if (model.shareDownloadsDisabled) {
       return res.status(403).json({ error: 'downloads_disabled', message: 'Скачивание по этой ссылке отключено дизайнером' })
     }
-  }
-  const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
-  const visitorId = sanitizeVisitorId(rawVisitor)
-  if (!getPreviewToken(req.params.token) && !portfolioView) {
-    if (rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
-    if (visitorId && Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
-      return res.status(410).json({ error: 'deleted_for_visitor' })
+    if (!checkRateLimit(`public-download:${model.id}:${visitorId}`, 60, 10 * 60 * 1000)
+      || !checkRateLimit(`public-download-visitor:${visitorId}`, 60, 10 * 60 * 1000)) {
+      return res.status(429).json({ error: 'rate_limited', message: 'Слишком много скачиваний. Попробуйте позже.' })
     }
   }
   const resolved = resolveModelFile(model, req.query.part)
@@ -3279,9 +3352,7 @@ app.get('/api/public/:token/model', async (req, res) => {
   const localFile = await ensureLocalFile(resolved.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing' })
   if (downloadRequested) {
-    res.setHeader('Content-Type', 'model/stl')
-    res.setHeader('Content-Disposition', contentDisposition(resolved.fileName, false))
-    res.sendFile(localFile)
+    await streamPublicStl(res, localFile, resolved.fileName, publicStlWatermark(visitorId, req.params.token))
     return
   }
   const viewerToken = requireViewerSession(req, res, model, visitorId)
@@ -3290,6 +3361,7 @@ app.get('/api/public/:token/model', async (req, res) => {
 })
 
 app.get('/api/public/:token/stones', async (req, res) => {
+  if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (!checkRateLimit(`public-stones:${req.ip}`, 600, 10 * 60 * 1000)) {
@@ -3300,6 +3372,7 @@ app.get('/api/public/:token/stones', async (req, res) => {
   }
   const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
   const visitorId = sanitizeVisitorId(rawVisitor)
+  if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
   const localFile = await ensureLocalFile(model.stones.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл камней не найден' })
   const viewerToken = requireViewerSession(req, res, model, visitorId, 'stones')
@@ -3308,6 +3381,7 @@ app.get('/api/public/:token/stones', async (req, res) => {
 })
 
 app.post('/api/public/:token/events', async (req, res) => {
+  if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'Предпросмотр доступен только для просмотра' })
@@ -3317,6 +3391,9 @@ app.post('/api/public/:token/events', async (req, res) => {
   }
   const visitorId = sanitizeVisitorId(req.body?.visitorId || req.headers['x-visitor-id'])
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (!checkRateLimit(`public-events-visitor:${model.id}:${visitorId}`, 180, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много событий. Попробуйте позже.' })
+  }
   if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) {
     return res.status(410).json({ error: 'deleted_for_visitor' })
   }
@@ -3367,6 +3444,7 @@ app.post('/api/public/:token/events', async (req, res) => {
 })
 
 app.post('/api/public/:token/comments', async (req, res) => {
+  if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя оставлять правки' })
@@ -3377,6 +3455,9 @@ app.post('/api/public/:token/comments', async (req, res) => {
   }
   const visitorId = sanitizeVisitorId(req.body?.visitorId)
   if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (!checkRateLimit(`public-comment-visitor:${model.id}:${visitorId}`, 40, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много правок подряд. Попробуйте позже.' })
+  }
   if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) return res.status(410).json({ error: 'deleted_for_visitor' })
   if ((model.comments || []).length >= MAX_COMMENTS_PER_MODEL) {
     return res.status(409).json({ error: 'too_many_comments', message: 'У модели слишком много правок — дизайнер должен разобрать старые' })
@@ -3425,6 +3506,7 @@ app.post('/api/public/:token/comments', async (req, res) => {
 })
 
 app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
+  if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя изменять правки' })
@@ -3448,6 +3530,7 @@ app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
 })
 
 app.post('/api/public/:token/delete', async (req, res) => {
+  if (!requireBrowserContext(req, res)) return
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
   if (getPreviewToken(req.params.token)) return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя удалять модель' })

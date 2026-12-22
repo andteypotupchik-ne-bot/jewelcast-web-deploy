@@ -88,7 +88,7 @@ export function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
 
-export function geometryToBinarySTL(geometry, scale = 1) {
+export function geometryToBinarySTL(geometry, scale = 1, header = 'JewelCast binary STL') {
   const geo = geometry.clone()
   if (scale !== 1) geo.scale(scale, scale, scale)
   const source = geo.index ? geo.toNonIndexed() : geo
@@ -97,8 +97,11 @@ export function geometryToBinarySTL(geometry, scale = 1) {
   const buffer = new ArrayBuffer(84 + triCount * 50)
   const view = new DataView(buffer)
 
-  const header = 'JewelCast binary STL'
-  for (let i = 0; i < header.length; i++) view.setUint8(i, header.charCodeAt(i))
+  // Заголовок бинарного STL (80 байт) не участвует в геометрии: используем его
+  // для водяного знака, чтобы скачанный файл можно было отследить до источника.
+  const headerText = String(header || 'JewelCast binary STL').replace(/[^\x20-\x7E]/g, ' ').slice(0, 80)
+  new Uint8Array(buffer, 0, 80).fill(0x20)
+  for (let i = 0; i < headerText.length; i++) view.setUint8(i, headerText.charCodeAt(i))
   view.setUint32(80, triCount, true)
 
   const a = new THREE.Vector3()
@@ -134,7 +137,7 @@ export function geometryToBinarySTL(geometry, scale = 1) {
   return new Blob([buffer], { type: 'model/stl' })
 }
 
-export function downloadSTL(geometry, scale, filename) {
-  const blob = geometryToBinarySTL(geometry, scale)
+export function downloadSTL(geometry, scale, filename, header) {
+  const blob = geometryToBinarySTL(geometry, scale, header)
   downloadBlob(blob, filename)
 }

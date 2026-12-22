@@ -1157,7 +1157,11 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     const shareDownload = await fetch(`${base}/api/public/${share.data.token}/model?download=1`)
     assert.equal(shareDownload.status, 200)
     assert.match(shareDownload.headers.get('content-disposition') || '', /^attachment;/)
-    await shareDownload.arrayBuffer()
+    const shareDownloadBytes = Buffer.from(await shareDownload.arrayBuffer())
+    assert.equal(
+      shareDownloadBytes.subarray(0, 80).toString('ascii').trim(),
+      `JewelCast STL | visitor:${'test-default-visitor-0001'.slice(0, 16)} | link:${share.data.token.slice(0, 8)} | allowed download`,
+    )
 
     // Скрытие из портфолио закрывает портфолио-ссылку, возврат — открывает снова.
     const hidden = await designer.request(`/api/models/${visibleId}`, {
@@ -1919,6 +1923,30 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   })
   assert.equal(defaultBlocked.status, 403)
   assert.equal((await defaultBlocked.json()).error, 'downloads_disabled')
+  const headlessDownload = await rawFetch(`${base}/api/public/${token}/model?download=1`, {
+    headers: { 'x-visitor-id': visitor },
+  })
+  assert.equal(headlessDownload.status, 403)
+  assert.equal((await headlessDownload.json()).error, 'browser_context_required')
+  const headlessEvent = await rawFetch(`${base}/api/public/${token}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
+    body: JSON.stringify({ visitorId: visitor, type: 'view' }),
+  })
+  assert.equal(headlessEvent.status, 403)
+  assert.equal((await headlessEvent.json()).error, 'browser_context_required')
+  const headlessComment = await rawFetch(`${base}/api/public/${token}/comments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },
+    body: JSON.stringify({ visitorId: visitor, point: { x: 0, y: 0, z: 0 }, text: 'test' }),
+  })
+  assert.equal(headlessComment.status, 403)
+  assert.equal((await headlessComment.json()).error, 'browser_context_required')
+  const headlessStream = await rawFetch(`${base}/api/public/${token}/stream`, {
+    headers: { 'x-visitor-id': visitor },
+  })
+  assert.equal(headlessStream.status, 403)
+  assert.equal((await headlessStream.json()).error, 'browser_context_required')
   const noViewerToken = await fetch(`${base}/api/public/${token}/model`, {
     headers: { 'x-visitor-id': visitor },
   })
@@ -1980,6 +2008,12 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   })
   assert.equal(allowedDownload.status, 200)
   assert.match(allowedDownload.headers.get('content-disposition') || '', /attachment/)
+  const allowedBytes = Buffer.from(await allowedDownload.arrayBuffer())
+  assert.equal(
+    allowedBytes.subarray(0, 80).toString('ascii').trim(),
+    `JewelCast STL | visitor:${visitor.slice(0, 16)} | link:${token.slice(0, 8)} | allowed download`,
+  )
+  assert.deepEqual(allowedBytes.subarray(80), tinyBinaryStl().subarray(80))
   const allowedEvent = await fetch(`${base}/api/public/${token}/events`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },

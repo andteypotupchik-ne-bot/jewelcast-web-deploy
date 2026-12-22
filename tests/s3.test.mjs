@@ -199,16 +199,22 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
 
   const share = await client.request(`/api/models/${modelId}/share`, { method: 'POST' })
   assert.equal(share.status, 200)
-  const publicDownloadBlocked = await fetch(`${base}/api/public/${share.data.token}/model?download=1`)
+  const publicHeaders = { 'x-visitor-id': 's3-test-visitor-0001', 'sec-fetch-site': 'same-origin' }
+  const publicDownloadBlocked = await fetch(`${base}/api/public/${share.data.token}/model?download=1`, { headers: publicHeaders })
   assert.equal(publicDownloadBlocked.status, 403)
   const allowPublicDownload = await client.request(`/api/models/${modelId}/share`, {
     method: 'PATCH',
     json: { downloadsDisabled: false },
   })
   assert.equal(allowPublicDownload.status, 200)
-  const publicDownload = await fetch(`${base}/api/public/${share.data.token}/model?download=1`)
+  const publicDownload = await fetch(`${base}/api/public/${share.data.token}/model?download=1`, { headers: publicHeaders })
   assert.equal(publicDownload.status, 200)
-  assert.deepEqual(Buffer.from(await publicDownload.arrayBuffer()), stl)
+  const publicBytes = Buffer.from(await publicDownload.arrayBuffer())
+  assert.equal(
+    publicBytes.subarray(0, 80).toString('ascii').trim(),
+    `JewelCast STL | visitor:${'s3-test-visitor-0001'.slice(0, 16)} | link:${share.data.token.slice(0, 8)} | allowed download`,
+  )
+  assert.deepEqual(publicBytes.subarray(80), stl.subarray(80))
 
   const deleted = await client.request(`/api/models/${modelId}`, { method: 'DELETE' })
   assert.equal(deleted.status, 200)
