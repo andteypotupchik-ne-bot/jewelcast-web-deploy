@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
 import { useStore } from '../store'
-import { api, getVisitorId, setLinkPassword, getVisitorHeaders } from '../api'
+import { api, setLinkPassword, getVisitorHeaders } from '../api'
 import { streamSSE } from '../sse'
+import { decodePreviewBuffer } from '../previewCodec'
 import useMediaQuery from '../useMediaQuery'
 import Viewport from '../components/Viewport'
 import Logo from '../components/ui/Logo'
@@ -60,7 +61,7 @@ const MOBILE_PUBLIC_TOUR_STEPS = [
   {
     target: 'client-view',
     title: '3D-просмотр модели',
-    text: 'Вращайте изделие одним пальцем, приближайте щипком. Вес, габариты и параметры — в кнопке «Панель».',
+    text: 'Вращайте изделие одним пальцем, приближайте щипком. Вес металла и вставок показан поверх модели, остальные параметры — в кнопке «Панель».',
   },
   {
     target: 'client-dock',
@@ -89,6 +90,7 @@ export default function PublicViewer() {
   const setModel = useStore((s) => s.setModel)
   const clearModel = useStore((s) => s.clearModel)
   const setStonesTable = useStore((s) => s.setStonesTable)
+  const setStonesUrl = useStore((s) => s.setStonesUrl)
   const clearMeasurements = useStore((s) => s.clearMeasurements)
   const setActiveTool = useStore((s) => s.setActiveTool)
   const setIsExporting = useStore((s) => s.setIsExporting)
@@ -111,6 +113,7 @@ export default function PublicViewer() {
   const [moreOpen, setMoreOpen] = useState(false)
   const [focusMode, setFocusMode] = useState(false)
   const focusHistoryRef = useRef(false)
+  const viewerTokenRef = useRef('')
   const [showGestureHint, setShowGestureHint] = useState(false)
   const [download, setDownload] = useState({ open: false, kind: 'model' })
   const [downloading, setDownloading] = useState(false)
@@ -147,9 +150,7 @@ export default function PublicViewer() {
   const downloadsDisabled = Boolean(model?.downloadsDisabled)
   const canDownload = !portfolioView && !downloadsDisabled
   const parts = model?.parts || []
-  const stonesFileUrl = model?.stones
-    ? `/api/public/${token}/stones?v=${encodeURIComponent(model.stones.createdAt || model.stones.size || '')}`
-    : null
+  const stonesVersion = model?.stones ? String(model.stones.createdAt || model.stones.size || '') : ''
   const activePart = selectedPart === 'assembly' ? null : parts.find((part) => part.id === selectedPart) || null
   const activeStats = activePart?.stats || model?.stats
   const activeMesh = activePart?.meshCheck || model?.meshCheck
@@ -178,6 +179,7 @@ export default function PublicViewer() {
         setError('')
         return
       }
+      viewerTokenRef.current = result.viewerToken || ''
       setMeta(result)
       setComments(result.model.comments || [])
       setStonesTable(result.model.stonesTable || [])
@@ -232,21 +234,48 @@ export default function PublicViewer() {
   }
 
   useEffect(() => {
-    if (!model?.fileUrl) return
+    if (!model?.fileUrl) return undefined
     let cancelled = false
     let objectUrl = null
+    let stonesObjectUrl = null
     const part = selectedPart === 'assembly' ? null : (model.parts || []).find((item) => item.id === selectedPart)
     const baseUrl = part
       ? `/api/public/${token}/model?part=${encodeURIComponent(part.id)}`
-      : model.fileUrl
+      : `/api/public/${token}/model`
+
+    const fetchPreviewBlob = async (url) => {
+      const request = () => {
+        const headers = getVisitorHeaders()
+        if (viewerTokenRef.current) headers['x-jewelcast-view'] = viewerTokenRef.current
+        return fetch(url, { credentials: 'include', headers })
+      }
+      let response = await request()
+      if (response.status === 403) {
+        // Сессия просмотра могла истечь: один раз обновляем метаданные и пробуем снова.
+        try {
+          const fresh = await api.publicMeta(token)
+          if (fresh?.viewerToken) {
+            viewerTokenRef.current = fresh.viewerToken
+            if (!fresh.deleted) {
+              setMeta(fresh)
+              setComments(fresh.model?.comments || [])
+            }
+            response = await request()
+          }
+        } catch {
+          // ниже вернём общую ошибку загрузки
+        }
+      }
+      if (!response.ok) throw new Error('Не удалось загрузить файл модели')
+      const encoding = response.headers.get('x-jewelcast-encoding') || ''
+      const raw = await response.arrayBuffer()
+      const decoded = decodePreviewBuffer(raw, viewerTokenRef.current, encoding)
+      return new Blob([decoded], { type: 'model/stl' })
+    }
+
     const loadPart = async () => {
       try {
-        const response = await fetch(baseUrl, { credentials: 'include', headers: getVisitorHeaders() })
-        if (!response.ok) {
-          if (!cancelled) setError('Не удалось загрузить файл модели')
-          return
-        }
-        const blob = await response.blob()
+        const blob = await fetchPreviewBlob(baseUrl)
         if (cancelled) return
         objectUrl = URL.createObjectURL(blob)
         setModel(
@@ -258,18 +287,29 @@ export default function PublicViewer() {
             fileName: part?.fileName || model.fileName || model.name,
             ownerName: model.ownerName || '',
             partsCount: (model.parts || []).length,
-            stonesUrl: part ? null : stonesFileUrl,
+            stonesUrl: null,
             stonesTable: model.stonesTable || [],
           },
         )
-      } catch {
-        if (!cancelled) setError('Не удалось загрузить файл модели')
+        if (!part && model.stones) {
+          try {
+            const stonesBlob = await fetchPreviewBlob(`/api/public/${token}/stones?v=${encodeURIComponent(stonesVersion)}`)
+            if (cancelled || stonesObjectUrl) return
+            stonesObjectUrl = URL.createObjectURL(stonesBlob)
+            setStonesUrl(stonesObjectUrl)
+          } catch {
+            // Слой камней необязателен — модель уже показана
+          }
+        }
+      } catch (err) {
+        if (!cancelled) setError(err?.message || 'Не удалось загрузить файл модели')
       }
     }
     loadPart()
     return () => {
       cancelled = true
       if (objectUrl) URL.revokeObjectURL(objectUrl)
+      if (stonesObjectUrl) URL.revokeObjectURL(stonesObjectUrl)
       clearModel()
       clearMeasurements()
       setActiveTool('select')
@@ -277,7 +317,7 @@ export default function PublicViewer() {
       setClippingEnabled(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model?.fileUrl, selectedPart, token, password, stonesFileUrl])
+  }, [model?.fileUrl, stonesVersion, selectedPart, token, password])
 
   useEffect(() => {
     if (state !== 'ready' || !model?.fileUrl || readOnlyView) return
@@ -566,10 +606,7 @@ export default function PublicViewer() {
       if (selectedPart !== 'assembly') params.set('part', selectedPart)
       const response = await fetch(`/api/public/${token}/model?${params.toString()}`, {
         credentials: 'include',
-        headers: {
-          'x-visitor-id': getVisitorId(),
-          ...(password ? { 'x-link-password': password } : {}),
-        },
+        headers: getVisitorHeaders(),
       })
       if (!response.ok) {
         let message = 'Не удалось скачать модель'
@@ -1003,7 +1040,7 @@ export default function PublicViewer() {
             onChange={(partId) => { setSelectedPart(partId); setSelectedComment(null) }}
           />
           {!focusMode && (
-            <div className="absolute top-3 left-3 z-10 pointer-events-none max-w-[calc(100%-24px)]">
+            <div className="absolute top-3 left-3 z-10 pointer-events-none max-w-[calc(100%-178px)]">
               {portfolioView ? (
                 <Link
                   to={model.ownerId ? `/p/${model.ownerId}` : '/'}

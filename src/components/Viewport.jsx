@@ -6,7 +6,7 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import * as THREE from 'three'
 import { applyAutoSmoothNormals } from '../smoothing'
 import { useStore } from '../store'
-import { analyzeGeometry, checkMesh } from '../utils'
+import { analyzeGeometry, checkMesh, calculateWeight } from '../utils'
 import ExportDrawing from './ExportDrawing'
 
 const smoothedCache = new Map()
@@ -244,6 +244,40 @@ function StudioEnvironment() {
   return null
 }
 
+const DIAMOND_DENSITY = 3.52
+
+function WeightBadge() {
+  const modelStats = useStore((s) => s.modelStats)
+  const activeMaterialId = useStore((s) => s.activeMaterialId)
+  const materials = useStore((s) => s.materials)
+  const stonesVolume = useStore((s) => s.stonesVolume)
+  const material = materials.find((item) => item.id === activeMaterialId) || materials[0]
+  const metalWeight = modelStats ? calculateWeight(Number(modelStats.volume) || 0, Number(material?.density) || 10.4) : null
+  const stonesWeight = Number.isFinite(stonesVolume) && stonesVolume > 0
+    ? calculateWeight(stonesVolume, DIAMOND_DENSITY)
+    : null
+
+  return (
+    <div
+      className="brand-glass pointer-events-none absolute top-3 right-3 z-10 rounded-xl border border-border bg-panel/95 px-2.5 py-1.5 shadow-xl"
+      title="Вес металла по выбранному сплаву. Вес вставок — оценка по объёму STL камней при плотности алмаза 3,52 г/см³."
+    >
+      <div className="flex items-center justify-between gap-3 leading-tight">
+        <span className="text-[10px] uppercase tracking-wider text-muted">Металл</span>
+        <span className="text-xs font-semibold text-white tabular-nums whitespace-nowrap">
+          {metalWeight != null ? `${metalWeight.toFixed(2)} г` : '—'}
+        </span>
+      </div>
+      <div className="mt-0.5 flex items-center justify-between gap-3 leading-tight">
+        <span className="text-[10px] uppercase tracking-wider text-muted">Вставки</span>
+        <span className="text-xs font-medium text-silver tabular-nums whitespace-nowrap">
+          {stonesWeight != null ? `≈ ${stonesWeight.toFixed(2)} г` : '—'}
+        </span>
+      </div>
+    </div>
+  )
+}
+
 function RenderSettings({ coarse }) {
   const gl = useThree((s) => s.gl)
   useEffect(() => {
@@ -338,23 +372,7 @@ function Viewport({
         </div>
       )}
 
-      <div className="absolute top-4 right-[10px] z-10 hidden desktop:block">
-        <button
-          onClick={() => useStore.getState().resetCamera()}
-          title="Сбросить камеру"
-          className="w-10 h-10 flex items-center justify-center hover:scale-110 transition-transform cursor-pointer"
-        >
-          <img
-            src="/icon-home.png"
-            alt="Home"
-            className="w-7 h-7 opacity-70 hover:opacity-100 transition-opacity"
-            onError={(e) => {
-              e.target.style.display = 'none'
-              e.target.parentElement.innerHTML += '<span class="text-silver text-xl">🏠</span>'
-            }}
-          />
-        </button>
-      </div>
+      {modelStats && <WeightBadge />}
 
       <Canvas
         camera={{ position: [50, 40, 50], fov: 45 }}
@@ -724,6 +742,20 @@ function StonesModel({ url, center, viewMode, clippingEnabled, clipPlane }) {
 
   useEffect(() => () => geometry?.dispose?.(), [geometry])
   useEffect(() => () => edges?.dispose?.(), [edges])
+
+  const setStonesVolume = useStore((s) => s.setStonesVolume)
+  useEffect(() => {
+    if (!geometry) {
+      setStonesVolume(null)
+      return undefined
+    }
+    try {
+      setStonesVolume(analyzeGeometry(geometry).volume)
+    } catch {
+      setStonesVolume(null)
+    }
+    return () => setStonesVolume(null)
+  }, [geometry, setStonesVolume])
 
   if (!geometry) return null
   const clipProps = clippingEnabled ? { clippingPlanes: [clipPlane], clipShadows: true } : {}

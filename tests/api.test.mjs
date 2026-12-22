@@ -7,7 +7,12 @@ import path from 'node:path'
 import net from 'node:net'
 import crypto from 'node:crypto'
 import { generateTotp } from '../server/twofactor.js'
+import { decodePreviewBuffer } from '../src/previewCodec.js'
 import { fileURLToPath } from 'node:url'
+
+function decodePreviewResponse(bytes, viewerToken) {
+  return Buffer.from(decodePreviewBuffer(new Uint8Array(bytes), viewerToken, 'jc1'))
+}
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -675,10 +680,23 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
       { size: '2.0 мм', count: '2' },
     ])
     assert.equal(metaBody.model.stats.volume, 1)
-    const publicStones = await fetch(`${base}/api/public/${shareToken}/stones`)
+    assert.match(metaBody.viewerToken, /^[a-f0-9]{48}$/)
+    const noViewerToken = await fetch(`${base}/api/public/${shareToken}/model`, { headers: { 'x-visitor-id': VISITOR_A } })
+    assert.equal(noViewerToken.status, 403)
+    assert.equal((await noViewerToken.json()).error, 'viewer_session_required')
+    const foreignViewerToken = await fetch(`${base}/api/public/${shareToken}/model`, {
+      headers: { 'x-visitor-id': VISITOR_B, 'x-jewelcast-view': metaBody.viewerToken },
+    })
+    assert.equal(foreignViewerToken.status, 403)
+    const publicStones = await fetch(`${base}/api/public/${shareToken}/stones`, {
+      headers: { 'x-visitor-id': VISITOR_A, 'x-jewelcast-view': metaBody.viewerToken },
+    })
     assert.equal(publicStones.status, 200)
-    assert.equal(publicStones.headers.get('content-type'), 'model/stl')
-    assert.deepEqual(Buffer.from(await publicStones.arrayBuffer()), stonesB)
+    assert.equal(publicStones.headers.get('content-type'), 'application/octet-stream')
+    assert.equal(publicStones.headers.get('x-jewelcast-encoding'), 'jc1')
+    const rawStones = Buffer.from(await publicStones.arrayBuffer())
+    assert.notDeepEqual(rawStones, stonesB)
+    assert.deepEqual(decodePreviewResponse(rawStones, metaBody.viewerToken), stonesB)
     const mainModelFile = await fetch(`${base}/api/models/${modelId}/model`, { headers: { Cookie: owner.cookie } })
     assert.equal(mainModelFile.status, 200)
     assert.deepEqual(Buffer.from(await mainModelFile.arrayBuffer()), mainBytes)
@@ -1021,16 +1039,24 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(meta.adminPreview, undefined)
     assert.deepEqual(meta.model.comments, [])
     assert.equal(meta.visitor, null)
+    assert.match(meta.viewerToken, /^[a-f0-9]{48}$/)
 
     const directDownload = await fetch(`${base}/api/public/${portfolioToken}/model?download=1`)
     assert.equal(directDownload.status, 403)
     assert.equal((await directDownload.json()).error, 'download_disabled')
-    const renderFile = await fetch(`${base}/api/public/${portfolioToken}/model`)
+    const noViewerToken = await fetch(`${base}/api/public/${portfolioToken}/model`)
+    assert.equal(noViewerToken.status, 403)
+    const renderFile = await fetch(`${base}/api/public/${portfolioToken}/model`, {
+      headers: { 'x-jewelcast-view': meta.viewerToken },
+    })
     assert.equal(renderFile.status, 200)
-    assert.equal(renderFile.headers.get('content-type'), 'model/stl')
+    assert.equal(renderFile.headers.get('content-type'), 'application/octet-stream')
+    assert.equal(renderFile.headers.get('x-jewelcast-encoding'), 'jc1')
     assert.equal(renderFile.headers.get('content-disposition'), null)
-    assert.equal(renderFile.headers.get('cache-control'), 'private, no-store')
-    await renderFile.arrayBuffer()
+    assert.equal(renderFile.headers.get('cache-control'), 'no-store')
+    const renderBytes = Buffer.from(await renderFile.arrayBuffer())
+    assert.notDeepEqual(renderBytes, tinyBinaryStl())
+    assert.deepEqual(decodePreviewResponse(renderBytes, meta.viewerToken), tinyBinaryStl())
 
     const portfolioEvent = await fetch(`${base}/api/public/${portfolioToken}/events`, {
       method: 'POST',
@@ -1237,9 +1263,18 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     assert.equal(previewMeta.status, 200)
     assert.equal(previewMeta.data.adminPreview, true)
     assert.equal(previewMeta.data.model.name, 'Модель для модерации')
-    const previewFile = await fetch(`${base}/api/public/${previewToken}/model`, { headers: { cookie: admin.cookie } })
+    assert.match(previewMeta.data.viewerToken, /^[a-f0-9]{48}$/)
+    const previewDownload = await fetch(`${base}/api/public/${previewToken}/model?download=1`, { headers: { cookie: admin.cookie } })
+    assert.equal(previewDownload.status, 403)
+    assert.equal((await fetch(`${base}/api/public/${previewToken}/model`, { headers: { cookie: admin.cookie } })).status, 403)
+    const previewFile = await fetch(`${base}/api/public/${previewToken}/model`, {
+      headers: { cookie: admin.cookie, 'x-jewelcast-view': previewMeta.data.viewerToken },
+    })
     assert.equal(previewFile.status, 200)
-    assert.equal(previewFile.headers.get('content-type'), 'model/stl')
+    assert.equal(previewFile.headers.get('content-type'), 'application/octet-stream')
+    assert.equal(previewFile.headers.get('x-jewelcast-encoding'), 'jc1')
+    const previewBytes = Buffer.from(await previewFile.arrayBuffer())
+    assert.deepEqual(decodePreviewResponse(previewBytes, previewMeta.data.viewerToken), tinyBinaryStl())
     const previewComment = await admin.request(`/api/public/${previewToken}/comments`, {
       method: 'POST',
       json: { visitorId: VISITOR_A, text: 'нельзя', point: { x: 0, y: 0, z: 0 } },
@@ -1814,16 +1849,28 @@ test('share link download prohibition: settings, public meta, 403 on download/ev
   const publicMeta = (headers = {}) => fetch(`${base}/api/public/${token}`, { headers: { 'x-visitor-id': visitor, ...headers } })
 
   // Новая ссылка сразу запрещает скачивание и события скачивания
-  assert.equal((await publicMeta().then((r) => r.json())).model.downloadsDisabled, true)
+  const firstMeta = await publicMeta().then((r) => r.json())
+  assert.equal(firstMeta.model.downloadsDisabled, true)
+  assert.match(firstMeta.viewerToken, /^[a-f0-9]{48}$/)
   const defaultBlocked = await fetch(`${base}/api/public/${token}/model?download=1`, {
     headers: { 'x-visitor-id': visitor },
   })
   assert.equal(defaultBlocked.status, 403)
   assert.equal((await defaultBlocked.json()).error, 'downloads_disabled')
-  const viewerGeometry = await fetch(`${base}/api/public/${token}/model`, {
+  const noViewerToken = await fetch(`${base}/api/public/${token}/model`, {
     headers: { 'x-visitor-id': visitor },
   })
+  assert.equal(noViewerToken.status, 403)
+  assert.equal((await noViewerToken.json()).error, 'viewer_session_required')
+  const viewerGeometry = await fetch(`${base}/api/public/${token}/model`, {
+    headers: { 'x-visitor-id': visitor, 'x-jewelcast-view': firstMeta.viewerToken },
+  })
   assert.equal(viewerGeometry.status, 200, '3D viewer still needs geometry without download=1')
+  assert.equal(viewerGeometry.headers.get('content-type'), 'application/octet-stream')
+  assert.equal(viewerGeometry.headers.get('x-jewelcast-encoding'), 'jc1')
+  const garbledGeometry = Buffer.from(await viewerGeometry.arrayBuffer())
+  assert.notDeepEqual(garbledGeometry, tinyBinaryStl())
+  assert.deepEqual(decodePreviewResponse(garbledGeometry, firstMeta.viewerToken), tinyBinaryStl())
   const defaultBlockedEvent = await fetch(`${base}/api/public/${token}/events`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-visitor-id': visitor },

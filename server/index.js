@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { db, save, saveSoon, publicUser, hydrateFromPostgres, flushRemoteSave, isAdminUser, isDemoUser, sanitizePortfolioLinks } from './db.js'
 import { initPostgres, isPgReady, pgConfigured, closePool, pingPostgres } from './pg.js'
 import { createAdminRouter } from './admin.js'
+import { createViewerSession, verifyViewerSession, createPreviewMaskStream } from './viewer.js'
 import { getPreviewToken } from './preview.js'
 import { saveUploadFile, ensureLocalFile, deleteUploadFile, getFileStorageBackend } from './files.js'
 import { sanitizeVisitorId, sanitizeImageDataUrl, sanitizeHttpUrl, safeThumbnail, sanitizeStonesTable, decodeBase64Strict, looksLikeStl, looksLikeStlPrefix } from './validation.js'
@@ -3079,6 +3080,34 @@ app.get('/api/public/:token/stream', async (req, res) => {
   }
 })
 
+function streamProtectedPreview(res, localFile, viewerToken) {
+  res.setHeader('Content-Type', 'application/octet-stream')
+  res.setHeader('X-JewelCast-Encoding', 'jc1')
+  res.setHeader('Cache-Control', 'no-store')
+  const source = fs.createReadStream(localFile)
+  const mask = createPreviewMaskStream(viewerToken)
+  source.on('error', () => {
+    if (!res.headersSent) res.status(404).end()
+    else res.destroy()
+  })
+  mask.on('error', () => res.destroy())
+  source.pipe(mask).pipe(res)
+}
+
+function requireViewerSession(req, res, model, visitorId) {
+  const viewerToken = String(req.headers['x-jewelcast-view'] || '')
+  const ok = verifyViewerSession(viewerToken, {
+    modelId: model.id,
+    accessToken: req.params.token,
+    visitorId: visitorId || '',
+  })
+  if (!ok) {
+    res.status(403).json({ error: 'viewer_session_required', message: 'Обновите страницу, чтобы продолжить просмотр' })
+    return null
+  }
+  return viewerToken
+}
+
 app.get('/api/public/:token', async (req, res) => {
   const model = findModelByToken(req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
@@ -3091,8 +3120,10 @@ app.get('/api/public/:token', async (req, res) => {
   const visitorId = sanitizeVisitorId(rawVisitor)
   if (!preview && !portfolioView && rawVisitor && !visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
   if (preview || portfolioView) {
+    const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '' })
     return res.json({
       deleted: false,
+      viewerToken,
       adminPreview: preview || undefined,
       portfolioView: portfolioView || undefined,
       model: {
@@ -3139,8 +3170,10 @@ app.get('/api/public/:token', async (req, res) => {
     }
     saveSoon()
   }
+  const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId: visitorId || '' })
   res.json({
     deleted: false,
+    viewerToken,
     demoLink: model.shareToken === 'demo-link',
     model: {
       name: model.name,
@@ -3180,9 +3213,10 @@ app.get('/api/public/:token/model', async (req, res) => {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много скачиваний. Попробуйте позже.' })
   }
   const portfolioView = isPortfolioToken(req.params.token)
-  if (req.query.download === '1') {
-    if (portfolioView) {
-      return res.status(403).json({ error: 'download_disabled', message: 'Скачивание моделей из портфолио отключено' })
+  const downloadRequested = req.query.download === '1'
+  if (downloadRequested) {
+    if (portfolioView || getPreviewToken(req.params.token)) {
+      return res.status(403).json({ error: 'download_disabled', message: 'Скачивание моделей из портфолио и предпросмотра отключено' })
     }
     if (model.shareDownloadsDisabled) {
       return res.status(403).json({ error: 'downloads_disabled', message: 'Скачивание по этой ссылке отключено дизайнером' })
@@ -3200,13 +3234,15 @@ app.get('/api/public/:token/model', async (req, res) => {
   if (!resolved) return res.status(404).json({ error: 'part_not_found' })
   const localFile = await ensureLocalFile(resolved.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing' })
-  res.setHeader('Content-Type', 'model/stl')
-  if (portfolioView) {
-    res.setHeader('Cache-Control', 'private, no-store')
-  } else if (req.query.download === '1') {
+  if (downloadRequested) {
+    res.setHeader('Content-Type', 'model/stl')
     res.setHeader('Content-Disposition', contentDisposition(resolved.fileName, false))
+    res.sendFile(localFile)
+    return
   }
-  res.sendFile(localFile)
+  const viewerToken = requireViewerSession(req, res, model, visitorId)
+  if (!viewerToken) return
+  streamProtectedPreview(res, localFile, viewerToken)
 })
 
 app.get('/api/public/:token/stones', async (req, res) => {
@@ -3218,10 +3254,13 @@ app.get('/api/public/:token/stones', async (req, res) => {
   if (!model.stones?.storedName) {
     return res.status(404).json({ error: 'stones_not_found', message: 'Камни не загружены' })
   }
+  const rawVisitor = req.headers['x-visitor-id'] || req.query.vid || ''
+  const visitorId = sanitizeVisitorId(rawVisitor)
+  const viewerToken = requireViewerSession(req, res, model, visitorId)
+  if (!viewerToken) return
   const localFile = await ensureLocalFile(model.stones.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл камней не найден' })
-  res.setHeader('Content-Type', 'model/stl')
-  res.sendFile(localFile)
+  streamProtectedPreview(res, localFile, viewerToken)
 })
 
 app.post('/api/public/:token/events', async (req, res) => {
