@@ -1419,7 +1419,12 @@ export function createAdminRouter({
     model.deletedAt = new Date().toISOString()
     model.shareRevokedAt = model.shareRevokedAt || model.deletedAt
     model.updatedAt = model.deletedAt
-    const storedFiles = [model.storedName, ...(model.parts || []).map((part) => part.storedName), model.stones?.storedName].filter(Boolean)
+    const storedFiles = [
+      model.storedName,
+      ...(model.parts || []).map((part) => part.storedName),
+      model.stones?.storedName,
+      ...(model.viewFrames?.files || []).map((item) => item?.storedName),
+    ].filter(Boolean)
     closeModelStreams(model.id)
     closeOwnerModelStreams(model.id)
     addAudit(req, 'model.delete', { type: 'model', id: model.id, label: model.name }, {

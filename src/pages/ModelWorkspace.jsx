@@ -448,6 +448,9 @@ export default function ModelWorkspace() {
         } else if (ev.type === 'no-edits') {
           setToast(`${who}: всё готово — ссылка закрыта`)
           notify(`${who}: всё готово — ссылка закрыта («${modelName}»)`, eventId, ev.at, ev.type)
+        } else if (ev.type === 'request-3d') {
+          setToast(`${who} просит включить 3D-правки — откройте настройки ссылки`)
+          notify(`${who} просит включить 3D-правки в «${modelName}»`, eventId, ev.at, ev.type)
         }
       } else if (payload.kind === 'comment-added' && payload.authorType === 'client') {
         setToast('Клиент оставил новую правку')
@@ -1342,6 +1345,19 @@ export default function ModelWorkspace() {
         </div>
       </header>
 
+      {model?.shareStrictMode && model?.strictModeRequestedAt && !demoReadOnly && (
+        <div role="status" className="shrink-0 border-b border-amber-400/30 bg-amber-400/10 px-3 py-2 flex flex-wrap items-center justify-center gap-2 text-center text-[11px] leading-snug text-amber-100">
+          <span>Клиент запросил 3D-правки — снимите строгий режим, чтобы вернуть интерактивный 3D и правки по ссылке.</span>
+          <button
+            type="button"
+            onClick={openShare}
+            className="min-h-11 desktop:min-h-7 px-3 rounded-lg border border-amber-400/40 text-amber-100 hover:bg-amber-400/10 transition"
+          >
+            Настройки ссылки
+          </button>
+        </div>
+      )}
+
       <main id="main-content" className="flex-1 flex min-h-0 relative">
         <div className="flex-1 flex flex-col min-w-0 relative">
           <Viewport
@@ -1535,27 +1551,49 @@ export default function ModelWorkspace() {
         shareExpiresAt={model.shareExpiresAt}
         shareHasPassword={model.shareHasPassword}
         shareDownloadsDisabled={model.shareDownloadsDisabled}
+        shareStrictMode={model.shareStrictMode}
+        viewFrames={model.viewFrames}
+        strictModeRequestedAt={model.strictModeRequestedAt}
         shareFinishedAt={model.shareFinishedAt}
         shareRevokedAt={model.shareRevokedAt}
         shareAlive={shareAlive}
         counts={model.counts}
         lastClientAt={lastClientActivity(model)}
         onShareSettings={(settings) => {
-          setData((prev) => prev?.model ? {
-            ...prev,
-            model: {
-              ...prev.model,
-              shareExpiresAt: settings.shareExpiresAt ?? null,
-              shareHasPassword: Boolean(settings.shareHasPassword),
-              shareDownloadsDisabled: Boolean(settings.shareDownloadsDisabled),
-              shareAlive: Boolean(
-                prev.model.shareToken
-                && !prev.model.shareRevokedAt
-                && !prev.model.shareFinishedAt
-                && !(settings.shareExpiresAt && new Date(settings.shareExpiresAt).getTime() < Date.now()),
-              ),
-            },
-          } : prev)
+          setData((prev) => {
+            if (!prev?.model) return prev
+            const has = (key) => Object.prototype.hasOwnProperty.call(settings || {}, key)
+            const nextExpiresAt = has('shareExpiresAt') ? (settings.shareExpiresAt ?? null) : (prev.model.shareExpiresAt || null)
+            const expiresMs = nextExpiresAt ? new Date(nextExpiresAt).getTime() : 0
+            return {
+              ...prev,
+              model: {
+                ...prev.model,
+                shareExpiresAt: nextExpiresAt,
+                shareHasPassword: has('shareHasPassword')
+                  ? Boolean(settings.shareHasPassword)
+                  : prev.model.shareHasPassword,
+                shareDownloadsDisabled: has('shareDownloadsDisabled')
+                  ? Boolean(settings.shareDownloadsDisabled)
+                  : prev.model.shareDownloadsDisabled,
+                shareStrictMode: has('shareStrictMode')
+                  ? Boolean(settings.shareStrictMode)
+                  : Boolean(prev.model.shareStrictMode),
+                strictModeRequestedAt: has('strictModeRequestedAt')
+                  ? (settings.strictModeRequestedAt || null)
+                  : (prev.model.strictModeRequestedAt || null),
+                viewFrames: has('viewFrames')
+                  ? (settings.viewFrames || null)
+                  : (prev.model.viewFrames || null),
+                shareAlive: Boolean(
+                  prev.model.shareToken
+                  && !prev.model.shareRevokedAt
+                  && !prev.model.shareFinishedAt
+                  && !(Number.isFinite(expiresMs) && expiresMs > 0 && expiresMs < Date.now()),
+                ),
+              },
+            }
+          })
         }}
         onRevoke={demoReadOnly ? undefined : async () => {
           try {

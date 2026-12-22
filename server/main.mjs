@@ -352,6 +352,7 @@ const uploadLocks = new Set()
 const stonesLocks = new Set()
 const activeLargeUploads = new Set()
 const portfolioUploadLocks = new Set()
+const viewFramesLocks = new Set()
 const twoFactorChallenges = new Map()
 const pendingRegistrations = new Map()
 const DUMMY_PASSWORD_SALT = '00000000000000000000000000000000'
@@ -1441,6 +1442,9 @@ function publicModel(model, user) {
     shareExpiresAt: model.shareExpiresAt || null,
     shareHasPassword: Boolean(model.sharePasswordHash),
     shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
+    shareStrictMode: Boolean(model.shareStrictMode),
+    strictModeRequestedAt: model.strictModeRequestedAt || null,
+    viewFrames: modelViewFramesSummary(model),
     shareAlive: isLinkAlive(model),
     commentsCount: (model.comments || []).filter((comment) => !comment.hidden).length,
     counts: modelCounts(model),
@@ -1595,11 +1599,30 @@ function modelReferencesDirectKey(key) {
   ))
 }
 
+function modelViewFramesSummary(model) {
+  const frames = model?.viewFrames
+  const files = Array.isArray(frames?.files) ? frames.files.filter((item) => item?.storedName) : []
+  if (!files.length) return null
+  return {
+    count: files.length,
+    width: Number(frames.width) || 480,
+    height: Number(frames.height) || 360,
+    updatedAt: frames.updatedAt || null,
+  }
+}
+
+function modelViewFrameFiles(model) {
+  return (Array.isArray(model?.viewFrames?.files) ? model.viewFrames.files : [])
+    .map((item) => item?.storedName)
+    .filter(Boolean)
+}
+
 function modelStoredFiles(model) {
   return [
     model?.storedName,
     ...(model?.parts || []).map((part) => part.storedName),
     model?.stones?.storedName,
+    ...modelViewFrameFiles(model),
   ].filter(Boolean)
 }
 
@@ -1609,14 +1632,16 @@ function userStorageUsage(userId) {
   let models = 0
   let parts = 0
   let stones = 0
+  let frames = 0
   for (const model of active) {
     models += Number(model.size) || 0
     parts += (model.parts || []).reduce((sum, part) => sum + (Number(part.size) || 0), 0)
     stones += Number(model.stones?.size) || 0
+    frames += (model.viewFrames?.files || []).reduce((sum, item) => sum + (Number(item?.size) || 0), 0)
   }
   const portfolio = (user?.portfolioWorks || []).reduce((sum, work) => sum + (Number(work?.size) || 0), 0)
-  const breakdown = { models, parts, stones, portfolio }
-  return { activeCount: active.length, usedBytes: models + parts + stones + portfolio, breakdown }
+  const breakdown = { models, parts, stones, frames, portfolio }
+  return { activeCount: active.length, usedBytes: models + parts + stones + frames + portfolio, breakdown }
 }
 
 function isValidDirectKey(userId, key) {
@@ -1717,6 +1742,7 @@ function modelStorageBytes(model) {
   return (Number(model?.size) || 0)
     + (model?.parts || []).reduce((sum, part) => sum + (Number(part.size) || 0), 0)
     + (Number(model?.stones?.size) || 0)
+    + (model?.viewFrames?.files || []).reduce((sum, item) => sum + (Number(item?.size) || 0), 0)
 }
 
 function modelCounts(model) {
@@ -4007,6 +4033,9 @@ async function createModel(req, res) {
       sharePasswordSalt: null,
       sharePasswordHash: null,
       shareDownloadsDisabled: true,
+      shareStrictMode: false,
+      strictModeRequestedAt: null,
+      viewFrames: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       comments: [],
@@ -4283,6 +4312,9 @@ app.post('/api/models/:id/duplicate', requireUser, async (req, res) => {
       sharePasswordSalt: null,
       sharePasswordHash: null,
       shareDownloadsDisabled: true,
+      shareStrictMode: false,
+      strictModeRequestedAt: null,
+      viewFrames: null,
       createdAt: now,
       updatedAt: now,
       comments: [],
@@ -4322,6 +4354,82 @@ app.get('/api/models/:id/model', requireUser, async (req, res) => {
   res.setHeader('Content-Type', 'model/stl')
   res.setHeader('Content-Disposition', contentDisposition(resolved.fileName, true))
   res.sendFile(localFile)
+})
+
+app.post('/api/models/:id/view-frames', requireUser, async (req, res) => {
+  if (DEMO_READONLY && isDemoUser(req.user)) {
+    return res.status(403).json({ error: 'demo_readonly', message: 'В демо-режиме нельзя изменять модель.' })
+  }
+  if (!checkRateLimit(`view-frames:${req.user.id}`, 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
+  }
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+  if (viewFramesLocks.has(model.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: '2D-оборот уже сохраняется' })
+  }
+  const frames = req.body?.frames
+  if (!Array.isArray(frames) || frames.length < 8 || frames.length > 24) {
+    return res.status(400).json({ error: 'bad_frames', message: 'Нужно от 8 до 24 кадров 2D-оборота' })
+  }
+  const width = Number(req.body?.width)
+  const height = Number(req.body?.height)
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 160 || width > 1024 || height < 120 || height > 1024) {
+    return res.status(400).json({ error: 'bad_frames', message: 'Некорректный размер кадров 2D-оборота' })
+  }
+  const parsedFrames = []
+  let totalBytes = 0
+  for (let index = 0; index < frames.length; index += 1) {
+    const raw = frames[index]
+    if (typeof raw !== 'string' || raw.length > 700_000) {
+      return res.status(400).json({ error: 'bad_frames', message: `Кадр ${index + 1} слишком большой или не является изображением` })
+    }
+    const parsed = parsePortfolioImage(raw)
+    if (!parsed || parsed.buffer.length > 400_000) {
+      return res.status(400).json({ error: 'bad_frames', message: `Кадр ${index + 1} должен быть PNG/JPEG/WebP до 400 КБ` })
+    }
+    totalBytes += parsed.buffer.length
+    if (totalBytes > 6_000_000) {
+      return res.status(413).json({ error: 'too_large', message: 'Суммарный размер 2D-оборота больше 6 МБ' })
+    }
+    parsedFrames.push(parsed)
+  }
+  const usage = userStorageUsage(req.user.id)
+  const oldFramesBytes = (model.viewFrames?.files || []).reduce((sum, item) => sum + (Number(item?.size) || 0), 0)
+  if (usage.usedBytes - oldFramesBytes + totalBytes > MAX_USER_STORAGE_BYTES) {
+    return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище для 2D-оборота. Удалите старые модели.' })
+  }
+  viewFramesLocks.add(model.id)
+  const savedNames = []
+  try {
+    const version = crypto.randomBytes(4).toString('hex')
+    const files = []
+    for (let index = 0; index < parsedFrames.length; index += 1) {
+      const frame = parsedFrames[index]
+      const storedName = `${model.id}-view-${version}-${index}.bin`
+      await saveUploadFile(storedName, frame.buffer)
+      savedNames.push(storedName)
+      files.push({ storedName, size: frame.buffer.length, mime: frame.mime })
+    }
+    const oldFiles = modelViewFrameFiles(model)
+    model.viewFrames = {
+      width,
+      height,
+      updatedAt: new Date().toISOString(),
+      files,
+    }
+    model.updatedAt = model.viewFrames.updatedAt
+    save()
+    broadcastModel(model, { kind: 'model-updated' })
+    await Promise.allSettled(oldFiles.map((name) => deleteUploadFile(name)))
+    res.json({ ok: true, viewFrames: modelViewFramesSummary(model) })
+  } catch (error) {
+    await Promise.allSettled(savedNames.map((name) => deleteUploadFile(name)))
+    console.error('Не удалось сохранить 2D-оборот модели:', error.message)
+    if (!res.headersSent) res.status(500).json({ error: 'server_error', message: 'Не удалось сохранить 2D-оборот модели' })
+  } finally {
+    viewFramesLocks.delete(model.id)
+  }
 })
 
 app.get('/api/models/:id/export/archive', requireUser, async (req, res) => {
@@ -4714,6 +4822,8 @@ app.post('/api/models/:id/share', requireUser, (req, res) => {
     shareExpiresAt: model.shareExpiresAt || null,
     shareHasPassword: Boolean(model.sharePasswordHash),
     shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
+    shareStrictMode: Boolean(model.shareStrictMode),
+    viewFrames: modelViewFramesSummary(model),
   })
 })
 
@@ -4725,6 +4835,7 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
   const hasExpires = Object.prototype.hasOwnProperty.call(body, 'expiresAt')
   const hasPassword = Object.prototype.hasOwnProperty.call(body, 'password')
   const hasDownloadsDisabled = Object.prototype.hasOwnProperty.call(body, 'downloadsDisabled')
+  const hasStrictMode = Object.prototype.hasOwnProperty.call(body, 'strictMode')
   let nextExpiresAt = model.shareExpiresAt || null
   if (hasExpires) {
     const raw = body.expiresAt
@@ -4742,6 +4853,19 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
       return res.status(400).json({ error: 'bad_request', message: 'Параметр downloadsDisabled должен быть true или false' })
     }
     nextDownloadsDisabled = body.downloadsDisabled
+  }
+  let nextStrictMode = Boolean(model.shareStrictMode)
+  if (hasStrictMode) {
+    if (typeof body.strictMode !== 'boolean') {
+      return res.status(400).json({ error: 'bad_request', message: 'Параметр strictMode должен быть true или false' })
+    }
+    nextStrictMode = body.strictMode
+    if (nextStrictMode && !modelViewFramesSummary(model)) {
+      return res.status(409).json({
+        error: 'frames_required',
+        message: 'Сначала сгенерируйте 2D-оборот модели для строгого режима',
+      })
+    }
   }
   let nextPasswordSalt = model.sharePasswordSalt || null
   let nextPasswordHash = model.sharePasswordHash || null
@@ -4769,6 +4893,10 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
     model.sharePasswordHash = nextPasswordHash
   }
   if (hasDownloadsDisabled) model.shareDownloadsDisabled = nextDownloadsDisabled
+  if (hasStrictMode) {
+    model.shareStrictMode = nextStrictMode
+    model.strictModeRequestedAt = null
+  }
   model.updatedAt = new Date().toISOString()
   save()
   // Сообщаем открытым вкладкам новые условия (в т.ч. запрет скачивания), затем при смене
@@ -4782,6 +4910,9 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
     shareExpiresAt: model.shareExpiresAt || null,
     shareHasPassword: Boolean(model.sharePasswordHash),
     shareDownloadsDisabled: Boolean(model.shareDownloadsDisabled),
+    shareStrictMode: Boolean(model.shareStrictMode),
+    strictModeRequestedAt: model.strictModeRequestedAt || null,
+    viewFrames: modelViewFramesSummary(model),
   })
 })
 
@@ -5200,6 +5331,23 @@ function requireViewerSession(req, res, model, visitorId, kind = 'model') {
   return viewerToken
 }
 
+function strictPublicModelPayload(model) {
+  return {
+    name: model.name,
+    stats: model.stats,
+    meshCheck: model.meshCheck,
+    createdAt: model.createdAt,
+    ownerName: model.ownerName,
+    smoothing: model.smoothing !== false,
+    downloadsDisabled: true,
+    strictMode: true,
+    hasStones: Boolean(model.stones),
+    stonesTable: sanitizeStonesTable(model.stonesTable),
+    viewFrames: modelViewFramesSummary(model),
+    strictRequested: Boolean(model.strictModeRequestedAt),
+  }
+}
+
 app.get('/api/public/:token', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
   const model = findModelForPublicRequest(req, req.params.token)
@@ -5219,6 +5367,17 @@ app.get('/api/public/:token', async (req, res) => {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
   if (preview || portfolioView || ownerPreview) {
+    if (model.shareStrictMode) {
+      return res.json({
+        deleted: false,
+        strictMode: true,
+        adminPreview: preview || undefined,
+        portfolioView: portfolioView || undefined,
+        ownerPreview: ownerPreview || undefined,
+        model: strictPublicModelPayload(model),
+        visitor: null,
+      })
+    }
     const cookieSecret = crypto.randomBytes(16).toString('hex')
     const userAgent = req.headers['user-agent'] || ''
     const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId, userAgent, kind: 'model', cookieSecret, passwordTag: modelViewerPasswordTag(model) })
@@ -5274,6 +5433,15 @@ app.get('/api/public/:token', async (req, res) => {
     }
     saveSoon()
   }
+  if (model.shareStrictMode) {
+    return res.json({
+      deleted: false,
+      strictMode: true,
+      demoLink: model.shareToken === 'demo-link',
+      model: strictPublicModelPayload(model),
+      visitor: visitor ? { label: visitor.label } : null,
+    })
+  }
   const cookieSecret = crypto.randomBytes(16).toString('hex')
   const userAgent = req.headers['user-agent'] || ''
   const viewerToken = createViewerSession({ modelId: model.id, accessToken: req.params.token, visitorId, userAgent, kind: 'model', cookieSecret, passwordTag: modelViewerPasswordTag(model) })
@@ -5314,10 +5482,65 @@ app.get('/api/public/:token', async (req, res) => {
   })
 })
 
+app.get('/api/public/:token/view/:index', async (req, res) => {
+  if (!requireBrowserContext(req, res)) return
+  const model = findModelForPublicRequest(req, req.params.token)
+  // Предпросмотр владельца открывается по обычному токену с заголовком
+  // x-jc-owner-preview (его нельзя передать в <img>), поэтому владельцу
+  // активной модели разрешаем кадры по сессии — это всё равно только 2D.
+  const ownerViewer = currentUser(req)
+  const ownerBypass = Boolean(ownerViewer && model && !model.deletedAt && ownerViewer.id === model.ownerId)
+  if (!ownerBypass && !(await checkPublicAccess(req, res, model))) return
+  if (!checkRateLimit(`public-view:${req.ip}`, 1200, 10 * 60 * 1000)
+    || !checkRateLimit(`public-view-model:${model.id}`, 6000, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
+  const frames = Array.isArray(model.viewFrames?.files) ? model.viewFrames.files : []
+  const index = Number(req.params.index)
+  if (!Number.isInteger(index) || index < 0 || index >= frames.length) {
+    return res.status(404).json({ error: 'frame_not_found', message: 'Кадр не найден' })
+  }
+  const frame = frames[index]
+  const localFile = await ensureLocalFile(frame.storedName)
+  if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл кадра не найден' })
+  res.setHeader('Content-Type', frame.mime || 'image/webp')
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('Content-Disposition', `inline; filename="view-${index}.webp"`)
+  res.sendFile(localFile)
+})
+
+app.post('/api/public/:token/request-3d', async (req, res) => {
+  if (!requireBrowserContext(req, res)) return
+  const model = findModelForPublicRequest(req, req.params.token)
+  if (!(await checkPublicAccess(req, res, model))) return
+  if (req.publicAccess !== 'share') {
+    return res.status(403).json({ error: 'readonly', message: 'Запросить 3D-правки можно только по публичной ссылке' })
+  }
+  if (!model.shareStrictMode) {
+    return res.status(400).json({ error: 'not_strict', message: 'Ссылка уже открыта в 3D-режиме' })
+  }
+  if (!checkRateLimit(`public-request3d:${model.id}:${req.ip}`, 10, 10 * 60 * 1000)
+    || !checkRateLimit(`public-request3d-model:${model.id}`, 40, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
+  }
+  const visitorId = sanitizeVisitorId(req.body?.visitorId || req.headers['x-visitor-id'])
+  if (!visitorId) return res.status(400).json({ error: 'bad_visitor', message: 'Некорректный идентификатор гостя' })
+  if (Object.prototype.hasOwnProperty.call(model.deletedFor || {}, visitorId)) return res.status(410).json({ error: 'deleted_for_visitor' })
+  ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
+  const requestedAt = new Date().toISOString()
+  model.strictModeRequestedAt = requestedAt
+  addEvent(model, visitorId, 'request-3d')
+  save()
+  res.json({ ok: true, requestedAt })
+})
+
 app.get('/api/public/:token/model', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
   const model = findModelForPublicRequest(req, req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
+  if (model.shareStrictMode) {
+    return res.status(403).json({ error: 'strict_mode', message: 'Модель открыта в строгом режиме — 3D-геометрия не передаётся' })
+  }
   if (!checkRateLimit(`public-file:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много скачиваний. Попробуйте позже.' })
   }
@@ -5381,6 +5604,9 @@ app.get('/api/public/:token/stones', async (req, res) => {
   if (!requireBrowserContext(req, res)) return
   const model = findModelForPublicRequest(req, req.params.token)
   if (!(await checkPublicAccess(req, res, model))) return
+  if (model.shareStrictMode) {
+    return res.status(403).json({ error: 'strict_mode', message: 'Модель открыта в строгом режиме — 3D-геометрия не передаётся' })
+  }
   if (!checkRateLimit(`public-stones:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
@@ -5428,6 +5654,9 @@ app.post('/api/public/:token/events', async (req, res) => {
   const type = String(req.body?.type || '')
   if (!['download-model', 'download-card', 'measure', 'view', 'no-edits'].includes(type)) {
     return res.status(400).json({ error: 'bad_type' })
+  }
+  if (model.shareStrictMode && ['download-model', 'download-card', 'measure'].includes(type)) {
+    return res.status(403).json({ error: 'strict_mode', message: 'В строгом режиме доступны только просмотр и закрытие ссылки' })
   }
   if (model.shareDownloadsDisabled && (type === 'download-model' || type === 'download-card')) {
     return res.status(403).json({ error: 'downloads_disabled', message: 'Скачивание по этой ссылке отключено дизайнером' })
@@ -5482,6 +5711,12 @@ app.post('/api/public/:token/comments', async (req, res) => {
   if (req.publicAccess === 'ownerPreview') return res.status(403).json({ error: 'owner_preview_readonly', message: 'В предпросмотре изменения не сохраняются' })
   if (req.publicAccess === 'preview') return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя оставлять правки' })
   if (req.publicAccess === 'portfolio') return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя оставлять правки' })
+  if (model.shareStrictMode) {
+    return res.status(403).json({
+      error: 'strict_mode',
+      message: 'В строгом режиме правки на модели недоступны — попросите дизайнера включить 3D-правки',
+    })
+  }
   if (!checkRateLimit(`public-comment:${req.ip}:${model.id}`, 60, 10 * 60 * 1000)
     || !checkRateLimit(`public-comment-model:${model.id}`, 120, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много правок подряд. Попробуйте позже.' })
@@ -5548,6 +5783,9 @@ app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
   if (req.publicAccess === 'ownerPreview') return res.status(403).json({ error: 'owner_preview_readonly', message: 'В предпросмотре изменения не сохраняются' })
   if (req.publicAccess === 'preview') return res.status(403).json({ error: 'admin_preview_readonly', message: 'В предпросмотре нельзя изменять правки' })
   if (req.publicAccess === 'portfolio') return res.status(403).json({ error: 'portfolio_view_readonly', message: 'В портфолио нельзя изменять правки' })
+  if (model.shareStrictMode) {
+    return res.status(403).json({ error: 'strict_mode', message: 'В строгом режиме правки на модели недоступны' })
+  }
   if (!checkRateLimit(`public-comment-delete:${req.ip}`, 120, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }

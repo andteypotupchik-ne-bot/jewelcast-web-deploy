@@ -1,10 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader'
 import QRCode from 'qrcode'
 import Modal from './ui/Modal'
 import ConfirmDialog from './ui/ConfirmDialog'
 import { Badge } from './ui/Bits'
 import { useAuth } from '../AuthContext'
 import { api, formatDate } from '../api'
+import {
+  TURNTABLE_FRAMES,
+  TURNTABLE_WIDTH,
+  TURNTABLE_HEIGHT,
+  makeTurntableFrames,
+} from '../thumbnail'
 import { CopyIcon, CheckIcon, LinkIcon, ChevronDownIcon, DownloadIcon, EyeIcon } from './ui/icons'
 
 const EXPIRY_PRESETS = [
@@ -137,6 +144,9 @@ export default function ShareModal({
   shareExpiresAt,
   shareHasPassword,
   shareDownloadsDisabled = true,
+  shareStrictMode = false,
+  viewFrames = null,
+  strictModeRequestedAt = null,
   shareFinishedAt,
   shareRevokedAt,
   shareAlive,
@@ -159,6 +169,10 @@ export default function ShareModal({
   const [password, setPassword] = useState('')
   const [removePassword, setRemovePassword] = useState(false)
   const [downloadsDisabled, setDownloadsDisabled] = useState(true)
+  const [strictMode, setStrictMode] = useState(false)
+  const [framesInfo, setFramesInfo] = useState(null)
+  const [framesBusy, setFramesBusy] = useState(false)
+  const [framesError, setFramesError] = useState('')
   const [savingSettings, setSavingSettings] = useState(false)
   const [settingsMessage, setSettingsMessage] = useState('')
   const [settingsError, setSettingsError] = useState('')
@@ -167,7 +181,8 @@ export default function ShareModal({
   const [minExpiresAt, setMinExpiresAt] = useState(() => toLocalInput(new Date()))
   const aliveRef = useRef(true)
   const sessionRef = useRef(0)
-  const initialSettingsRef = useRef({ expiresAt: '', downloadsDisabled: true })
+  const initialSettingsRef = useRef({ expiresAt: '', downloadsDisabled: true, strictMode: false })
+  const framesBusyRef = useRef(false)
   const copyTimerRef = useRef(null)
   const copyTextTimerRef = useRef(null)
   const revokeTimerRef = useRef(null)
@@ -245,20 +260,27 @@ export default function ShareModal({
     setSettingsMessage('')
     setSettingsError('')
     setSavingSettings(false)
+    setFramesBusy(false)
+    setFramesError('')
+    framesBusyRef.current = false
     setCloseConfirmOpen(false)
     if (!open) return
     const downloadsDefault = shareDownloadsDisabled ?? true
     const initialExpiresAt = toLocalInput(shareExpiresAt)
+    const initialStrictMode = Boolean(shareStrictMode)
     setExpiresAt(initialExpiresAt)
     setDownloadsDisabled(Boolean(downloadsDefault))
+    setStrictMode(initialStrictMode)
+    setFramesInfo(viewFrames || null)
     initialSettingsRef.current = {
       expiresAt: initialExpiresAt,
       downloadsDisabled: Boolean(downloadsDefault),
+      strictMode: initialStrictMode,
     }
     setMinExpiresAt(toLocalInput(new Date()))
     // Настройки раскрываем только если у ссылки уже есть явные ограничения;
     // запрет скачивания по умолчанию сам по себе не должен разворачивать аккордеон.
-    setSettingsOpen(Boolean(shareExpiresAt || shareHasPassword))
+    setSettingsOpen(Boolean(shareExpiresAt || shareHasPassword || initialStrictMode))
     // Обновляем поля только при открытии окна, чтобы не сбрасывать введённые значения
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
@@ -385,8 +407,52 @@ export default function ShareModal({
     setSettingsError('')
   }
 
+  const generateViewFrames = async () => {
+    if (!modelId || framesBusyRef.current) return null
+    framesBusyRef.current = true
+    setFramesBusy(true)
+    setFramesError('')
+    setSettingsError('')
+    setSettingsMessage('Готовим 2D-оборот: рендерим кадры в браузере…')
+    try {
+      const response = await fetch(`/api/models/${encodeURIComponent(modelId)}/model`, { credentials: 'include' })
+      if (!response.ok) throw new Error('Не удалось прочитать файл модели для 2D-оборота')
+      const buffer = await response.arrayBuffer()
+      const geometry = new STLLoader().parse(buffer)
+      let frames = []
+      try {
+        frames = makeTurntableFrames(geometry, '#C0C5CE', {
+          count: TURNTABLE_FRAMES,
+          width: TURNTABLE_WIDTH,
+          height: TURNTABLE_HEIGHT,
+        })
+      } finally {
+        geometry?.dispose?.()
+      }
+      if (!Array.isArray(frames) || frames.length === 0) {
+        throw new Error('Браузер не смог отрендерить 2D-оборот (проверьте WebGL)')
+      }
+      setSettingsMessage('Сохраняем 2D-оборот на сервере…')
+      const result = await api.request(`/api/models/${encodeURIComponent(modelId)}/view-frames`, {
+        method: 'POST',
+        body: { frames, width: TURNTABLE_WIDTH, height: TURNTABLE_HEIGHT },
+      })
+      const next = result?.viewFrames || null
+      if (!next?.count) throw new Error('Сервер не сохранил кадры 2D-оборота')
+      setFramesInfo(next)
+      onShareSettings?.({ viewFrames: next })
+      return next
+    } catch (err) {
+      setFramesError(describeRequestError(err, 'Не удалось подготовить 2D-оборот'))
+      return null
+    } finally {
+      framesBusyRef.current = false
+      setFramesBusy(false)
+    }
+  }
+
   const saveSettings = async () => {
-    if (!modelId || savingRef.current) return
+    if (!modelId || savingRef.current || framesBusyRef.current) return
     // Ведущие и хвостовые пробелы не передаются в HTTP-заголовке пароля,
     // поэтому нормализуем их при сохранении и проверке (внутренние пробелы сохраняются).
     const normalizedPassword = password.trim()
@@ -416,13 +482,22 @@ export default function ShareModal({
     }
     const savedExpiresAt = expiresAt
     const savedDownloadsDisabled = Boolean(downloadsDisabled)
+    const savedStrictMode = Boolean(strictMode)
     const session = sessionRef.current
     savingRef.current = true
     setSavingSettings(true)
     setSettingsError('')
     setSettingsMessage('')
     try {
-      const payload = { expiresAt: expiresIso, downloadsDisabled: savedDownloadsDisabled }
+      if (savedStrictMode && !(Number(framesInfo?.count) > 0)) {
+        const generated = await generateViewFrames()
+        if (!aliveRef.current || sessionRef.current !== session) return
+        if (!(Number(generated?.count) > 0)) {
+          setSettingsMessage('')
+          return
+        }
+      }
+      const payload = { expiresAt: expiresIso, downloadsDisabled: savedDownloadsDisabled, strictMode: savedStrictMode }
       if (removePassword) payload.password = normalizedPassword || null
       else if (normalizedPassword) payload.password = normalizedPassword
       const result = await api.updateShare(modelId, payload)
@@ -436,9 +511,15 @@ export default function ShareModal({
       if (typeof result?.shareDownloadsDisabled === 'boolean') {
         setDownloadsDisabled(result.shareDownloadsDisabled)
       }
+      const persistedStrictMode = typeof result?.shareStrictMode === 'boolean'
+        ? result.shareStrictMode
+        : savedStrictMode
+      setStrictMode(persistedStrictMode)
+      if (result?.viewFrames) setFramesInfo(result.viewFrames)
       initialSettingsRef.current = {
         expiresAt: savedExpiresAt,
         downloadsDisabled: persistedDownloadsDisabled,
+        strictMode: persistedStrictMode,
       }
       setSettingsMessage('Настройки ссылки сохранены')
     } catch (err) {
@@ -490,6 +571,7 @@ export default function ShareModal({
     || removePassword
     || expiresAt !== initialSettings.expiresAt
     || downloadsDisabled !== initialSettings.downloadsDisabled
+    || strictMode !== initialSettings.strictMode
 
   const requestClose = () => {
     if (typeof onClose !== 'function') return
@@ -709,7 +791,7 @@ export default function ShareModal({
             >
               <span className="text-xs font-medium text-silver">
                 Настройки ссылки
-                <span className="font-normal text-muted"> · срок, пароль и скачивание</span>
+                <span className="font-normal text-muted"> · срок, пароль, скачивание и строгий режим</span>
               </span>
               <ChevronDownIcon className={`h-4 w-4 shrink-0 text-muted transition-transform ${settingsOpen ? 'rotate-180' : ''}`} />
             </button>
@@ -786,16 +868,66 @@ export default function ShareModal({
               <span className="min-w-0">
                 <span className="block text-xs font-medium text-silver">Запретить скачивание по ссылке</span>
                 <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
-                  Клиент сможет смотреть модель в 3D и оставлять правки, но кнопки скачивания STL и техкарты будут скрыты.
-                  Новая ссылка по умолчанию создаётся с запретом скачивания.
+                  В обычном 3D-режиме клиент сможет смотреть модель и оставлять правки, но кнопки скачивания STL и техкарты будут скрыты.
+                  В строгом режиме 3D-геометрия не передаётся вовсе. Новая ссылка по умолчанию создаётся с запретом скачивания.
                 </span>
               </span>
             </label>
+            <label className="flex items-start gap-3 rounded-xl border border-amber-400/30 bg-amber-400/5 px-3 py-2.5 min-h-11 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={strictMode}
+                onChange={(event) => {
+                  setStrictMode(event.target.checked)
+                  setSettingsMessage('')
+                  setSettingsError('')
+                  setFramesError('')
+                }}
+                className="w-6 h-6 mt-0.5 accent-silver shrink-0"
+              />
+              <span className="min-w-0">
+                <span className="block text-xs font-medium text-silver">Строгий режим — только 2D-оборот, без 3D-геометрии</span>
+                <span className="block text-[10px] text-muted mt-0.5 leading-relaxed">
+                  Клиент увидит {TURNTABLE_FRAMES} водяных кадров оборота и сможет листать их мышью или пальцем.
+                  STL, камни и 3D-геометрия не передаются, правки точками недоступны. Если клиенту понадобятся
+                  правки, он нажмёт «Запросить 3D-правки» — вы получите запрос и снимете эту галочку, чтобы вернуть
+                  интерактивный 3D и правки по этой же ссылке.
+                </span>
+              </span>
+            </label>
+            <div className="rounded-xl border border-border bg-bg/40 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] text-silver">
+                  {framesInfo?.count
+                    ? `2D-оборот готов: ${framesInfo.count} кадров${framesInfo.updatedAt ? ` · ${formatDate(framesInfo.updatedAt)}` : ''}`
+                    : '2D-оборот ещё не сгенерирован'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { void generateViewFrames() }}
+                  disabled={framesBusy || savingSettings}
+                  className="min-h-11 desktop:min-h-8 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40 inline-flex items-center gap-1.5"
+                >
+                  {framesBusy ? 'Готовим 2D-оборот…' : (framesInfo?.count ? 'Пересоздать 2D-оборот' : 'Сгенерировать 2D-оборот')}
+                </button>
+              </div>
+              <div className="text-[10px] text-muted leading-relaxed">
+                Кадры рендерятся из модели в вашем браузере и хранятся как водяные 2D-изображения. Для существующих
+                моделей без оборота нажмите «Сгенерировать 2D-оборот» перед сохранением строгого режима.
+              </div>
+              {strictModeRequestedAt && strictMode && (
+                <div role="status" className="rounded-lg border border-amber-400/35 bg-amber-400/10 px-3 py-2 text-[11px] text-amber-100 leading-relaxed">
+                  Клиент запросил 3D-правки{formatDate(strictModeRequestedAt) ? ` · ${formatDate(strictModeRequestedAt)}` : ''}.
+                  Снимите галочку «Строгий режим» и сохраните настройки — ссылка вернётся в интерактивный 3D-режим с правками.
+                </div>
+              )}
+              {framesError && <div role="alert" className="text-[11px] text-danger leading-relaxed">{framesError}</div>}
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={saveSettings}
-                disabled={savingSettings || !dirty}
+                disabled={savingSettings || framesBusy || !dirty}
                 className="h-11 desktop:h-9 px-3.5 desktop:px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition disabled:opacity-40"
               >
                 {savingSettings ? 'Сохраняем…' : 'Сохранить настройки'}

@@ -10,6 +10,7 @@ const eventMeta = {
   'download-card': { icon: DownloadIcon, label: 'Скачал техкарту', tone: 'success' },
   comment: { icon: MessageIcon, label: 'Оставил правку', tone: 'danger' },
   'no-edits': { icon: CheckIcon, label: 'Всё готово — ссылка закрыта', tone: 'success' },
+  'request-3d': { icon: MessageIcon, label: 'Просит 3D-правки', tone: 'gold' },
   delete: { icon: UserIcon, label: 'Удалил у себя', tone: 'default' },
   measure: { icon: ChartIcon, label: 'Замерял', tone: 'default' },
 }

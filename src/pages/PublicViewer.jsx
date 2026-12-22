@@ -14,6 +14,7 @@ import DownloadModal from '../components/viewer/DownloadModal'
 import CommentModal from '../components/viewer/CommentModal'
 import CommentsPanel from '../components/viewer/CommentsPanel'
 import ModelInfoPanel from '../components/viewer/ModelInfoPanel'
+import StrictPublicView from '../components/viewer/StrictPublicView'
 import ViewerDock from '../components/viewer/ViewerDock'
 import PartSwitcher from '../components/viewer/PartSwitcher'
 import { Spinner } from '../components/ui/Bits'
@@ -567,6 +568,19 @@ export default function PublicViewer() {
     }
   }, [])
 
+  const requestStrict3d = useCallback(async () => {
+    const result = await api.request(`/api/public/${encodeURIComponent(token)}/request-3d`, {
+      method: 'POST',
+      headers: publicHeaders(),
+      body: { visitorId: getVisitorId() },
+    })
+    setMeta((prev) => (prev?.model ? { ...prev, model: { ...prev.model, strictRequested: true } } : prev))
+    if (metaRef.current?.model) {
+      metaRef.current = { ...metaRef.current, model: { ...metaRef.current.model, strictRequested: true } }
+    }
+    return result
+  }, [token, publicHeaders])
+
   useEffect(() => {
     // Публичные страницы моделей не должны попадать в поиск и кэш роботов.
     const meta = document.createElement('meta')
@@ -918,8 +932,11 @@ export default function PublicViewer() {
 
   useEffect(() => {
     // Владельческий предпросмотр тоже получает живые обновления (read-only),
-    // а админ-предпросмотр и портфолио — нет.
-    if (state !== 'ready' || !model?.fileUrl || adminPreview || portfolioView) return undefined
+    // а админ-предпросмотр и портфолио — нет. Строгому 2D-режиму SSE нужен,
+    // чтобы автоматически переключиться на 3D, когда дизайнер снимет strictMode.
+    const hasGeometry = Boolean(model?.fileUrl)
+    const strictMode = Boolean(model?.strictMode)
+    if (state !== 'ready' || (!hasGeometry && !strictMode) || adminPreview || portfolioView) return undefined
     const controller = new AbortController()
     const { signal } = controller
     let refreshTimer = null
@@ -2254,6 +2271,25 @@ export default function PublicViewer() {
           </div>
         </div>
       </main>
+    )
+  }
+
+  if (state === 'ready' && model?.strictMode) {
+    return (
+      <StrictPublicView
+        token={token}
+        model={model}
+        ownerPreview={ownerPreview}
+        adminPreview={adminPreview}
+        requested={Boolean(model.strictRequested)}
+        onRequest3d={requestStrict3d}
+        onFinish={async () => { await confirmFinish() }}
+        finishing={finishing}
+        onDeleteForMe={async () => { await deleteForMe() }}
+        deleting={deleting}
+        error={error}
+        onRetry={retryLoad}
+      />
     )
   }
 

@@ -2407,6 +2407,148 @@ test('password-protected link: unlock cookie, policy, rotation and viewer bindin
   assert.equal(newByCookie.status, 200)
 })
 
+test('strict mode: 2D turntable, no geometry, request 3D edits and switch back', async (t) => {
+  const server = await startServer({})
+  t.after(() => server.stop())
+  const { base } = server
+  const owner = createClient(base)
+  const email = 'strict-owner@example.test'
+  const register = await owner.request('/api/auth/register', {
+    method: 'POST',
+    json: { email, name: 'Strict Owner', password: 'owner-pass-123' },
+  })
+  assert.equal(register.status, 200)
+  await verifyEmailFor(server, owner, email)
+  const upload = await owner.request('/api/models', {
+    method: 'POST',
+    json: {
+      name: 'Строгое кольцо',
+      fileName: 'strict-ring.stl',
+      dataBase64: tinyBinaryStl().toString('base64'),
+    },
+  })
+  assert.equal(upload.status, 200)
+  const modelId = upload.data.model.id
+  const share = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
+  assert.equal(share.status, 200)
+  const token = share.data.token
+
+  // Без 2D-оборота строгий режим включить нельзя.
+  const noFrames = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { strictMode: true },
+  })
+  assert.equal(noFrames.status, 409)
+  assert.equal(noFrames.data.error, 'frames_required')
+
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZBQAAAABJRU5ErkJggg=='
+  const tooFew = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: [png, png], width: 480, height: 360 },
+  })
+  assert.equal(tooFew.status, 400)
+  const badFrame = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(8).fill('data:image/svg+xml;base64,PHN2Zz4='), width: 480, height: 360 },
+  })
+  assert.equal(badFrame.status, 400)
+  const frames = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(8).fill(png), width: 480, height: 360 },
+  })
+  assert.equal(frames.status, 200)
+  assert.equal(frames.data.viewFrames.count, 8)
+  const ownerModel = await owner.request(`/api/models/${modelId}`)
+  assert.equal(ownerModel.data.model.viewFrames.count, 8)
+  assert.equal(ownerModel.data.model.shareStrictMode, false)
+
+  const strictOn = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { strictMode: true },
+  })
+  assert.equal(strictOn.status, 200)
+  assert.equal(strictOn.data.shareStrictMode, true)
+
+  const visitor = 'strict-visitor-0001'
+  const pheaders = { 'x-visitor-id': visitor }
+  const publicMeta = await fetch(`${base}/api/public/${token}`, { headers: pheaders })
+  assert.equal(publicMeta.status, 200)
+  const strictMeta = await publicMeta.json()
+  assert.equal(strictMeta.strictMode, true)
+  assert.equal(strictMeta.viewerToken, undefined)
+  assert.equal(strictMeta.stonesToken, undefined)
+  assert.equal(strictMeta.model.fileUrl, undefined)
+  assert.equal(strictMeta.model.thumbnail, undefined)
+  assert.equal(strictMeta.model.strictMode, true)
+  assert.equal(strictMeta.model.viewFrames.count, 8)
+  assert.equal(strictMeta.model.strictRequested, false)
+  assert.equal(publicMeta.headers.getSetCookie().some((raw) => raw.startsWith('jcv_')), false)
+
+  const geometry = await fetch(`${base}/api/public/${token}/model`, { headers: pheaders })
+  assert.equal(geometry.status, 403)
+  assert.equal((await geometry.json()).error, 'strict_mode')
+  const stones = await fetch(`${base}/api/public/${token}/stones`, { headers: pheaders })
+  assert.equal(stones.status, 403)
+  assert.equal((await stones.json()).error, 'strict_mode')
+  const comment = await fetch(`${base}/api/public/${token}/comments`, {
+    method: 'POST',
+    headers: { ...pheaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ visitorId: visitor, point: { x: 1, y: 2, z: 3 }, text: 'нельзя', partId: 'assembly' }),
+  })
+  assert.equal(comment.status, 403)
+  assert.equal((await comment.json()).error, 'strict_mode')
+  const measure = await fetch(`${base}/api/public/${token}/events`, {
+    method: 'POST',
+    headers: { ...pheaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ visitorId: visitor, type: 'measure' }),
+  })
+  assert.equal(measure.status, 403)
+  assert.equal((await measure.json()).error, 'strict_mode')
+
+  const frame0 = await fetch(`${base}/api/public/${token}/view/0`, { headers: pheaders })
+  assert.equal(frame0.status, 200)
+  assert.equal(frame0.headers.get('content-type'), 'image/png')
+  assert.equal(frame0.headers.get('cache-control'), 'no-store')
+  const frameBytes = Buffer.from(await frame0.arrayBuffer())
+  assert.equal(frameBytes[0], 0x89)
+  const frameBad = await fetch(`${base}/api/public/${token}/view/99`, { headers: pheaders })
+  assert.equal(frameBad.status, 404)
+
+  const request3d = await fetch(`${base}/api/public/${token}/request-3d`, {
+    method: 'POST',
+    headers: { ...pheaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ visitorId: visitor }),
+  })
+  assert.equal(request3d.status, 200)
+  assert.match((await request3d.json()).requestedAt, /^\d{4}-\d{2}-\d{2}T/)
+  const requestedModel = await owner.request(`/api/models/${modelId}`)
+  assert.match(requestedModel.data.model.strictModeRequestedAt || '', /^\d{4}-\d{2}-\d{2}T/)
+  assert.equal(requestedModel.data.model.events.some((event) => event.type === 'request-3d'), true)
+  const metaAfterRequest = await fetch(`${base}/api/public/${token}`, { headers: pheaders }).then((r) => r.json())
+  assert.equal(metaAfterRequest.model.strictRequested, true)
+
+  // Возврат к интерактивному 3D и правкам по той же ссылке.
+  const strictOff = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { strictMode: false },
+  })
+  assert.equal(strictOff.status, 200)
+  assert.equal(strictOff.data.shareStrictMode, false)
+  assert.equal(strictOff.data.strictModeRequestedAt, null)
+  const interactiveMetaRes = await fetch(`${base}/api/public/${token}`, { headers: pheaders })
+  assert.equal(interactiveMetaRes.status, 200)
+  const interactiveMeta = await interactiveMetaRes.json()
+  assert.equal(interactiveMeta.strictMode, undefined)
+  assert.equal(Boolean(interactiveMeta.viewerToken), true)
+  assert.equal(interactiveMeta.model.fileUrl, `/api/public/${token}/model`)
+  const interactiveFile = await fetch(`${base}/api/public/${token}/model`, {
+    headers: { ...pheaders, 'x-jewelcast-view': interactiveMeta.viewerToken },
+  })
+  assert.equal(interactiveFile.status, 200)
+  assert.equal(interactiveFile.headers.get('x-jewelcast-encoding'), 'jc1')
+  await interactiveFile.arrayBuffer()
+})
+
 test('existing unverified owner account is approved once by startup migration', async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jewelcast-owner-migration-'))
   fs.mkdirSync(path.join(dataDir, 'uploads'), { recursive: true })

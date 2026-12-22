@@ -132,6 +132,7 @@ function collectReferencedNames(state) {
     add(model.storedName)
     for (const part of Array.isArray(model.parts) ? model.parts : []) add(part?.storedName)
     add(model.stones?.storedName)
+    for (const frame of Array.isArray(model.viewFrames?.files) ? model.viewFrames.files : []) add(frame?.storedName)
   }
   for (const user of Array.isArray(state?.users) ? state.users : []) {
     for (const work of Array.isArray(user?.portfolioWorks) ? user.portfolioWorks : []) add(work?.storedName)
