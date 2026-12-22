@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createPreviewMaskStream } from '../server/viewer.js'
+import { createPreviewMaskStream } from '../server/viewer.mjs'
 import { decodePreviewBuffer } from '../src/previewCodec.js'
 
 const TOKEN = 'ab12cd34' + '0'.repeat(40)

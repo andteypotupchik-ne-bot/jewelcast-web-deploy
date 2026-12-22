@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
 import { fileURLToPath } from 'node:url'
-import { generateTotp, verifyUserTwoFactor } from '../server/twofactor.js'
+import { generateTotp, verifyUserTwoFactor } from '../server/twofactor.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))

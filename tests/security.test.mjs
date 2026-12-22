@@ -9,7 +9,7 @@ import {
   decodeBase64Strict,
   looksLikeStl,
   looksLikeStlPrefix,
-} from '../server/validation.js'
+} from '../server/validation.mjs'
 
 test('visitor id rejects prototype-pollution keys and invalid formats', () => {
   assert.equal(sanitizeVisitorId('__proto__'), null)
@@ -111,7 +111,7 @@ test('strict base64 decoder enforces format and size', () => {
   assert.equal(decoded.buffer.toString(), 'hello')
 })
 
-import { canDeliverEmail } from '../server/email.js'
+import { canDeliverEmail } from '../server/email.mjs'
 import {
   generateTotp,
   verifyTotp,
@@ -120,7 +120,7 @@ import {
   hashRecoveryCodes,
   findRecoveryCodeHash,
   verifyUserTwoFactor,
-} from '../server/twofactor.js'
+} from '../server/twofactor.mjs'
 
 test('email dev logging requires explicit EMAIL_DEV_MODE and is disabled in production', () => {
   const previous = {

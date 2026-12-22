@@ -21,10 +21,14 @@
 ### Сборка и выкладка на HB.BY
 
 1. Локально: `npm ci`, `npm test`, `npm run lint`, `npm run build`.
-2. Выложить на хостинг изменённые `server/*.js`, новые/изменённые `scripts/*.mjs` и **весь**
-   `dist/`: `dist/index.html`, `dist/assets/*` (ленивые чанки Vite), `manifest.webmanifest`,
+2. Выложить на хостинг изменённые `server/*.mjs` (и короткую точку входа
+   `server/index.js`; старые `server/*.js`, кроме `index.js`, удалить — nginx на HB.BY
+   отдаёт существующие `.js` из docroot напрямую), новые/изменённые `scripts/*.mjs` и
+   **весь** `dist/`: `dist/index.html`, `dist/assets/*` (ленивые чанки Vite), `manifest.webmanifest`,
    `sw.js`, иконки, `og-cover.png`, `logo-mark.*`, шрифты, `robots.txt`. Нельзя оставлять
    старый `index.html` без новых файлов в `dist/assets/` — приложение не найдёт чанки.
+   Серверный код специально хранится в `.mjs`: `.js`-файлы в docroot nginx может отдать
+   напрямую как статику (поэтому в `server/index.js` только импорт `./main.mjs`).
 3. Перезапустить Node-процесс приложения. При перезаписи файлов на работающем сервере
    загружать их в отдельный каталог и переименовывать (FTP `rename`), затем перезапускать
    процесс; cron-задачу ежедневного бэкапа (`backup-daily`) не трогать.

@@ -2,11 +2,18 @@ import crypto from 'node:crypto'
 import { Transform } from 'node:stream'
 
 const VIEW_SESSION_TTL_MS = 15 * 60 * 1000
+const LINK_UNLOCK_TTL_MS = 12 * 60 * 60 * 1000
 const MAX_VIEW_SESSIONS = 50_000
 const viewSessions = new Map()
 
 function digest(value) {
   return crypto.createHash('sha256').update(String(value || '')).digest()
+}
+
+function safeHexEqual(left, right) {
+  const a = Buffer.from(String(left || ''), 'utf8')
+  const b = Buffer.from(String(right || ''), 'utf8')
+  return a.length === b.length && crypto.timingSafeEqual(a, b)
 }
 
 function prune(now = Date.now()) {
@@ -24,7 +31,56 @@ export function viewCookieName(accessToken) {
   return `jcv_${digest(accessToken).toString('hex').slice(0, 16)}`
 }
 
-export function createViewerSession({ modelId, accessToken, visitorId = '', userAgent = '', kind = 'model', cookieSecret = '' }) {
+export function linkUnlockCookieName(accessToken) {
+  return `jcu_${digest(accessToken).toString('hex').slice(0, 16)}`
+}
+
+// Отпечаток пароля ссылки: при смене/снятии пароля старые viewer-сессии и
+// unlock-cookie перестают действовать без хранения пароля в открытом виде.
+export function viewerPasswordTag(passwordSalt = '', passwordHash = '') {
+  if (!passwordHash) return ''
+  return digest(`${passwordSalt || ''}:${passwordHash}`).toString('hex')
+}
+
+export function createLinkUnlockToken(accessToken, {
+  passwordSalt = '',
+  passwordHash = '',
+  now = Date.now(),
+  ttlMs = LINK_UNLOCK_TTL_MS,
+} = {}) {
+  if (!accessToken || !passwordHash) return null
+  const safeTtl = Math.max(1000, Number.isFinite(Number(ttlMs)) ? Number(ttlMs) : LINK_UNLOCK_TTL_MS)
+  const expiresAt = Math.floor((now + safeTtl) / 1000)
+  const key = digest(`${passwordSalt || ''}:${passwordHash}`)
+  const mac = crypto.createHmac('sha256', key).update(`unlock|${accessToken}|${expiresAt}`).digest('hex')
+  return {
+    name: linkUnlockCookieName(accessToken),
+    token: `${expiresAt}.${mac}`,
+    maxAgeSec: Math.max(1, expiresAt - Math.floor(now / 1000)),
+    expiresAt: expiresAt * 1000,
+  }
+}
+
+export function verifyLinkUnlockToken(rawValue, accessToken, {
+  passwordSalt = '',
+  passwordHash = '',
+  now = Date.now(),
+} = {}) {
+  if (!accessToken || !passwordHash) return false
+  const raw = String(rawValue || '')
+  const dot = raw.indexOf('.')
+  if (dot <= 0 || dot !== raw.lastIndexOf('.')) return false
+  const expText = raw.slice(0, dot)
+  const macText = raw.slice(dot + 1)
+  if (!/^\d{9,12}$/.test(expText) || !/^[a-f0-9]{64}$/.test(macText)) return false
+  const expiresAt = Number(expText)
+  if (!Number.isFinite(expiresAt) || expiresAt * 1000 <= Number(now)) return false
+  const key = digest(`${passwordSalt || ''}:${passwordHash}`)
+  const expected = crypto.createHmac('sha256', key).update(`unlock|${accessToken}|${expText}`).digest('hex')
+  return safeHexEqual(expected, macText)
+}
+
+export function createViewerSession({ modelId, accessToken, visitorId = '', userAgent = '', kind = 'model', cookieSecret = '', passwordTag = '' }) {
   prune()
   const viewerToken = crypto.randomBytes(24).toString('hex')
   viewSessions.set(viewerToken, {
@@ -34,12 +90,13 @@ export function createViewerSession({ modelId, accessToken, visitorId = '', user
     userAgentHash: digest(userAgent).toString('hex'),
     kind: kind === 'stones' ? 'stones' : 'model',
     cookieHash: cookieSecret ? digest(cookieSecret).toString('hex') : '',
+    passwordTag: String(passwordTag || ''),
     expiresAt: Date.now() + VIEW_SESSION_TTL_MS,
   })
   return viewerToken
 }
 
-export function verifyViewerSession(viewerToken, { modelId, accessToken, visitorId = '', userAgent = '', kind = 'model', cookieSecret = '', consume = false }) {
+export function verifyViewerSession(viewerToken, { modelId, accessToken, visitorId = '', userAgent = '', kind = 'model', cookieSecret = '', passwordTag = '', consume = false }) {
   if (typeof viewerToken !== 'string' || !/^[a-f0-9]{48}$/.test(viewerToken)) return false
   const item = viewSessions.get(viewerToken)
   if (!item) return false
@@ -51,6 +108,7 @@ export function verifyViewerSession(viewerToken, { modelId, accessToken, visitor
   if (item.kind !== (kind === 'stones' ? 'stones' : 'model')) return false
   if (!item.visitorId || item.visitorId !== String(visitorId || '')) return false
   if (item.userAgentHash !== digest(userAgent).toString('hex')) return false
+  if (String(item.passwordTag || '') !== String(passwordTag || '')) return false
   if (item.cookieHash) {
     if (!cookieSecret) return false
     const actualCookie = digest(cookieSecret).toString('hex')

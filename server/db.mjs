@@ -2,8 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { isPgReady, loadState, saveState } from './pg.js'
-import { sanitizeImageDataUrl, sanitizeHttpUrl } from './validation.js'
+import { isPgReady, loadState, saveState } from './pg.mjs'
+import { sanitizeImageDataUrl, sanitizeHttpUrl } from './validation.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const DATA_DIR = process.env.JEWELCAST_DATA_DIR

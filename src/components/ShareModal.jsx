@@ -14,6 +14,26 @@ const EXPIRY_PRESETS = [
   { label: 'Бессрочно', days: null },
 ]
 
+const WEAK_LINK_PASSWORDS = new Set([
+  '12345678', '123456789', '1234567890', '87654321', '11111111', '00000000',
+  'password', 'password1', 'password123', 'qwerty123', 'qwertyui', 'qwerty12',
+  'letmein1', 'iloveyou', 'jewelcast', 'jewelcast1', 'admin123', 'welcome1',
+])
+
+function linkPasswordError(raw) {
+  const password = String(raw ?? '').trim()
+  if (password.length < 8) return 'Минимум 8 символов'
+  if (password.length > 100) return 'Максимум 100 символов'
+  if (WEAK_LINK_PASSWORDS.has(password.toLowerCase()) || /^(.)\1+$/.test(password)) {
+    return 'Слишком простой пароль — придумайте более надёжный'
+  }
+  const groups = [/[A-Za-zА-Яа-яЁё]/, /\d/, /[^0-9A-Za-zА-Яа-яЁё]/].filter((pattern) => pattern.test(password)).length
+  if (groups < 2 && password.length < 12) {
+    return 'Нужно 8+ символов и хотя бы две группы (буквы, цифры, символы) или 12+ символов'
+  }
+  return ''
+}
+
 function toLocalInput(value) {
   if (!value) return ''
   const date = new Date(value)
@@ -371,14 +391,10 @@ export default function ShareModal({
     // поэтому нормализуем их при сохранении и проверке (внутренние пробелы сохраняются).
     const normalizedPassword = password.trim()
     if (password) {
-      if (normalizedPassword.length < 8) {
+      const passwordIssue = linkPasswordError(normalizedPassword)
+      if (passwordIssue) {
         setSettingsMessage('')
-        setSettingsError('Минимум 8 символов')
-        return
-      }
-      if (normalizedPassword.length > 100) {
-        setSettingsMessage('')
-        setSettingsError('Максимум 100 символов')
+        setSettingsError(passwordIssue)
         return
       }
     }
@@ -746,9 +762,14 @@ export default function ShareModal({
                     setSettingsMessage('')
                     setSettingsError('')
                   }}
-                  placeholder={hasPassword ? '••••••' : (removePassword ? 'Оставьте пустым, чтобы снять' : 'Минимум 8 символов')}
+                  placeholder={hasPassword ? '••••••' : (removePassword ? 'Оставьте пустым, чтобы снять' : '8+ символов, буквы и цифры/символы')}
                   className="w-full h-11 desktop:h-9 bg-bg border border-border rounded-lg px-2.5 text-base desktop:text-xs text-silver placeholder:text-muted/50 outline-none focus:border-silver/60 disabled:opacity-50"
                 />
+                {!hasPassword && !removePassword && (
+                  <span className="block text-[10px] text-muted mt-1 leading-relaxed">
+                    Минимум 8 символов и хотя бы две группы (буквы, цифры, символы) или 12+ символов; простые пароли вроде 12345678 не подойдут. Клиент вводит пароль один раз — далее используется защищённая HttpOnly-cookie, сам сайт не хранит пароль в localStorage/sessionStorage.
+                  </span>
+                )}
               </label>
             </div>
             <label className="flex items-start gap-3 rounded-xl border border-border bg-bg/40 px-3 py-2.5 min-h-11 cursor-pointer select-none">

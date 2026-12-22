@@ -7,7 +7,7 @@ import {
   decodeSketchImage,
   escapeHtml,
   sendTelegramPhoto,
-} from '../server/telegram.js'
+} from '../server/telegram.mjs'
 
 test('escapeHtml escapes Telegram HTML special characters', () => {
   assert.equal(escapeHtml('<b>Клиент & "тест"</b>'), '&lt;b&gt;Клиент &amp; "тест"&lt;/b&gt;')

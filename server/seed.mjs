@@ -2,8 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { db, save, isDemoUser, envAdminEmails, DEMO_USER_ID, DEMO_USER_EMAIL, migrateDbDefaults, defaultNotifyPrefs, emptyModelMetrics } from './db.js'
-import { saveUploadFile } from './files.js'
+import { db, save, isDemoUser, envAdminEmails, DEMO_USER_ID, DEMO_USER_EMAIL, migrateDbDefaults, defaultNotifyPrefs, emptyModelMetrics } from './db.mjs'
+import { saveUploadFile } from './files.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(__dirname, '..')

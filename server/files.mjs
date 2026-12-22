@@ -1,8 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { UPLOAD_DIR } from './db.js'
-import { isPgReady, writeRemoteFile, readRemoteFile, deleteRemoteFile } from './pg.js'
-import { isS3Configured, putS3File, downloadS3FileToFile, deleteS3File } from './s3.js'
+import { UPLOAD_DIR } from './db.mjs'
+import { isPgReady, writeRemoteFile, readRemoteFile, deleteRemoteFile } from './pg.mjs'
+import { isS3Configured, putS3File, downloadS3FileToFile, deleteS3File } from './s3.mjs'
 
 const localFileLoads = new Map()
 

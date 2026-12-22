@@ -1,5 +1,5 @@
 import crypto from 'node:crypto'
-import { logNotify, normalizeNotifyPrefs } from './db.js'
+import { logNotify, normalizeNotifyPrefs } from './db.mjs'
 
 const DEV_APP_URL = `http://localhost:${Number(process.env.PORT) || 3001}`
 

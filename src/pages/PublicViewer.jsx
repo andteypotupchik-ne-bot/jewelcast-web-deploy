@@ -30,30 +30,15 @@ const TABS = [
 
 const PUBLIC_TOUR_KEY = 'jewelcast_public_tour_v1'
 const TOUCH_HINT_KEY = 'jewelcast_public_touch_hint_v1'
-const PASSWORD_KEY_PREFIX = 'jc_link_pw_'
+const LEGACY_PASSWORD_KEY_PREFIX = 'jc_link_pw_'
 
-function readStoredPassword(token) {
+// Старые версии хранили пароль ссылки в sessionStorage. Очищаем унаследованный ключ:
+// после успешного ввода пароля сервер выдаёт HttpOnly-cookie разблокировки.
+function clearLegacyStoredPassword(token) {
   try {
-    return sessionStorage.getItem(`${PASSWORD_KEY_PREFIX}${token}`) || ''
+    sessionStorage.removeItem(`${LEGACY_PASSWORD_KEY_PREFIX}${token}`)
   } catch {
-    return ''
-  }
-}
-
-function storeStoredPassword(token, password) {
-  if (!password) return
-  try {
-    sessionStorage.setItem(`${PASSWORD_KEY_PREFIX}${token}`, password)
-  } catch {
-    // sessionStorage недоступен (приватный режим/запрет) — пароль живёт только в памяти
-  }
-}
-
-function clearStoredPassword(token) {
-  try {
-    sessionStorage.removeItem(`${PASSWORD_KEY_PREFIX}${token}`)
-  } catch {
-    // ignore
+    // sessionStorage недоступен — чистить нечего
   }
 }
 
@@ -247,8 +232,6 @@ export default function PublicViewer() {
     typeof navigator === 'undefined' || navigator.onLine !== false
   ))
 
-  const passwordRef = useRef('')
-  const passwordTokenRef = useRef('')
   const stateRef = useRef(state)
   stateRef.current = state
   const metaRef = useRef(null)
@@ -312,9 +295,8 @@ export default function PublicViewer() {
   const commentsTabVisible = tab === 'comments' && (!isTouchUi || panelOpen)
 
   const forgetPassword = useCallback(() => {
-    passwordRef.current = ''
     setLinkPassword('')
-    clearStoredPassword(token)
+    clearLegacyStoredPassword(token)
   }, [token])
 
   const publicHeaders = useCallback((extra = {}) => {
@@ -392,10 +374,12 @@ export default function PublicViewer() {
 
   const loadMeta = useCallback(async ({ mode = 'foreground', pwd } = {}) => {
     const isBackground = mode === 'background'
-    const attemptPassword = pwd !== undefined ? pwd : passwordRef.current
+    const attemptPassword = pwd !== undefined ? pwd : ''
     const seq = ++metaSeqRef.current
     const commentsVersion = localCommentsVersionRef.current
-    if (!isBackground || attemptPassword) setLinkPassword(isBackground ? passwordRef.current : attemptPassword)
+    // Пароль передаётся только в запросе разблокировки; дальше браузер использует
+    // HttpOnly-cookie, выданную сервером после успешной проверки.
+    setLinkPassword(attemptPassword)
     const stale = () => seq !== metaSeqRef.current || !mountedRef.current
 
     try {
@@ -442,8 +426,7 @@ export default function PublicViewer() {
       viewerTokenRef.current = result.viewerToken || ''
       stonesTokenRef.current = result.stonesToken || result.viewerToken || ''
       tokenUsedRef.current = { model: '', stones: '' }
-      passwordRef.current = attemptPassword
-      if (attemptPassword) storeStoredPassword(token, attemptPassword)
+      setLinkPassword('')
       metaRef.current = result
       setMeta(result)
       if (commentsVersion === localCommentsVersionRef.current) {
@@ -545,6 +528,7 @@ export default function PublicViewer() {
         // Фоновое обновление уже открытой страницы не должно превращать её в фатальный экран.
         if (mode === 'unlock' || stateRef.current === 'locked' || attemptPassword) {
           // Форму пароля не убираем: пользователь должен увидеть сообщение и повторить позже.
+          setLinkPassword('')
           setError('')
           setPasswordError(message)
           setState('locked')
@@ -567,8 +551,8 @@ export default function PublicViewer() {
         return { ok: false, status, error: serverMessage }
       }
 
-      // Сетевые/5xx ошибки не должны стирать сохранённый пароль ссылки:
-      // после «Повторить» он должен по-прежнему отправляться на сервер.
+      // Сетевые/5xx ошибки не должны сбрасывать уже введённый пароль/сессию:
+      // после «Повторить» запрос снова отправится с cookie разблокировки.
       setPasswordError('')
       setError(serverMessage || 'Не удалось подключиться к серверу. Проверьте соединение и попробуйте ещё раз.')
       setState('error')
@@ -592,20 +576,13 @@ export default function PublicViewer() {
     return () => meta.remove()
   }, [])
 
-  // При реальном уходе со страницы/смене токена не держим пароль в sessionStorage.
-  useEffect(() => () => {
-    clearStoredPassword(token)
+  // Старые версии хранили пароль ссылки в sessionStorage — подчищаем унаследованный ключ.
+  // После ввода пароля сервер выдаёт HttpOnly-cookie разблокировки; в JS пароль не хранится.
+  useEffect(() => {
+    clearLegacyStoredPassword(token)
   }, [token])
 
   useEffect(() => {
-    let stored = ''
-    if (passwordTokenRef.current !== token) {
-      stored = readStoredPassword(token)
-      passwordTokenRef.current = token
-      passwordRef.current = stored
-    } else {
-      stored = passwordRef.current
-    }
     localCommentsVersionRef.current += 1
     metaRef.current = null
     prevCommentsRef.current = null
@@ -631,7 +608,7 @@ export default function PublicViewer() {
     setFinishing(false)
     setDownload({ open: false, kind: 'model' })
     setStonesTable([])
-    loadMeta({ mode: 'foreground', pwd: stored })
+    loadMeta({ mode: 'foreground' })
     return () => {
       metaSeqRef.current += 1
       setLinkPassword('')
@@ -753,7 +730,7 @@ export default function PublicViewer() {
           forgetPassword()
           setError('')
           setPasswordError(code === 'bad_password' ? 'Неверный пароль' : '')
-          setPasswordInput((value) => value || passwordRef.current || '')
+          setPasswordInput('')
           setLoadProgress(null)
           setState('locked')
           throw abortError()
@@ -2111,13 +2088,13 @@ export default function PublicViewer() {
             <div className="relative mt-1.5">
               <input
                 id="public-viewer-password"
-                name="password"
+                name="link-password"
                 type={showPassword ? 'text' : 'password'}
                 value={passwordInput}
                 onChange={(event) => { setPasswordInput(event.target.value); setPasswordError('') }}
                 placeholder="Введите пароль"
                 autoFocus={finePointer}
-                autoComplete="current-password"
+                autoComplete="off"
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}

@@ -5,7 +5,7 @@ import {
   isEmailProviderConfigured,
   isResendConfigured,
   isSmtpConfigured,
-} from '../server/email.js'
+} from '../server/email.mjs'
 
 function withEnv(overrides, fn) {
   const previous = {}

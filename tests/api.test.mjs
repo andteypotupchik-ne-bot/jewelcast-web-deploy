@@ -6,8 +6,8 @@ import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
 import crypto from 'node:crypto'
-import { generateTotp } from '../server/twofactor.js'
-import { crc32 } from '../server/archive.js'
+import { generateTotp } from '../server/twofactor.mjs'
+import { crc32 } from '../server/archive.mjs'
 import { decodePreviewBuffer } from '../src/previewCodec.js'
 import { fileURLToPath } from 'node:url'
 
@@ -2262,6 +2262,149 @@ test('link expiry reminders email the owner once for expiring and expired links'
   assert.equal(server.logs().split(expiredMarker).length - 1, 1)
   await new Promise((resolve) => setTimeout(resolve, 1600))
   assert.equal(server.logs().split(expiredMarker).length - 1, 1)
+})
+
+test('password-protected link: unlock cookie, policy, rotation and viewer binding', async (t) => {
+  const server = await startServer({})
+  t.after(() => server.stop())
+  const { base } = server
+  const owner = createClient(base)
+  const email = 'password-owner@example.test'
+  const register = await owner.request('/api/auth/register', {
+    method: 'POST',
+    json: { email, name: 'Password Owner', password: 'owner-pass-123' },
+  })
+  assert.equal(register.status, 200)
+  await verifyEmailFor(server, owner, email)
+  const upload = await owner.request('/api/models', {
+    method: 'POST',
+    json: {
+      name: 'Секретное кольцо',
+      fileName: 'secret-ring.stl',
+      dataBase64: tinyBinaryStl().toString('base64'),
+      thumbnail: '/demo-thumb.png',
+    },
+  })
+  assert.equal(upload.status, 200)
+  const modelId = upload.data.model.id
+  const share = await owner.request(`/api/models/${modelId}/share`, { method: 'POST' })
+  assert.equal(share.status, 200)
+  const token = share.data.token
+
+  // Политика паролей: слишком простые/короткие отклоняются до сохранения.
+  for (const weak of ['12345678', 'password', 'abcdefgh', 'aaaaaaaa', 'short']) {
+    const rejected = await owner.request(`/api/models/${modelId}/share`, {
+      method: 'PATCH',
+      json: { password: weak },
+    })
+    assert.equal(rejected.status, 400, weak)
+    assert.equal(rejected.data.error, 'bad_password', weak)
+  }
+  const protect = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { password: 'Secret-Pass-9' },
+  })
+  assert.equal(protect.status, 200)
+  assert.equal(protect.data.shareHasPassword, true)
+
+  const visitor = 'password-visitor-0001'
+  const pfetch = (path, { method = 'GET', headers = {}, body } = {}) => rawFetch(`${base}${path}`, {
+    method,
+    headers: {
+      'x-visitor-id': visitor,
+      'sec-fetch-site': 'same-origin',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...headers,
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+
+  // OG-страница парольной ссылки не раскрывает имя модели.
+  const og = await rawFetch(`${base}/v/${token}`)
+  assert.equal(og.status, 200)
+  const ogHtml = await og.text()
+  assert.equal(ogHtml.includes('Секретное кольцо'), false)
+  assert.ok(ogHtml.includes('og:title'))
+  assert.equal(ogHtml.includes('share-redirect.js'), true)
+
+  // Без пароля модель, метаданные и файл закрыты.
+  const metaNoPassword = await pfetch(`/api/public/${token}`)
+  assert.equal(metaNoPassword.status, 401)
+  assert.equal((await metaNoPassword.json()).error, 'password_required')
+  const fileNoPassword = await pfetch(`/api/public/${token}/model`)
+  assert.equal(fileNoPassword.status, 401)
+  assert.equal((await fileNoPassword.json()).error, 'password_required')
+  const streamNoPassword = await pfetch(`/api/public/${token}/stream`)
+  assert.equal(streamNoPassword.status, 401)
+
+  const wrong = await pfetch(`/api/public/${token}`, { headers: { 'x-link-password': 'Wrong-Pass-9' } })
+  assert.equal(wrong.status, 401)
+  assert.equal((await wrong.json()).error, 'bad_password')
+  assert.equal(wrong.headers.getSetCookie().some((raw) => raw.startsWith('jcu_')), false)
+
+  const okMeta = await pfetch(`/api/public/${token}`, { headers: { 'x-link-password': 'Secret-Pass-9' } })
+  assert.equal(okMeta.status, 200)
+  const meta = await okMeta.json()
+  assert.equal(meta.model.name, 'Секретное кольцо')
+  assert.equal(meta.model.thumbnail, undefined)
+  assert.equal(okMeta.headers.get('cache-control'), 'no-store')
+  const loginCookies = okMeta.headers.getSetCookie()
+  const unlockCookie = loginCookies.find((raw) => raw.startsWith('jcu_'))?.split(';')[0] || ''
+  const viewCookie = loginCookies.find((raw) => raw.startsWith('jcv_'))?.split(';')[0] || ''
+  assert.ok(unlockCookie.includes('='))
+  assert.ok(viewCookie.includes('='))
+  const unlockRaw = loginCookies.find((raw) => raw.startsWith('jcu_'))
+  assert.match(unlockRaw, /HttpOnly/i)
+  assert.match(unlockRaw, /SameSite=Lax/i)
+  assert.match(unlockRaw, /Path=\/api\/public/i)
+  assert.equal(loginCookies.filter((raw) => raw.startsWith('jcu_')).length, 1)
+  assert.equal(loginCookies.filter((raw) => raw.startsWith('jcv_')).length, 1)
+
+  // Дальше пароль не нужен: браузер использует HttpOnly-cookie разблокировки.
+  const metaByCookie = await pfetch(`/api/public/${token}`, { headers: { Cookie: unlockCookie } })
+  assert.equal(metaByCookie.status, 200)
+  const meta2 = await metaByCookie.json()
+  const viewCookie2 = metaByCookie.headers.getSetCookie().find((raw) => raw.startsWith('jcv_'))?.split(';')[0] || ''
+  assert.ok(viewCookie2.includes('='))
+  assert.equal(metaByCookie.headers.getSetCookie().some((raw) => raw.startsWith('jcu_')), false)
+
+  const fileByCookie = await pfetch(`/api/public/${token}/model`, {
+    headers: {
+      Cookie: `${unlockCookie}; ${viewCookie2}`,
+      'x-jewelcast-view': meta2.viewerToken,
+    },
+  })
+  assert.equal(fileByCookie.status, 200)
+  assert.equal(fileByCookie.headers.get('x-jewelcast-encoding'), 'jc1')
+  await fileByCookie.arrayBuffer()
+
+  // Смена пароля инвалидирует старую unlock-cookie и выданные viewer-токены.
+  const rotated = await owner.request(`/api/models/${modelId}/share`, {
+    method: 'PATCH',
+    json: { password: 'Another-Pass-7' },
+  })
+  assert.equal(rotated.status, 200)
+  const staleCookie = await pfetch(`/api/public/${token}`, { headers: { Cookie: unlockCookie } })
+  assert.equal(staleCookie.status, 401)
+  assert.equal((await staleCookie.json()).error, 'password_required')
+  // Свежий viewer-токен, полученный до смены пароля, с новым паролем уже не работает.
+  const staleViewer = await pfetch(`/api/public/${token}/model`, {
+    headers: {
+      Cookie: unlockCookie,
+      'x-link-password': 'Another-Pass-7',
+      'x-jewelcast-view': meta2.viewerToken,
+    },
+  })
+  assert.equal(staleViewer.status, 403)
+  assert.equal((await staleViewer.json()).error, 'viewer_session_required')
+
+  const newMeta = await pfetch(`/api/public/${token}`, { headers: { 'x-link-password': 'Another-Pass-7' } })
+  assert.equal(newMeta.status, 200)
+  const newUnlock = newMeta.headers.getSetCookie().find((raw) => raw.startsWith('jcu_'))?.split(';')[0] || ''
+  assert.ok(newUnlock.includes('='))
+  assert.notEqual(newUnlock, unlockCookie)
+  const newByCookie = await pfetch(`/api/public/${token}`, { headers: { Cookie: newUnlock } })
+  assert.equal(newByCookie.status, 200)
 })
 
 test('existing unverified owner account is approved once by startup migration', async (t) => {

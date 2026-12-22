@@ -1,5 +1,5 @@
 import nodemailer from 'nodemailer'
-import { getAppUrl } from './telegram.js'
+import { getAppUrl } from './telegram.mjs'
 
 function isEmailDisabled() {
   const value = String(process.env.EMAIL_ENABLED ?? '').trim().toLowerCase()

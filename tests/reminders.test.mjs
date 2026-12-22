@@ -4,9 +4,9 @@ import {
   collectLinkExpiryNotices,
   linkExpiryKey,
   markLinkExpiryNotified,
-} from '../server/reminders.js'
-import { buildLinkExpiryNotification } from '../server/telegram.js'
-import { crc32, sanitizeArchiveFileName } from '../server/archive.js'
+} from '../server/reminders.mjs'
+import { buildLinkExpiryNotification } from '../server/telegram.mjs'
+import { crc32, sanitizeArchiveFileName } from '../server/archive.mjs'
 
 const HOUR = 60 * 60 * 1000
 const NOW = Date.parse('2026-05-01T12:00:00.000Z')
