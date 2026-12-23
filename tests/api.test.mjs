@@ -3523,4 +3523,8 @@ test('anti-bot and anti-DDoS guard blocks scanners and enforces per-IP burst lim
   assert.equal(limited.headers.get('retry-after'), '60')
   const limitedBody = await limited.json()
   assert.equal(limitedBody.error, 'rate_limited')
+  // Отсечённые сканеры/вредные пути тоже упираются в лимит, а не обрабатываются бесконечно.
+  const limitedScanner = await fetch(`${base}/wp-login.php`)
+  assert.equal(limitedScanner.status, 429)
+  assert.equal(limitedScanner.headers.get('retry-after'), '60')
 })

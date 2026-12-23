@@ -313,6 +313,15 @@ app.use((req, res, next) => {
   const lowerPath = rawPath.toLowerCase()
   const isApi = lowerPath === '/api' || lowerPath.startsWith('/api/')
 
+  // Лимиты считаем до отсечки сканеров и вредных путей: иначе флуд такими
+  // запросами не троттлился бы прикладным лимитером и бил бы в Node без ограничений.
+  if (!checkRateLimit(`antiddos-ip-min:${ip}`, ANTI_DDOS_IP_PER_MIN, 60 * 1000)) {
+    return rejectProtection(res, 429, 'Слишком много запросов. Попробуйте позже.', { json: isApi, retryAfter: 60 })
+  }
+  if (!checkGlobalBurstLimit(ANTI_DDOS_GLOBAL_PER_MIN, 60 * 1000)) {
+    return rejectProtection(res, 429, 'Сервер перегружен. Попробуйте через несколько секунд.', { json: isApi, retryAfter: 10 })
+  }
+
   if (!ALLOWED_HTTP_METHODS.has(req.method)) {
     res.setHeader('Allow', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS')
     return rejectProtection(res, 405, 'Method not allowed')
@@ -341,13 +350,6 @@ app.use((req, res, next) => {
   if (BLOCKED_SCANNER_UA_PATTERN.test(userAgent)) {
     res.setHeader('Connection', 'close')
     return rejectProtection(res, 403, 'Forbidden', { json: isApi })
-  }
-
-  if (!checkRateLimit(`antiddos-ip-min:${ip}`, ANTI_DDOS_IP_PER_MIN, 60 * 1000)) {
-    return rejectProtection(res, 429, 'Слишком много запросов. Попробуйте позже.', { json: isApi, retryAfter: 60 })
-  }
-  if (!checkGlobalBurstLimit(ANTI_DDOS_GLOBAL_PER_MIN, 60 * 1000)) {
-    return rejectProtection(res, 429, 'Сервер перегружен. Попробуйте через несколько секунд.', { json: isApi, retryAfter: 10 })
   }
 
   const ipInFlight = protectionState.inFlightByIp.get(ip) || 0
