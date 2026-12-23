@@ -2264,9 +2264,11 @@ export default function Admin() {
               }
             >
               {modelsOwnerFilter && (
-                <div className="mb-3 flex flex-wrap items-center gap-2">
-                  <span className="inline-flex flex-wrap items-center gap-2 rounded-full border border-silver/40 bg-silver/10 px-3 py-1 text-[11px] text-silver max-w-full">
-                    <span className="break-all">Владелец: {modelsOwnerFilter.label}</span>
+                <div className="mb-3 flex min-w-0">
+                  <div className="flex w-full min-w-0 items-center justify-between gap-2 rounded-xl border border-silver/40 bg-silver/10 px-3 py-2 text-[11px] text-silver sm:w-auto sm:max-w-full sm:rounded-full sm:py-1">
+                    <span className="min-w-0 break-words leading-snug">
+                      Владелец: {modelsOwnerFilter.label}
+                    </span>
                     <button
                       type="button"
                       onClick={() => {
@@ -2274,11 +2276,11 @@ export default function Admin() {
                         setModelsPage(1)
                       }}
                       aria-label="Сбросить фильтр по владельцу"
-                      className="min-h-11 desktop:min-h-6 px-2 rounded-full border border-border text-[10px] text-muted hover:text-silver transition-colors"
+                      className="inline-flex shrink-0 self-center min-h-11 desktop:min-h-6 items-center justify-center whitespace-nowrap rounded-lg border border-border px-3 sm:px-2 sm:rounded-full text-[10px] text-muted transition-colors hover:border-silver/40 hover:text-silver"
                     >
                       × Сбросить
                     </button>
-                  </span>
+                  </div>
                 </div>
               )}
               <label className="mb-3 inline-flex items-center gap-2.5 min-h-11 desktop:min-h-0 cursor-pointer select-none text-xs text-muted">
