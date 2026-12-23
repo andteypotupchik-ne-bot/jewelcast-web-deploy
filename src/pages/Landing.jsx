@@ -250,6 +250,10 @@ export default function Landing() {
   }, [error, errorField])
 
   const hasChallenge = Boolean(registrationChallenge || twoFactorChallenge)
+  const verificationChallenge = registrationChallenge || twoFactorChallenge
+  const forgotUnavailable = !verificationChallenge && mode === 'forgot' && configLoaded && !configError && !emailConfigured
+  const forgotChecking = !verificationChallenge && mode === 'forgot' && !configLoaded
+  const forgotConfigError = !verificationChallenge && mode === 'forgot' && configLoaded && Boolean(configError)
   useEffect(() => {
     if (prevModeRef.current === mode) return undefined
     prevModeRef.current = mode
@@ -274,7 +278,15 @@ export default function Landing() {
     return () => clearInterval(timer)
   }, [registrationChallenge, twoFactorChallenge, forgotSent])
 
-  const captchaEnabled = captchaRequired && !blocked && !hasChallenge
+  // Виджет капчи должен включаться только когда форма реально смонтирована:
+  // при loading/уже вошедшем пользователе Landing возвращает заглушку/Navigate,
+  // и ref контейнера Turnstile остаётся пустым.
+  const captchaEnabled = captchaRequired
+    && !loading
+    && !user
+    && !blocked
+    && !hasChallenge
+    && !(mode === 'forgot' && (forgotUnavailable || forgotChecking || forgotConfigError))
   const turnstileEnabled = captchaEnabled && captchaProvider === 'turnstile'
   const turnstile = useTurnstile(turnstileEnabled, turnstileSiteKey, mode)
   const captcha = useCaptcha(captchaEnabled && !turnstileEnabled, mode)
@@ -295,7 +307,6 @@ export default function Landing() {
   }
   if (user) return <Navigate to="/library" replace />
 
-  const verificationChallenge = registrationChallenge || twoFactorChallenge
   const isEmailVerification = Boolean(registrationChallenge) || twoFactorChallenge?.method === 'email'
   const isRegistrationVerification = Boolean(registrationChallenge)
   const challengeRemaining = verificationChallenge?.expiresAtMs
@@ -644,12 +655,7 @@ export default function Landing() {
     setMode('forgot')
   }
 
-  const forgotUnavailable = !verificationChallenge && mode === 'forgot' && configLoaded && !configError && !emailConfigured
-  const forgotChecking = !verificationChallenge && mode === 'forgot' && !configLoaded
-  const forgotConfigError = !verificationChallenge && mode === 'forgot' && configLoaded && Boolean(configError)
   const showCaptcha = captchaEnabled
-    && captchaRequired
-    && !(mode === 'forgot' && (forgotUnavailable || forgotChecking || forgotConfigError))
   const visibleFieldKeys = [
     ...(verificationChallenge
       ? ['code']
