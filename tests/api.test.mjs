@@ -44,7 +44,7 @@ function solveCaptcha(dataUrl) {
   assert.match(dataUrl, /^data:image\/svg\+xml;base64,/)
   const svg = Buffer.from(dataUrl.split(',')[1], 'base64').toString('utf8')
   const lookup = new Map(Object.entries(CAPTCHA_GLYPHS).map(([char, rows]) => [rows.join(''), char]))
-  const groups = [...svg.matchAll(/<g transform="rotate\([^"]+\) translate\([^"]+\)" fill="[^"]+">([\s\S]*?)<\/g>/g)]
+  const groups = [...svg.matchAll(/<g transform="[^"]+" fill="[^"]+">([\s\S]*?)<\/g>/g)]
   let answer = ''
   for (const group of groups) {
     const grid = Array.from({ length: 7 }, () => Array(5).fill('.'))
@@ -73,6 +73,7 @@ async function fetchSolvedCaptcha(base) {
   assert.match(svg, /^<svg /)
   const answer = solveCaptcha(data.image)
   assert.equal(svg.includes('<text'), false, 'answer is rendered as pixel rects, not text')
+  assert.match(svg, /feDisplacementMap/)
   return { id: data.id, answer }
 }
 
@@ -186,12 +187,16 @@ async function startServer(extraEnv = {}, existingDataDir = null) {
     TELEGRAM_AUTO_WEBHOOK: 'false',
     EMAIL_DEV_MODE: '1',
     CAPTCHA_REQUIRED: '',
+    TURNSTILE_SITE_KEY: '',
+    TURNSTILE_SECRET_KEY: '',
+    TURNSTILE_VERIFY_URL: '',
+    TURNSTILE_ALLOWED_HOSTNAMES: '',
     ANTI_DDOS: '',
     ANTI_DDOS_IP_PER_MIN: '',
     ANTI_DDOS_GLOBAL_PER_MIN: '',
     ...extraEnv,
   }
-  const child = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(process.execPath, ['server/index.mjs'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
   let logs = ''
   child.stdout.on('data', (chunk) => { logs += chunk })
   child.stderr.on('data', (chunk) => { logs += chunk })
@@ -3485,6 +3490,136 @@ test('captcha protects registration, login and password reset', async (t) => {
       captchaId: forgotCaptcha.id,
       captchaAnswer: forgotCaptcha.answer,
     },
+  })
+  assert.equal(forgot.status, 200)
+  assert.equal(forgot.data.ok, true)
+})
+
+test('Cloudflare Turnstile protects registration, login and password reset', async (t) => {
+  const verifyRequests = []
+  const mock = http.createServer((req, res) => {
+    if (req.method !== 'POST' || req.url !== '/siteverify') {
+      res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"success":false}')
+      return
+    }
+    const chunks = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'))
+      const secret = params.get('secret') || ''
+      const response = params.get('response') || ''
+      verifyRequests.push({ secret, response })
+      res.setHeader('Content-Type', 'application/json')
+      if (response === 'unavailable') {
+        res.writeHead(503).end('{"success":false}')
+        return
+      }
+      if (secret !== 'turnstile-test-secret') {
+        res.end(JSON.stringify({ success: false, 'error-codes': ['invalid-input-secret'] }))
+        return
+      }
+      if (response === 'valid-token') {
+        res.end(JSON.stringify({ success: true, hostname: 'jewelcast.by', action: 'jewelcast-auth' }))
+        return
+      }
+      if (response === 'wrong-host') {
+        res.end(JSON.stringify({ success: true, hostname: 'evil.example', action: 'jewelcast-auth' }))
+        return
+      }
+      res.end(JSON.stringify({ success: false, 'error-codes': ['invalid-input-response'] }))
+    })
+  })
+  await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve))
+  const mockPort = mock.address().port
+  t.after(() => new Promise((resolve) => mock.close(resolve)))
+
+  const server = await startServer({
+    CAPTCHA_REQUIRED: '1',
+    REGISTRATION_2FA_REQUIRED: '0',
+    EMAIL_DEV_MODE: '1',
+    TURNSTILE_SITE_KEY: 'turnstile-test-site',
+    TURNSTILE_SECRET_KEY: 'turnstile-test-secret',
+    TURNSTILE_ALLOWED_HOSTNAMES: 'jewelcast.by',
+    TURNSTILE_VERIFY_URL: `http://127.0.0.1:${mockPort}/siteverify`,
+  })
+  t.after(() => server.stop())
+  const { base } = server
+
+  const configResponse = await fetch(`${base}/api/config`)
+  const config = await configResponse.json()
+  assert.equal(config.captcha.required, true)
+  assert.equal(config.captcha.provider, 'turnstile')
+  assert.equal(config.captcha.turnstileSiteKey, 'turnstile-test-site')
+  assert.equal(JSON.stringify(config).includes('turnstile-test-secret'), false)
+
+  const csp = (await fetch(`${base}/api/health`)).headers.get('content-security-policy') || ''
+  assert.match(csp, /script-src[^;]*https:\/\/challenges\.cloudflare\.com/)
+  assert.match(csp, /frame-src https:\/\/challenges\.cloudflare\.com/)
+  assert.equal(/'unsafe-inline'/.test(csp), false)
+
+  const client = createClient(base)
+  const payload = { email: 'turnstile-user@example.test', name: 'Тёрнстил Тест', password: 'turnstile-pass-123' }
+
+  const missing = await client.request('/api/auth/register', { method: 'POST', json: payload })
+  assert.equal(missing.status, 400)
+  assert.equal(missing.data.error, 'bad_captcha')
+
+  const wrong = await client.request('/api/auth/register', {
+    method: 'POST',
+    json: { ...payload, turnstileToken: 'wrong-token' },
+  })
+  assert.equal(wrong.status, 400)
+  assert.equal(wrong.data.error, 'bad_captcha')
+  assert.equal(verifyRequests.at(-1).secret, 'turnstile-test-secret')
+  assert.equal(verifyRequests.at(-1).response, 'wrong-token')
+
+  const wrongHost = await client.request('/api/auth/register', {
+    method: 'POST',
+    json: { ...payload, turnstileToken: 'wrong-host' },
+  })
+  assert.equal(wrongHost.status, 400)
+  assert.equal(wrongHost.data.error, 'bad_captcha')
+
+  const unavailable = await client.request('/api/auth/register', {
+    method: 'POST',
+    json: { ...payload, turnstileToken: 'unavailable' },
+  })
+  assert.equal(unavailable.status, 503)
+  assert.equal(unavailable.data.error, 'captcha_unavailable')
+
+  const registered = await client.request('/api/auth/register', {
+    method: 'POST',
+    json: { ...payload, turnstileToken: 'valid-token' },
+  })
+  assert.equal(registered.status, 200)
+  assert.equal(registered.data.user.email, payload.email)
+
+  await client.request('/api/auth/logout', { method: 'POST' })
+  const loginClient = createClient(base)
+  const loginNoToken = await loginClient.request('/api/auth/login', {
+    method: 'POST',
+    json: { email: payload.email, password: payload.password },
+  })
+  assert.equal(loginNoToken.status, 400)
+  assert.equal(loginNoToken.data.error, 'bad_captcha')
+
+  const loggedIn = await loginClient.request('/api/auth/login', {
+    method: 'POST',
+    json: { email: payload.email, password: payload.password, turnstileToken: 'valid-token' },
+  })
+  assert.equal(loggedIn.status, 200)
+  assert.equal(loggedIn.data.user.email, payload.email)
+
+  const forgotNoToken = await createClient(base).request('/api/auth/forgot-password', {
+    method: 'POST',
+    json: { email: payload.email },
+  })
+  assert.equal(forgotNoToken.status, 400)
+  assert.equal(forgotNoToken.data.error, 'bad_captcha')
+
+  const forgot = await createClient(base).request('/api/auth/forgot-password', {
+    method: 'POST',
+    json: { email: payload.email, turnstileToken: 'valid-token' },
   })
   assert.equal(forgot.status, 200)
   assert.equal(forgot.data.ok, true)

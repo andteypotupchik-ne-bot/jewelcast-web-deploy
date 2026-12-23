@@ -131,7 +131,7 @@ test('S3/R2 file backend stores, serves and deletes STL files', async (t) => {
     S3_FORCE_PATH_STYLE: 'true',
     MAX_PENDING_UPLOADS: '2',
   }
-  const child = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(process.execPath, ['server/index.mjs'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
   let logs = ''
   child.stdout.on('data', (chunk) => { logs += chunk })
   child.stderr.on('data', (chunk) => { logs += chunk })

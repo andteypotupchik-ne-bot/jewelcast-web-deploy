@@ -128,7 +128,9 @@
   SHA-256 встроенных `<script>`/`<style>` (если они есть) и добавляет их в
   `script-src`/`style-src`; при сборке внешними чанками (`dist/assets/*.js|css`) работает
   `'self'` без хешей. `connect-src` разрешает только `'self'`, `blob:` и origin
-  S3-хранилища (если настроено). `'unsafe-inline'` в `script-src`/`style-src` не
+  S3-хранилища (если настроено). При включённом Cloudflare Turnstile дополнительно
+  разрешены `https://challenges.cloudflare.com` в `script-src`/`connect-src` и
+  `frame-src` (для iframe виджета). `'unsafe-inline'` в `script-src`/`style-src` не
   добавляется. После пересборки `dist` сервер пересчитывает хеши по mtime/размеру файла.
   Service worker (`/sw.js`) не кеширует `/api/*`, запросы с `Authorization`/`Range` и
   кросс-доменные запросы; кешируются только оболочка и статика.
@@ -148,9 +150,12 @@
 - **Trust proxy.** `TRUST_PROXY` явно задаёт доверие `X-Forwarded-For` (`1/true/yes/on`
   или `0/false/no/off`). Если переменная пуста: `1` в production-like окружении, когда
   задан `RENDER`/`RENDER_EXTERNAL_URL` или `HOST` равен `127.0.0.1`/`localhost`/`::1`;
-  иначе `0`. За одним reverse-proxy (HB.BY/ISPmanager, Render, nginx) нужно `1`, иначе все
-  клиенты получат IP прокси и rate limit/аудит будут некорректны; при прямом доступе к
-  порту (docker-compose) — `0`, иначе клиент подделает IP через `X-Forwarded-For`.
+  в остальном production-like (например, HB.BY) доверяем `X-Forwarded-For` только если
+  TCP-соединение пришло с loopback-адреса (`127.*`/`::1`) — это покрывает локальный nginx
+  на том же хосте и не даёт внешнему клиенту подделать IP; в остальных случаях `0`.
+  За одним внешним reverse-proxy (Render/nginx на другой машине) нужно явно `1`, иначе
+  все клиенты получат IP прокси и rate limit/аудит будут некорректны; при прямом доступе
+  к порту (docker-compose) — `0`.
 - **Основные лимиты.**
   - вход: 100/10 мин на IP, 20/10 мин на IP+email, 50/10 мин на email;
   - регистрация: 20/10 мин на IP, 5/10 мин на email+IP, 5/час на email; подтверждение
@@ -200,14 +205,30 @@
     (не рекомендуется в production);
   - это прикладной слой: волюметрический DDoS и L7-флуд следует дополнительно принимать
     средствами хостинга/обратного прокси (nginx/ISPmanager, при необходимости CDN/WAF);
-    для корректных лимитов за reverse-proxy нужен `TRUST_PROXY=1`.
-- **Встроенная капча** (`server/captcha.mjs`, без внешних сервисов и ключей):
+    для корректных лимитов за локальным reverse-proxy `X-Forwarded-For` доверяется
+    автоматически только для loopback-подключений; для внешнего прокси нужен явный
+    `TRUST_PROXY=1`.
+- **Капча.** Основной провайдер — **Cloudflare Turnstile** (если заданы
+  `TURNSTILE_SITE_KEY` и `TURNSTILE_SECRET_KEY` или файл `server/data/turnstile.json`):
+  на лендинге рендерится виджет Turnstile (`script`/`frame-src` — только
+  `https://challenges.cloudflare.com`), а сервер проверяет токен через
+  `POST https://challenges.cloudflare.com/turnstile/v0/siteverify` с секретом, проверкой
+  `success` и `hostname` из белого списка (`TURNSTILE_ALLOWED_HOSTNAMES`, по умолчанию
+  `jewelcast.by` и `www.jewelcast.by`), таймаутом 8 секунд и ограничением частоты
+  проверок 120/10 минут на IP. Секрет Turnstile никогда не отдаётся клиенту (в
+  `/api/config` только `provider: "turnstile"` и публичный `siteKey`). При недоступности
+  Cloudflare возвращается `503 captcha_unavailable` без пропуска проверки. Файл
+  `server/data/turnstile.json` лежит вне HTTP-доступа (как `db.json`) и читается при
+  старте; переменные окружения имеют приоритет.
+- **Встроенная капча (fallback, если ключи Turnstile не заданы)** (`server/captcha.mjs`,
+  без внешних сервисов и ключей):
   `GET /api/captcha` выдаёт одноразовое задание `{ id, image, expiresIn }` — SVG
-  `data:image/svg+xml` из 5 пиксельных символов (`A-Z` без I/O и цифры `2-9`) с шумом,
-  случайными поворотами и линиями; ответ хранится только в памяти сервера (`Map`,
-  TTL 5 минут, лимит 20 000 заданий, выдача ограничена 120/10 минут на IP), в JSON и
-  разметке не возвращается и сгорает при любой попытке проверки. Сравнение ответа —
-  без учёта регистра через `timingSafeEqual`. При `CAPTCHA_REQUIRED` (по умолчанию
+  `data:image/svg+xml` из 5 пиксельных символов (`A-Z` без I/O и цифры `2-9`) с
+  случайными поворотами/масштабом/наклоном, шумовыми дугами, ложными штрихами и
+  SVG-фильтром `feTurbulence`/`feDisplacementMap`; ответ хранится в памяти сервера только
+  как солёный SHA-256-хеш (`Map`, TTL 5 минут, лимит 20 000 заданий, выдача ограничена
+  120/10 минут на IP), в JSON и разметке не возвращается и сгорает при любой попытке
+  проверки. Сравнение ответа — без учёта регистра через `timingSafeEqual`. При `CAPTCHA_REQUIRED` (по умолчанию
   включена в production-like окружении; `0/false` — отключить, в тестах выключена)
   капча обязательна для `POST /api/auth/register`, `/api/auth/login` и
   `/api/auth/forgot-password`; без неё или с неверным/повторным кодом возвращается
@@ -366,8 +387,8 @@
   портфолио и кадры 2D-оборота хранятся с расширением `.bin` (не попадают под статический
   whitelist nginx),
   а серверный код вынесен в `.mjs` — на HB.BY nginx отдаёт существующие `.js` из docroot
-  напрямую, поэтому `server/index.js` содержит только `import './main.mjs'`, а старые
-  `server/*.js` удаляются при деплое. `node_modules` на HB.BY вынесен за docroot
+  напрямую, поэтому точка входа — `server/index.mjs` (импорт `./main.mjs`), а все
+  `server/*.js` удаляются при деплое и не отдаются по HTTP. `node_modules` на HB.BY вынесен за docroot
   (`/node_modules` в корне FTP-аккаунта, он же родительский каталог для Node), поэтому
   сторонние `.js`-пакеты тоже не отдаются nginx статически; JS-бандлы из `dist/` —
   публичный клиентский код, не серверные секреты.

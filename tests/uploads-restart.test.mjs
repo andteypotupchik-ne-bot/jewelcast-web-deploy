@@ -66,7 +66,7 @@ function startFakeS3() {
 
 async function startServer(dataDir, env) {
   const port = await freePort()
-  const child = spawn(process.execPath, ['server/index.js'], {
+  const child = spawn(process.execPath, ['server/index.mjs'], {
     cwd: ROOT,
     env: {
       ...process.env,

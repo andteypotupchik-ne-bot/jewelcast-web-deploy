@@ -5,6 +5,7 @@ import { api } from '../api'
 import Logo from '../components/ui/Logo'
 import { Spinner } from '../components/ui/Bits'
 import CaptchaField, { useCaptcha } from '../components/ui/CaptchaField'
+import TurnstileField, { useTurnstile } from '../components/ui/TurnstileField'
 import { EyeIcon, EyeOffIcon } from '../components/ui/icons'
 
 const bullets = [
@@ -125,7 +126,7 @@ function fieldForError(code) {
   if (code === 'bad_name') return 'name'
   if (code === 'bad_email' || code === 'email_taken') return 'email'
   if (code === 'bad_password' || code === 'bad_credentials') return 'password'
-  if (code === 'bad_captcha') return 'captcha'
+  if (code === 'bad_captcha' || code === 'captcha_unavailable') return 'captcha'
   return 'form'
 }
 
@@ -176,6 +177,8 @@ export default function Landing() {
   const [notice, setNotice] = useState('')
   const [emailConfigured, setEmailConfigured] = useState(false)
   const [captchaRequired, setCaptchaRequired] = useState(false)
+  const [captchaProvider, setCaptchaProvider] = useState('builtin')
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState('')
   const [supportEmail, setSupportEmail] = useState('')
   const [configLoaded, setConfigLoaded] = useState(false)
   const [configError, setConfigError] = useState('')
@@ -211,6 +214,9 @@ export default function Landing() {
         setConfigError('')
         setEmailConfigured(Boolean(data.email?.configured))
         setCaptchaRequired(Boolean(data.captcha?.required))
+        const provider = data.captcha?.provider === 'turnstile' && data.captcha?.turnstileSiteKey ? 'turnstile' : 'builtin'
+        setCaptchaProvider(provider)
+        setTurnstileSiteKey(provider === 'turnstile' ? String(data.captcha.turnstileSiteKey) : '')
         const support = typeof data.supportEmail === 'string' ? data.supportEmail.trim() : ''
         setSupportEmail(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(support) ? support : '')
       })
@@ -269,7 +275,16 @@ export default function Landing() {
   }, [registrationChallenge, twoFactorChallenge, forgotSent])
 
   const captchaEnabled = captchaRequired && !blocked && !hasChallenge
-  const captcha = useCaptcha(captchaEnabled, mode)
+  const turnstileEnabled = captchaEnabled && captchaProvider === 'turnstile'
+  const turnstile = useTurnstile(turnstileEnabled, turnstileSiteKey, mode)
+  const captcha = useCaptcha(captchaEnabled && !turnstileEnabled, mode)
+
+  useEffect(() => {
+    if (turnstile.token && error && errorField === 'captcha') {
+      setError('')
+      setErrorField('')
+    }
+  }, [turnstile.token, error, errorField])
 
   if (loading) {
     return (
@@ -394,21 +409,34 @@ export default function Landing() {
       }
     }
     if (!verificationChallenge && captchaRequired) {
-      if (captcha.loading) {
-        showError('Дождитесь загрузки проверочного кода', 'captcha')
-        return
-      }
-      if (!captcha.id) {
-        showError(captcha.error || 'Обновите проверочный код и попробуйте снова', 'captcha')
-        return
-      }
-      if (!captcha.answer.trim()) {
-        showError('Введите код с картинки', 'captcha')
-        return
+      if (captchaProvider === 'turnstile') {
+        if (turnstile.loading) {
+          showError('Дождитесь загрузки проверки безопасности', 'captcha')
+          return
+        }
+        if (!turnstile.token) {
+          showError(turnstile.error || 'Подтвердите, что вы не робот', 'captcha')
+          return
+        }
+      } else {
+        if (captcha.loading) {
+          showError('Дождитесь загрузки проверочного кода', 'captcha')
+          return
+        }
+        if (!captcha.id) {
+          showError(captcha.error || 'Обновите проверочный код и попробуйте снова', 'captcha')
+          return
+        }
+        if (!captcha.answer.trim()) {
+          showError('Введите код с картинки', 'captcha')
+          return
+        }
       }
     }
     const captchaPayload = captchaRequired && !verificationChallenge
-      ? { captchaId: captcha.id, captchaAnswer: captcha.answer.trim() }
+      ? (captchaProvider === 'turnstile'
+        ? { turnstileToken: turnstile.token }
+        : { captchaId: captcha.id, captchaAnswer: captcha.answer.trim() })
       : {}
     setBusy(true)
     try {
@@ -449,7 +477,10 @@ export default function Landing() {
         })
         setNow(sentAt)
         setForm((current) => ({ ...current, password: '' }))
-        if (captchaRequired) void captcha.refresh()
+        if (captchaRequired) {
+          if (captchaProvider === 'turnstile') turnstile.reset()
+          else void captcha.refresh()
+        }
         return
       }
       if (mode === 'login') {
@@ -492,7 +523,10 @@ export default function Landing() {
     } catch (err) {
       const code = err?.data?.error
       const wasChallenge = Boolean(registrationChallenge || twoFactorChallenge)
-      if (captchaRequired && !wasChallenge && captcha.id) void captcha.refresh()
+      if (captchaRequired && !wasChallenge) {
+        if (captchaProvider === 'turnstile') turnstile.reset()
+        else if (captcha.id) void captcha.refresh()
+      }
       if (code === 'account_blocked') {
         setTwoFactorChallenge(null)
         setRegistrationChallenge(null)
@@ -518,7 +552,7 @@ export default function Landing() {
           : 'Регистрация временно недоступна: отправка писем не настроена. Попробуйте позже.'
       }
       let field = 'form'
-      if (code === 'bad_captcha') {
+      if (code === 'bad_captcha' || code === 'captcha_unavailable') {
         field = 'captcha'
       } else if (wasChallenge) {
         field = code === 'bad_two_factor_code' || code === 'rate_limited' ? 'code' : 'form'
@@ -920,15 +954,22 @@ export default function Landing() {
                     )}
 
                     {showCaptcha && (
-                      <CaptchaField
-                        captcha={captcha}
-                        inputRef={captchaInputRef}
-                        disabled={busy}
-                        error={fieldError('captcha')}
-                        onInput={() => {
-                          if (error && errorField === 'captcha') clearError()
-                        }}
-                      />
+                      captchaProvider === 'turnstile' ? (
+                        <TurnstileField
+                          turnstile={turnstile}
+                          error={fieldError('captcha')}
+                        />
+                      ) : (
+                        <CaptchaField
+                          captcha={captcha}
+                          inputRef={captchaInputRef}
+                          disabled={busy}
+                          error={fieldError('captcha')}
+                          onInput={() => {
+                            if (error && errorField === 'captcha') clearError()
+                          }}
+                        />
+                      )
                     )}
 
                     {mode === 'forgot' && forgotSent && (
@@ -980,7 +1021,9 @@ export default function Landing() {
                 {!forgotUnavailable && !forgotChecking && !forgotConfigError && (
                   <button
                     type="submit"
-                    disabled={busy || forgotSubmitBlocked || (showCaptcha && captcha.loading && !captcha.id)}
+                    disabled={busy || forgotSubmitBlocked || (showCaptcha && (captchaProvider === 'turnstile'
+                      ? (turnstile.loading && !turnstile.token)
+                      : (captcha.loading && !captcha.id)))}
                     className="w-full h-11 rounded-lg bg-silver text-bg font-semibold text-sm hover:opacity-90 transition disabled:opacity-50 flex items-center justify-center gap-2"
                   >
                     {busy && <Spinner className="w-4 h-4" label="" />}

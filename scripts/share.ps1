@@ -94,7 +94,7 @@ if (!(Test-Api)) {
   Write-Host 'Запускаю сервер на 0.0.0.0 (DEMO_READONLY=1, NODE_ENV не меняется)...'
   $env:HOST = '0.0.0.0'
   $env:DEMO_READONLY = '1'
-  Start-Process -FilePath 'node' -ArgumentList 'server/index.js' -WorkingDirectory $root -WindowStyle Hidden
+  Start-Process -FilePath 'node' -ArgumentList 'server/index.mjs' -WorkingDirectory $root -WindowStyle Hidden
   Start-Sleep -Seconds 2
   if (!(Test-Api)) { throw 'Сервер не запустился. Проверьте, установлен ли Node.js и свободен ли порт 3001.' }
 } else {

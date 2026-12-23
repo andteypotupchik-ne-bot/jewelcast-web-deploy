@@ -30,8 +30,11 @@
 2. Выложить на хостинг изменённые `server/*.mjs` (включая новые `server/captcha.mjs` и
    `server/secrets.mjs`, а также
    короткую точку входа
-   `server/index.js`; старые `server/*.js`, кроме `index.js`, удалить — nginx на HB.BY
-   отдаёт существующие `.js` из docroot напрямую), `server/demo-strict-frames/*.bin`
+   `server/index.mjs`; все старые `server/*.js`, включая `server/index.js`, удалить —
+   nginx на HB.BY отдаёт существующие `.js` из docroot напрямую), `package.json` и
+   `package-lock.json` (из `package.json` PM2 запускает `npm start` →
+   `node server/index.mjs`, а `overrides` фиксирует пропатченный
+   `postcss-selector-parser`), `server/demo-strict-frames/*.bin`
    (108 предрендеренных кадров постоянной демо-ссылки `/v/demo-strict`: 3×16 проекций +
    12×5 свободного обзора), новые/изменённые
    `scripts/*.mjs` и
@@ -39,7 +42,8 @@
    `sw.js`, иконки, `og-cover.png`, `logo-mark.*`, шрифты, `robots.txt`. Нельзя оставлять
    старый `index.html` без новых файлов в `dist/assets/` — приложение не найдёт чанки.
    Серверный код специально хранится в `.mjs`: `.js`-файлы в docroot nginx может отдать
-   напрямую как статику (поэтому в `server/index.js` только импорт `./main.mjs`).
+   напрямую как статику (поэтому точка входа — `server/index.mjs` с импортом `./main.mjs`,
+   а `.js` в `server/` после деплоя не должно оставаться вовсе).
    Зависимости `node_modules` тоже держим **вне docroot**: на HB.BY папка перенесена из
    `/www/jewelcast.by/node_modules` в корень FTP-аккаунта `/node_modules`
    (`/var/www/u48112-0406/data/node_modules`); Node находит их как пакеты из родительского
@@ -140,7 +144,7 @@
 - `HOST=0.0.0.0`, `PORT` (на хостинге/платформе обычно задаётся окружением; локально `3001`).
 - `APP_URL` — **обязателен в production**: публичный https-URL приложения без завершающего `/`. Из него строятся ссылки в письмах (подтверждение, сброс пароля, 2FA), ссылки/подсказки Telegram и `setWebhook`. Без `APP_URL` в production ссылки не строятся (на Render как fallback используется `RENDER_EXTERNAL_URL`).
 - `SUPPORT_EMAIL` — контактный email на страницах политики/условий и Reply-To для писем.
-- `TRUST_PROXY` — доверие `X-Forwarded-For`: `1/true/yes/on` или `0/false/no/off`. Если пусто — авто: `1` в production-like окружении при заданном `RENDER`/`RENDER_EXTERNAL_URL` или `HOST` равном `127.0.0.1`/`localhost`/`::1`, иначе `0`. За одним reverse-proxy (HB.BY/ISPmanager, Render, nginx) при необходимости ставьте `1`; при прямом доступе к порту (docker-compose) — `0`, иначе клиент может подделать IP в rate limit. На HB.BY для анти-DDoS-лимитов и капчи важно, чтобы `req.ip` был реальным IP клиента (`TRUST_PROXY=1` за nginx).
+- `TRUST_PROXY` — доверие `X-Forwarded-For`: `1/true/yes/on` или `0/false/no/off`. Если пусто — авто: `1` при `RENDER`/`RENDER_EXTERNAL_URL` или `HOST` равном `127.0.0.1`/`localhost`/`::1`; в остальном production-like доверяем заголовку только для loopback-подключений (локальный nginx на том же хосте), а внешние прямые клиенты IP подделать не могут. За внешним reverse-proxy при необходимости явно ставьте `1`; при прямом доступе к порту (docker-compose) — `0`. На HB.BY локальный nginx приходит с loopback, поэтому `req.ip` для анти-DDoS-лимитов, капчи и аудита берётся из `X-Forwarded-For` безопасно.
 - `COOKIE_SECURE` — пусто = авто (`Secure`-cookie в production-like); `1` — включить принудительно; `0` — отключить (только локально/HTTP-туннель). В production-like также включает HSTS.
 - `DEMO_READONLY` — демо-аккаунт только для чтения; пусто = авто (включён в production-like), `0` — отключить.
 
@@ -169,8 +173,10 @@
 
 **Защита от ботов, капча и анти-DDoS**
 
-- `CAPTCHA_REQUIRED` — встроенная SVG-капча на входе, регистрации и восстановлении пароля (пусто = авто: включена в production-like окружении; `1/true` — включить; `0/false` — отключить). Задания хранятся в памяти процесса (`GET /api/captcha`), одноразовые, TTL 5 минут; внешние сервисы и ключи не нужны.
-- `ANTI_DDOS` — прикладной антибот/анти-DDoS-фильтр (по умолчанию включён; `0/false` — отключить, не рекомендуется в production). Отсекает сканеров/вредные пути, ограничивает частоту и одновременные запросы.
+- `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` — ключи Cloudflare Turnstile для виджета. Если оба заданы (через env или файл `server/data/turnstile.json` с полями `siteKey`/`secretKey`, права 600, из HTTP недоступен), включается Cloudflare Turnstile: виджет на лендинге и серверная проверка `siteverify` с проверкой `hostname`; `TURNSTILE_ALLOWED_HOSTNAMES` (по умолчанию `jewelcast.by,www.jewelcast.by`). Без ключей используется встроенная SVG-капча как fallback. На HB.BY ключи удобно положить в `/www/jewelcast.by/server/data/turnstile.json` (не коммитить в git; env имеет приоритет) и перезапустить Node.
+- `TURNSTILE_VERIFY_URL` — необязательный override URL `siteverify` (только для тестов/локального mock; по умолчанию `https://challenges.cloudflare.com/turnstile/v0/siteverify`).
+- `CAPTCHA_REQUIRED` — требовать капчу (Turnstile или встроенную fallback) на входе, регистрации и восстановлении пароля (пусто = авто: включена в production-like окружении или при заданных ключах Turnstile; `1/true` — включить; `0/false` — отключить). При Turnstile секрет хранится только на сервере; при недоступности Cloudflare возвращается `503 captcha_unavailable`.
+- `ANTI_DDOS` — прикладной антибот/анти-DDoS-фильтр (по умолчанию включён; `0/false` — отключить, не рекомендуется в production). Отсекает сканеров/вредные пути, ограничивает частоту и одновременные запросы; лимиты считаются до отсечки сканеров.
 - `ANTI_DDOS_IP_PER_MIN` (по умолчанию `600`), `ANTI_DDOS_GLOBAL_PER_MIN` (`12000`) — лимиты запросов за минуту на IP и на весь процесс; при превышении `429 rate_limited` и `Retry-After`.
 - `ANTI_DDOS_IP_CONCURRENCY` (`128`), `ANTI_DDOS_GLOBAL_CONCURRENCY` (`1024`) — лимиты одновременных запросов с IP и всего; при превышении `503 server_busy`. `MAX_CONNECTIONS` (`2048`) — максимум TCP-соединений сервера. Волюметрический DDoS принимает хостинг/reverse-proxy/CDN; для корректных лимитов за nginx нужен `TRUST_PROXY=1`.
 

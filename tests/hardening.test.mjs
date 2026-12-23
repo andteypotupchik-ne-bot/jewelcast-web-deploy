@@ -51,12 +51,16 @@ async function startServer(extraEnv = {}, existingDataDir = null) {
     TELEGRAM_AUTO_WEBHOOK: 'false',
     EMAIL_DEV_MODE: '1',
     CAPTCHA_REQUIRED: '',
+    TURNSTILE_SITE_KEY: '',
+    TURNSTILE_SECRET_KEY: '',
+    TURNSTILE_VERIFY_URL: '',
+    TURNSTILE_ALLOWED_HOSTNAMES: '',
     ANTI_DDOS: '',
     ANTI_DDOS_IP_PER_MIN: '',
     ANTI_DDOS_GLOBAL_PER_MIN: '',
     ...extraEnv,
   }
-  const child = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(process.execPath, ['server/index.mjs'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
   let logs = ''
   child.stdout.on('data', (chunk) => { logs += chunk })
   child.stderr.on('data', (chunk) => { logs += chunk })

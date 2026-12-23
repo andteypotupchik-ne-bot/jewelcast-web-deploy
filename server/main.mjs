@@ -78,7 +78,8 @@ import {
   generateRecoveryCodes,
   hashRecoveryCodes,
 } from './twofactor.mjs'
-import { createCaptcha, verifyCaptchaAnswer } from './captcha.mjs'
+import { createCaptcha, hashCaptchaAnswer, verifyCaptchaHash } from './captcha.mjs'
+import { loadTurnstileConfig, verifyTurnstileToken } from './turnstile.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(__dirname, '..')
@@ -142,10 +143,15 @@ const TWO_FACTOR_MAX_ATTEMPTS = 5
 const PENDING_REGISTRATION_TTL_MS = 10 * 60 * 1000
 const PENDING_REGISTRATION_MAX_ATTEMPTS = 5
 const IS_TEST_ENV = process.env.NODE_ENV === 'test'
+const CAPTCHA_STORE_MAX = 20_000
+const TURNSTILE_CONFIG = loadTurnstileConfig()
+const TURNSTILE_ENABLED = TURNSTILE_CONFIG.enabled
+const CAPTCHA_PROVIDER = TURNSTILE_ENABLED ? 'turnstile' : 'builtin'
 const CAPTCHA_REQUIRED = process.env.CAPTCHA_REQUIRED === '1' || process.env.CAPTCHA_REQUIRED === 'true'
   ? true
-  : (process.env.CAPTCHA_REQUIRED === '0' || process.env.CAPTCHA_REQUIRED === 'false' ? false : isProductionLike)
-const CAPTCHA_STORE_MAX = 20_000
+  : (process.env.CAPTCHA_REQUIRED === '0' || process.env.CAPTCHA_REQUIRED === 'false'
+    ? false
+    : (isProductionLike || TURNSTILE_ENABLED))
 const ANTI_DDOS_ENABLED = !(process.env.ANTI_DDOS === '0' || process.env.ANTI_DDOS === 'false')
 const ANTI_DDOS_IP_PER_MIN = Math.max(1, Math.floor(envNumber('ANTI_DDOS_IP_PER_MIN', IS_TEST_ENV ? 100000 : 600)))
 const ANTI_DDOS_GLOBAL_PER_MIN = Math.max(1, Math.floor(envNumber('ANTI_DDOS_GLOBAL_PER_MIN', IS_TEST_ENV ? 1000000 : 12000)))
@@ -163,7 +169,26 @@ const trustProxyDefault = isProductionLike && (
   Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL)
   || ['127.0.0.1', 'localhost', '::1'].includes(String(HOST).toLowerCase())
 )
-app.set('trust proxy', (trustProxyExplicit ?? trustProxyDefault) ? 1 : false)
+function isLoopbackProxyAddress(address) {
+  const value = String(address || '').trim().toLowerCase()
+  return value === '::1'
+    || value === 'localhost'
+    || value.startsWith('127.')
+    || value.startsWith('::ffff:127.')
+}
+
+let trustProxySetting = false
+if (trustProxyExplicit !== null) {
+  trustProxySetting = trustProxyExplicit ? 1 : false
+} else if (trustProxyDefault) {
+  trustProxySetting = 1
+} else if (isProductionLike) {
+  // За локальным reverse-proxy (nginx на том же хосте) доверяем X-Forwarded-For
+  // только если TCP-соединение пришло с loopback; прямой внешний клиент подделать
+  // заголовок не сможет.
+  trustProxySetting = isLoopbackProxyAddress
+}
+app.set('trust proxy', trustProxySetting)
 
 let sentry = null
 const metrics = {
@@ -258,13 +283,15 @@ function currentContentSecurityPolicy() {
   const styleCsp = hashes.styles.length
     ? `'self' ${hashes.styles.join(' ')}`
     : "'self'"
+  const turnstileOrigin = TURNSTILE_ENABLED ? ' https://challenges.cloudflare.com' : ''
   const value = [
     "default-src 'self'",
-    `script-src ${scriptCsp}`,
+    `script-src ${scriptCsp}${turnstileOrigin}`,
     `style-src ${styleCsp}`,
     "img-src 'self' data: blob:",
     "font-src 'self' data:",
-    `connect-src 'self' blob:${uploadConnectOrigin ? ` ${uploadConnectOrigin}` : ''}`,
+    `connect-src 'self' blob:${uploadConnectOrigin ? ` ${uploadConnectOrigin}` : ''}${turnstileOrigin}`,
+    ...(TURNSTILE_ENABLED ? ['frame-src https://challenges.cloudflare.com'] : []),
     "worker-src 'self'",
     "object-src 'none'",
     "base-uri 'self'",
@@ -561,17 +588,34 @@ function pruneCaptchaChallenges(now) {
   }
 }
 
-function requireCaptcha(req, res) {
+async function requireCaptcha(req, res) {
   if (!CAPTCHA_REQUIRED) return true
   if (!checkRateLimit(`captcha-check:${req.ip}`, 120, 10 * 60 * 1000)) {
     res.status(429).json({ error: 'rate_limited', message: 'Слишком много проверок. Попробуйте позже.' })
+    return false
+  }
+  if (TURNSTILE_ENABLED) {
+    const token = String(req.body?.turnstileToken || '').trim()
+    if (!token) {
+      res.status(400).json({ error: 'bad_captcha', message: 'Подтвердите, что вы не робот.' })
+      return false
+    }
+    const result = await verifyTurnstileToken({ token, config: TURNSTILE_CONFIG })
+    if (result.ok) return true
+    if (result.unavailable) {
+      res.status(503).json({ error: 'captcha_unavailable', message: 'Проверка безопасности временно недоступна. Попробуйте через несколько секунд.' })
+      return false
+    }
+    res.status(400).json({ error: 'bad_captcha', message: 'Проверка не пройдена. Подтвердите, что вы не робот, и попробуйте снова.' })
     return false
   }
   const id = String(req.body?.captchaId || '').trim().slice(0, 128)
   const challenge = id ? captchaChallenges.get(id) : null
   // Одноразовость: любая попытка проверки сжигает задание, даже если ответ неверный.
   if (id) captchaChallenges.delete(id)
-  const valid = Boolean(challenge) && challenge.expiresAt > Date.now() && verifyCaptchaAnswer(challenge.answer, req.body?.captchaAnswer)
+  const valid = Boolean(challenge)
+    && challenge.expiresAt > Date.now()
+    && verifyCaptchaHash(challenge.answerHash, challenge.salt, req.body?.captchaAnswer)
   if (valid) return true
   res.status(400).json({
     error: 'bad_captcha',
@@ -2915,13 +2959,18 @@ app.get('/api/captcha', (req, res) => {
   }
   const now = Date.now()
   pruneCaptchaChallenges(now)
-  const captcha = createCaptcha()
-  captchaChallenges.set(captcha.id, { answer: captcha.answer, expiresAt: captcha.expiresAt })
+  const salt = crypto.randomBytes(16).toString('hex')
+  const challenge = createCaptcha()
+  captchaChallenges.set(challenge.id, {
+    answerHash: hashCaptchaAnswer(challenge.answer, salt),
+    salt,
+    expiresAt: challenge.expiresAt,
+  })
   res.setHeader('Cache-Control', 'no-store')
   res.json({
-    id: captcha.id,
-    image: captcha.image,
-    expiresIn: Math.max(1, Math.floor((captcha.expiresAt - now) / 1000)),
+    id: challenge.id,
+    image: challenge.image,
+    expiresIn: Math.max(1, Math.floor((challenge.expiresAt - now) / 1000)),
   })
 })
 
@@ -2938,7 +2987,7 @@ app.post('/api/auth/register', async (req, res) => {
   if (name.length < 2) return res.status(400).json({ error: 'bad_name', message: 'Укажите имя' })
   if (password.length < 8) return res.status(400).json({ error: 'bad_password', message: 'Пароль минимум 8 символов' })
   if (password.length > 200) return res.status(400).json({ error: 'bad_password', message: 'Пароль слишком длинный' })
-  if (!requireCaptcha(req, res)) return
+  if (!(await requireCaptcha(req, res))) return
   if (!checkRateLimit(`register-email-ip:${email}:${req.ip}`, 5, 10 * 60 * 1000)
     || !checkRateLimit(`register-email-global:${email}`, 5, 60 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток регистрации. Попробуйте позже.' })
@@ -3094,7 +3143,7 @@ app.post('/api/auth/login', async (req, res) => {
   ) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток входа. Попробуйте позже.' })
   }
-  if (!requireCaptcha(req, res)) return
+  if (!(await requireCaptcha(req, res))) return
   if (!password || password.length > 200) {
     return res.status(401).json({ error: 'bad_credentials', message: 'Неверный email или пароль' })
   }
@@ -3274,7 +3323,7 @@ app.post('/api/auth/forgot-password', async (req, res) => {
   if (!isValidEmailAddress(email)) {
     return res.status(400).json({ error: 'bad_email', message: 'Укажите корректный email' })
   }
-  if (!requireCaptcha(req, res)) return
+  if (!(await requireCaptcha(req, res))) return
   if (
     !checkRateLimit(`forgot-email:${req.ip}:${email}`, 5, 10 * 60 * 1000)
     || !checkRateLimit(`forgot-email-global:${email}`, 10, 60 * 60 * 1000)
@@ -4243,7 +4292,11 @@ app.get('/api/config', (req, res) => {
     telegram: { configured: status.configured, botUsername: status.botUsername },
     email: { configured: canDeliverEmail() },
     uploads: { direct: isS3Configured() },
-    captcha: { required: CAPTCHA_REQUIRED },
+    captcha: {
+      required: CAPTCHA_REQUIRED,
+      provider: CAPTCHA_PROVIDER,
+      turnstileSiteKey: TURNSTILE_ENABLED ? TURNSTILE_CONFIG.siteKey : '',
+    },
     supportEmail: process.env.SUPPORT_EMAIL || '',
   })
 })
