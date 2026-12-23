@@ -9,10 +9,10 @@
   },
   "scripts": {
     "dev": "vite",
-    "server": "node server/index.mjs",
+    "server": "node --env-file=server/runtime.env --env-file-if-exists=server/.env.production --v8-pool-size=1 server/index.mjs",
     "dev:all": "concurrently -k -n api,web \"npm:server\" \"npm:dev\"",
     "build": "vite build",
-    "start": "node server/index.mjs",
+    "start": "node --env-file=server/runtime.env --env-file-if-exists=server/.env.production --v8-pool-size=1 server/index.mjs",
     "lint": "oxlint",
     "test": "node --test tests",
     "backup": "node scripts/backup-db.mjs",

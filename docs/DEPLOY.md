@@ -33,8 +33,12 @@
    `server/index.mjs`; все старые `server/*.js`, включая `server/index.js`, удалить —
    nginx на HB.BY отдаёт существующие `.js` из docroot напрямую), `package.json` и
    `package-lock.json` (из `package.json` PM2 запускает `npm start` →
-   `node server/index.mjs`, а `overrides` фиксирует пропатченный
-   `postcss-selector-parser`), `server/demo-strict-frames/*.bin`
+   `node --env-file=server/runtime.env --env-file-if-exists=server/.env.production --v8-pool-size=1 server/index.mjs`,
+   а `overrides` фиксирует пропатченный
+   `postcss-selector-parser`), `server/runtime.env`
+   (`UV_THREADPOOL_SIZE=1`; вместе с `--v8-pool-size=1` это обязательный обход
+   жёсткого лимита потоков на HB.BY — без него первый же запрос к статике
+   роняет процесс с `SIGABRT`), `server/demo-strict-frames/*.bin`
    (108 предрендеренных кадров постоянной демо-ссылки `/v/demo-strict`: 3×16 проекций +
    12×5 свободного обзора), новые/изменённые
    `scripts/*.mjs` и
@@ -51,11 +55,18 @@
    `npm install`/`npm ci` в каталоге сайта (или кнопку Npm install в ISPmanager), после
    установки перенесите появившуюся `node_modules` обратно за docroot и перезапустите
    приложение (`mv /www/jewelcast.by/node_modules /node_modules` через FTP/панель).
+   Продовые переменные окружения (`NODE_ENV`, `HOST`, `APP_URL`, `ADMIN_EMAILS`,
+   `SUPPORT_EMAIL`, `EMAIL_*`, `SMTP_*`) хранятся **только на хостинге** в
+   `server/.env.production` (chmod 600, не в git; локально его нет, флаг
+   `--env-file-if-exists` это допускает). При деплое этот файл не перезаписывать и не
+   удалять. Если он пропал, `/api/config` вернёт пустой `supportEmail` и
+   `email.configured: false`, а владельцы из `ADMIN_EMAILS` перестанут быть защищены.
 3. Перезапустить Node-процесс приложения. При перезаписи файлов на работающем сервере
    загружать их в отдельный каталог и переименовывать (FTP `rename`), затем перезапускать
    процесс; cron-задачу ежедневного бэкапа (`backup-daily`) не трогать.
-4. Проверить: `GET /api/health` (`200 ok`), `/v/demo-link` (OG + редирект + 3D), `/v/demo-strict`
-   (защищённые 2D-проекции), `/p/demo-designer`
+4. Проверить: `GET /api/health` (`200 ok`), `GET /api/config` (провайдер капчи и
+   непустые `supportEmail`/`email.configured` на проде), `/v/demo-link` (OG + редирект + 3D),
+   `/v/demo-strict` (защищённые 2D-проекции), `/p/demo-designer`
    (OG + редирект), `/manifest.webmanifest`, `/sw.js`, файл из `dist/assets/`, вход в кабинет,
    библиотеку, рабочее место модели и `/#/admin`.
 
