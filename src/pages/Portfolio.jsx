@@ -795,7 +795,7 @@ export default function Portfolio() {
   usePageMeta({
     title: seoTitle,
     description: seoDescription,
-    noindex: Boolean(state.notFound || (!state.loading && !designer)),
+    noindex: Boolean(state.notFound),
     canonical: seoCanonical,
   })
 

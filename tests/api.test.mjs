@@ -448,6 +448,7 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
         assert.equal(robots.status, 200)
         const robotsText = await robots.text()
         assert.match(robotsText, /Disallow: \/api\//)
+        assert.match(robotsText, /Allow: \/api\/portfolio\//)
         assert.match(robotsText, /Sitemap: .*\/sitemap\.xml/)
       }
       if (fs.existsSync(path.join(ROOT, 'dist', 'index.html'))) {

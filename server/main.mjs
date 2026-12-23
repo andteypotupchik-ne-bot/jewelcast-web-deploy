@@ -7585,6 +7585,8 @@ function seoRobotsText(base) {
   const lines = [
     'User-agent: *',
     'Allow: /',
+    'Allow: /api/portfolio/',
+    'Allow: /api/config',
     'Disallow: /api/',
     'Disallow: /library',
     'Disallow: /model/',
