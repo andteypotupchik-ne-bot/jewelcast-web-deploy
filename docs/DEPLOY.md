@@ -27,7 +27,8 @@
 ### Сборка и выкладка на HB.BY
 
 1. Локально: `npm ci`, `npm test`, `npm run lint`, `npm run build`.
-2. Выложить на хостинг изменённые `server/*.mjs` (включая новый `server/secrets.mjs`; и
+2. Выложить на хостинг изменённые `server/*.mjs` (включая новые `server/captcha.mjs` и
+   `server/secrets.mjs`, а также
    короткую точку входа
    `server/index.js`; старые `server/*.js`, кроме `index.js`, удалить — nginx на HB.BY
    отдаёт существующие `.js` из docroot напрямую), `server/demo-strict-frames/*.bin`
@@ -139,7 +140,7 @@
 - `HOST=0.0.0.0`, `PORT` (на хостинге/платформе обычно задаётся окружением; локально `3001`).
 - `APP_URL` — **обязателен в production**: публичный https-URL приложения без завершающего `/`. Из него строятся ссылки в письмах (подтверждение, сброс пароля, 2FA), ссылки/подсказки Telegram и `setWebhook`. Без `APP_URL` в production ссылки не строятся (на Render как fallback используется `RENDER_EXTERNAL_URL`).
 - `SUPPORT_EMAIL` — контактный email на страницах политики/условий и Reply-To для писем.
-- `TRUST_PROXY` — доверие `X-Forwarded-For`: `1/true/yes/on` или `0/false/no/off`. Если пусто — авто: `1` в production-like окружении при заданном `RENDER`/`RENDER_EXTERNAL_URL` или `HOST` равном `127.0.0.1`/`localhost`/`::1`, иначе `0`. За одним reverse-proxy (HB.BY/ISPmanager, Render, nginx) при необходимости ставьте `1`; при прямом доступе к порту (docker-compose) — `0`, иначе клиент может подделать IP в rate limit.
+- `TRUST_PROXY` — доверие `X-Forwarded-For`: `1/true/yes/on` или `0/false/no/off`. Если пусто — авто: `1` в production-like окружении при заданном `RENDER`/`RENDER_EXTERNAL_URL` или `HOST` равном `127.0.0.1`/`localhost`/`::1`, иначе `0`. За одним reverse-proxy (HB.BY/ISPmanager, Render, nginx) при необходимости ставьте `1`; при прямом доступе к порту (docker-compose) — `0`, иначе клиент может подделать IP в rate limit. На HB.BY для анти-DDoS-лимитов и капчи важно, чтобы `req.ip` был реальным IP клиента (`TRUST_PROXY=1` за nginx).
 - `COOKIE_SECURE` — пусто = авто (`Secure`-cookie в production-like); `1` — включить принудительно; `0` — отключить (только локально/HTTP-туннель). В production-like также включает HSTS.
 - `DEMO_READONLY` — демо-аккаунт только для чтения; пусто = авто (включён в production-like), `0` — отключить.
 
@@ -166,6 +167,13 @@
 - `LINK_EXPIRY_REMINDER_HOURS` — за сколько часов до истечения ссылки напоминать владельцу (по умолчанию `24`).
 - `LINK_EXPIRY_CHECK_MIN` — как часто проверять ссылки фоновой задачей, минут (по умолчанию `15`; внутренние `LINK_EXPIRY_INITIAL_DELAY_SEC`/`LINK_EXPIRY_CHECK_SEC` — только для тестов/тонкой настройки).
 
+**Защита от ботов, капча и анти-DDoS**
+
+- `CAPTCHA_REQUIRED` — встроенная SVG-капча на входе, регистрации и восстановлении пароля (пусто = авто: включена в production-like окружении; `1/true` — включить; `0/false` — отключить). Задания хранятся в памяти процесса (`GET /api/captcha`), одноразовые, TTL 5 минут; внешние сервисы и ключи не нужны.
+- `ANTI_DDOS` — прикладной антибот/анти-DDoS-фильтр (по умолчанию включён; `0/false` — отключить, не рекомендуется в production). Отсекает сканеров/вредные пути, ограничивает частоту и одновременные запросы.
+- `ANTI_DDOS_IP_PER_MIN` (по умолчанию `600`), `ANTI_DDOS_GLOBAL_PER_MIN` (`12000`) — лимиты запросов за минуту на IP и на весь процесс; при превышении `429 rate_limited` и `Retry-After`.
+- `ANTI_DDOS_IP_CONCURRENCY` (`128`), `ANTI_DDOS_GLOBAL_CONCURRENCY` (`1024`) — лимиты одновременных запросов с IP и всего; при превышении `503 server_busy`. `MAX_CONNECTIONS` (`2048`) — максимум TCP-соединений сервера. Волюметрический DDoS принимает хостинг/reverse-proxy/CDN; для корректных лимитов за nginx нужен `TRUST_PROXY=1`.
+
 **Доступ и 2FA**
 
 - `ADMIN_EMAILS` — email владельца сервиса через запятую (например `owner@example.com`). Владелец получает админку только после подтверждения email (уже существующие владельцы переводятся в подтверждённые однократной миграцией при старте); его нельзя снять, заблокировать или завершить его сессии из панели. Демо-аккаунт админом не является.
@@ -178,6 +186,7 @@
 - `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_TRACES_SAMPLE_RATE` — опциональная отправка ошибок сервера в Sentry.
 - `METRICS_TOKEN` — включает `GET /api/metrics` (заголовок `Authorization: Bearer <токен>` или `X-Metrics-Token`); без токена эндпоинт отдаёт 404.
 - `LOG_REQUESTS=1` — логировать все API-запросы (по умолчанию только ошибки, медленные > 1.5 с и изменяющие запросы).
+- `GOOGLE_SITE_VERIFICATION` — токен подтверждения прав на сайт в Google Search Console (meta `google-site-verification` подставляется в `<head>` главной страницы). После подтверждения домена добавьте в Search Console sitemap `https://jewelcast.by/sitemap.xml` и запросите индексацию главной и публичных портфолио `/p/...`.
 - `MAX_MODELS_PER_USER` — максимум активных моделей на аккаунт (по умолчанию `100`).
 - `MAX_USER_STORAGE_MB` — лимит суммарного размера активных моделей, деталей и камней на аккаунт в МБ (по умолчанию `500`).
 - `MAX_COMMENTS_PER_MODEL` — лимит правок у одной модели (по умолчанию `2000`).

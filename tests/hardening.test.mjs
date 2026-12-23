@@ -50,6 +50,10 @@ async function startServer(extraEnv = {}, existingDataDir = null) {
     TELEGRAM_BOT_TOKEN: '',
     TELEGRAM_AUTO_WEBHOOK: 'false',
     EMAIL_DEV_MODE: '1',
+    CAPTCHA_REQUIRED: '',
+    ANTI_DDOS: '',
+    ANTI_DDOS_IP_PER_MIN: '',
+    ANTI_DDOS_GLOBAL_PER_MIN: '',
     ...extraEnv,
   }
   const child = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -360,6 +364,26 @@ test('hardening: portfolio gallery, email validation, blocked reset, TOTP, STL, 
     assert.ok(Array.isArray(portfolio.works))
     assert.equal(portfolio.works.length, 2)
     assert.equal(Object.hasOwn(portfolio, 'models'), false)
+
+    // Публичные портфолио индексируются, отдают canonical/JSON-LD и попадают в sitemap.
+    const portfolioHtmlResponse = await fetch(`${base}/p/${encodeURIComponent(designerId)}`)
+    assert.equal(portfolioHtmlResponse.status, 200)
+    assert.equal(String(portfolioHtmlResponse.headers.get('x-robots-tag') || '').includes('noindex'), false)
+    const portfolioHtml = await portfolioHtmlResponse.text()
+    assert.match(portfolioHtml, /<meta name="robots" content="index, follow/)
+    assert.match(portfolioHtml, /<link rel="canonical" href="[^"]*\/p\//)
+    assert.ok(portfolioHtml.includes('application/ld+json'))
+    assert.ok(portfolioHtml.includes('ProfilePage'))
+    assert.ok(portfolioHtml.includes(`/p/${encodeURIComponent(designerId)}`))
+    const missingPortfolioHtml = await fetch(`${base}/p/no-such-designer`)
+    assert.equal(missingPortfolioHtml.status, 404)
+    assert.match(missingPortfolioHtml.headers.get('x-robots-tag') || '', /noindex/)
+    const sitemapResponse = await fetch(`${base}/sitemap.xml`)
+    assert.equal(sitemapResponse.status, 200)
+    assert.match(sitemapResponse.headers.get('content-type') || '', /application\/xml/)
+    const sitemapXml = await sitemapResponse.text()
+    assert.match(sitemapXml, /<urlset/)
+    assert.ok(sitemapXml.includes(`/p/${encodeURIComponent(designerId)}`))
     const portfolioText = JSON.stringify(portfolio)
     for (const forbidden of ['portfolioToken', 'shareToken', 'storedName']) {
       assert.equal(portfolioText.includes(forbidden), false, `portfolio must not contain ${forbidden}`)

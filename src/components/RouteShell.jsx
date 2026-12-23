@@ -42,7 +42,7 @@ export const ROUTE_META = [
     pattern: /^\/p\/[^/]+$/i,
     meta: {
       title: 'Портфолио дизайнера — JewelCast',
-      description: 'Публичные работы дизайнера украшений в JewelCast: 3D-модели, просмотр в металле и детали.',
+      description: 'Публичные работы ювелирного дизайнера в JewelCast: портфолио с рендерами украшений, описанием и ссылками.',
       noindex: false,
     },
   },
@@ -144,6 +144,18 @@ function focusTarget(target) {
   }
 }
 
+function canonicalForPath(pathname) {
+  if (typeof window === 'undefined' || !window.location?.origin) return undefined
+  const origin = window.location.origin
+  const clean = String(pathname || '/').split('?')[0].split('#')[0] || '/'
+  if (clean === '/' || clean === '') return `${origin}/`
+  const portfolioMatch = /^\/p\/([^/]+)\/?$/i.exec(clean)
+  if (portfolioMatch) return `${origin}/p/${portfolioMatch[1]}`
+  if (/^\/privacy\/?$/i.test(clean)) return `${origin}/#/privacy`
+  if (/^\/terms\/?$/i.test(clean)) return `${origin}/#/terms`
+  return null
+}
+
 function isUnfocusedElement(element) {
   return !element || element === document.body || element === document.documentElement
 }
@@ -155,7 +167,10 @@ export default function RouteShell() {
   const [announcement, setAnnouncement] = useState({ text: '', seq: 0 })
 
   useEffect(() => {
-    setRouteMeta(resolveRouteMeta(location.pathname))
+    setRouteMeta({
+      ...resolveRouteMeta(location.pathname),
+      canonical: canonicalForPath(location.pathname),
+    })
 
     const navigationKey = location.key || `${location.pathname}${location.search}`
     const previousKey = lastKeyRef.current

@@ -221,6 +221,7 @@ export const api = {
       body: typeof payload === 'string' ? { code: payload } : payload,
     }),
   register: (payload) => request('/api/auth/register', { method: 'POST', body: payload }),
+  getCaptcha: () => request('/api/captcha'),
   resendRegistration: (payload) =>
     request('/api/auth/register/resend', {
       method: 'POST',
@@ -252,7 +253,7 @@ export const api = {
     request('/api/me/2fa/recovery-codes/regenerate', { method: 'POST', body: payload }),
   regenerate2faCodes: (payload) =>
     request('/api/me/2fa/recovery-codes/regenerate', { method: 'POST', body: payload }),
-  forgotPassword: (email) => request('/api/auth/forgot-password', { method: 'POST', body: { email } }),
+  forgotPassword: (email, captcha = {}) => request('/api/auth/forgot-password', { method: 'POST', body: { email, ...captcha } }),
   resetPassword: (payload) => request('/api/auth/reset-password', { method: 'POST', body: payload }),
   verifyEmail: (token) => request('/api/auth/verify-email', { method: 'POST', body: { token } }),
   resendVerification: () => request('/api/me/verify-email/resend', { method: 'POST' }),

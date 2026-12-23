@@ -95,8 +95,8 @@ export function AuthProvider({ children }) {
     return () => window.removeEventListener('jc:unauthorized', handleUnauthorized)
   }, [])
 
-  const login = useCallback(async (email, password) => {
-    const data = await api.login({ email, password })
+  const login = useCallback(async (email, password, captcha = {}) => {
+    const data = await api.login({ email, password, ...captcha })
     if (data?.twoFactorRequired) return data
     commitUser(data?.user ?? null)
     emitAuthEvent('login')

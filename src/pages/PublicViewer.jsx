@@ -581,15 +581,6 @@ export default function PublicViewer() {
     return result
   }, [token, publicHeaders])
 
-  useEffect(() => {
-    // Публичные страницы моделей не должны попадать в поиск и кэш роботов.
-    const meta = document.createElement('meta')
-    meta.name = 'robots'
-    meta.content = 'noindex, nofollow, noarchive, nosnippet'
-    document.head.appendChild(meta)
-    return () => meta.remove()
-  }, [])
-
   // Старые версии хранили пароль ссылки в sessionStorage — подчищаем унаследованный ключ.
   // После ввода пароля сервер выдаёт HttpOnly-cookie разблокировки; в JS пароль не хранится.
   useEffect(() => {

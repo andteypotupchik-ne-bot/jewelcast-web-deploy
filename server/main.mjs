@@ -78,6 +78,7 @@ import {
   generateRecoveryCodes,
   hashRecoveryCodes,
 } from './twofactor.mjs'
+import { createCaptcha, verifyCaptchaAnswer } from './captcha.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(__dirname, '..')
@@ -140,6 +141,17 @@ const TWO_FACTOR_SETUP_TTL_MS = 10 * 60 * 1000
 const TWO_FACTOR_MAX_ATTEMPTS = 5
 const PENDING_REGISTRATION_TTL_MS = 10 * 60 * 1000
 const PENDING_REGISTRATION_MAX_ATTEMPTS = 5
+const IS_TEST_ENV = process.env.NODE_ENV === 'test'
+const CAPTCHA_REQUIRED = process.env.CAPTCHA_REQUIRED === '1' || process.env.CAPTCHA_REQUIRED === 'true'
+  ? true
+  : (process.env.CAPTCHA_REQUIRED === '0' || process.env.CAPTCHA_REQUIRED === 'false' ? false : isProductionLike)
+const CAPTCHA_STORE_MAX = 20_000
+const ANTI_DDOS_ENABLED = !(process.env.ANTI_DDOS === '0' || process.env.ANTI_DDOS === 'false')
+const ANTI_DDOS_IP_PER_MIN = Math.max(1, Math.floor(envNumber('ANTI_DDOS_IP_PER_MIN', IS_TEST_ENV ? 100000 : 600)))
+const ANTI_DDOS_GLOBAL_PER_MIN = Math.max(1, Math.floor(envNumber('ANTI_DDOS_GLOBAL_PER_MIN', IS_TEST_ENV ? 1000000 : 12000)))
+const ANTI_DDOS_IP_CONCURRENCY = Math.max(1, Math.floor(envNumber('ANTI_DDOS_IP_CONCURRENCY', 128)))
+const ANTI_DDOS_GLOBAL_CONCURRENCY = Math.max(1, Math.floor(envNumber('ANTI_DDOS_GLOBAL_CONCURRENCY', 1024)))
+const MAX_CONNECTIONS = Math.max(16, Math.floor(envNumber('MAX_CONNECTIONS', 2048)))
 
 const app = express()
 app.disable('x-powered-by')
@@ -185,7 +197,9 @@ app.use((req, res, next) => {
       metrics.errors += 1
       if (isApi) metrics.apiErrors += 1
     }
-    const important = status >= 400 || ms >= 1500 || (isApi && req.method !== 'GET') || process.env.LOG_REQUESTS === '1'
+    const important = !res.locals?.jcProtectionRejected && (
+      status >= 400 || ms >= 1500 || (isApi && req.method !== 'GET') || process.env.LOG_REQUESTS === '1'
+    )
     if (important) {
       console.log(`[req] ${requestId} ${req.method} ${redactLogPath(req.path)} ${status} ${ms}ms`)
     }
@@ -279,6 +293,83 @@ app.use((req, res, next) => {
   next()
 })
 
+const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])
+const MAX_URL_LENGTH = 4096
+// Типовые пути сканеров и эксплуатации чужих CMS/панелей: отвечаем дешёвым 404
+// до маршрутизации, парсинга тела и записи в журнал.
+const BLOCKED_PATH_PATTERN = /(?:^|\/)(?:wp-admin|wp-login\.php|wp-content|wp-includes|wordpress|xmlrpc\.php|phpmyadmin|pma|myadmin|adminer|adminer\.php|cgi-bin|vendor\/phpunit|phpunit|actuator|server-status|server-info|boaform|hnap1|eval-stdin\.php|phpinfo\.php|test\.php|config\.php|config\.json|jenkins|solr|telescope|_ignition|__debug__|autodiscover|owa|ecp)(?:\/|$)/i
+const BLOCKED_SCANNER_UA_PATTERN = /(?:sqlmap|nikto|nmap|masscan|zgrab|nuclei|acunetix|nessus|openvas|dirbuster|gobuster|ffuf|wpscan|whatweb|hydra|havij|sqlpowerinjector|libwww-perl|winhttp\.request)/i
+
+// Защита от ботов и DDoS на уровне приложения (без внешних зависимостей):
+// дешёвая отсечка сканеров, лимит частоты на IP и глобальный лимит, а также
+// ограничение одновременных запросов. Волюметрический DDoS должен принимать
+// reverse-proxy/хостинг, но прикладной флуд и медленные атаки гасятся здесь.
+app.use((req, res, next) => {
+  if (!ANTI_DDOS_ENABLED) return next()
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown'
+  const rawUrl = String(req.originalUrl || req.url || '/')
+  const queryIndex = rawUrl.indexOf('?')
+  const rawPath = queryIndex >= 0 ? rawUrl.slice(0, queryIndex) : rawUrl
+  const lowerPath = rawPath.toLowerCase()
+  const isApi = lowerPath === '/api' || lowerPath.startsWith('/api/')
+
+  if (!ALLOWED_HTTP_METHODS.has(req.method)) {
+    res.setHeader('Allow', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS')
+    return rejectProtection(res, 405, 'Method not allowed')
+  }
+  if (rawPath.length > MAX_URL_LENGTH) {
+    res.setHeader('Connection', 'close')
+    return rejectProtection(res, 414, 'URI too long', { json: isApi })
+  }
+  let decodedPath = ''
+  try {
+    decodedPath = decodeURIComponent(rawPath)
+  } catch {
+    res.setHeader('Connection', 'close')
+    return rejectProtection(res, 400, 'Bad request', { json: isApi })
+  }
+  const suspiciousPath = decodedPath.includes('\0')
+    || decodedPath.includes('\\')
+    || /(?:^|\/)\.\.(?:\/|$)/.test(decodedPath)
+    || /(?:^|\/)\.(?!well-known(?:\/|$))/.test(decodedPath)
+    || BLOCKED_PATH_PATTERN.test(decodedPath)
+  if (suspiciousPath) {
+    res.setHeader('Connection', 'close')
+    return rejectProtection(res, 404, 'Not found', { json: isApi })
+  }
+  const userAgent = String(req.headers['user-agent'] || '')
+  if (BLOCKED_SCANNER_UA_PATTERN.test(userAgent)) {
+    res.setHeader('Connection', 'close')
+    return rejectProtection(res, 403, 'Forbidden', { json: isApi })
+  }
+
+  if (!checkRateLimit(`antiddos-ip-min:${ip}`, ANTI_DDOS_IP_PER_MIN, 60 * 1000)) {
+    return rejectProtection(res, 429, 'Слишком много запросов. Попробуйте позже.', { json: isApi, retryAfter: 60 })
+  }
+  if (!checkGlobalBurstLimit(ANTI_DDOS_GLOBAL_PER_MIN, 60 * 1000)) {
+    return rejectProtection(res, 429, 'Сервер перегружен. Попробуйте через несколько секунд.', { json: isApi, retryAfter: 10 })
+  }
+
+  const ipInFlight = protectionState.inFlightByIp.get(ip) || 0
+  if (protectionState.inFlightTotal >= ANTI_DDOS_GLOBAL_CONCURRENCY || ipInFlight >= ANTI_DDOS_IP_CONCURRENCY) {
+    return rejectProtection(res, 503, 'Сервер перегружен. Попробуйте через несколько секунд.', { json: isApi, retryAfter: 5 })
+  }
+  protectionState.inFlightTotal += 1
+  protectionState.inFlightByIp.set(ip, ipInFlight + 1)
+  let released = false
+  const releaseSlot = () => {
+    if (released) return
+    released = true
+    protectionState.inFlightTotal = Math.max(0, protectionState.inFlightTotal - 1)
+    const nextCount = (protectionState.inFlightByIp.get(ip) || 0) - 1
+    if (nextCount > 0) protectionState.inFlightByIp.set(ip, nextCount)
+    else protectionState.inFlightByIp.delete(ip)
+  }
+  res.on('finish', releaseSlot)
+  res.on('close', releaseSlot)
+  next()
+})
+
 // CSRF defense in depth: SameSite=Lax cookie + reject foreign Origin/Sec-Fetch-Site on mutating API calls
 app.use('/api', (req, res, next) => {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next()
@@ -363,6 +454,8 @@ const modelStreams = new Map()
 const ownerModelStreams = new Map()
 const userStreams = new Map()
 const rateBuckets = new Map()
+const captchaChallenges = new Map()
+const protectionState = { inFlightByIp: new Map(), inFlightTotal: 0, burstStartedAt: 0, burstCount: 0 }
 const pendingUploads = new Map()
 const uploadLocks = new Set()
 const stonesLocks = new Set()
@@ -429,6 +522,62 @@ function recordRateLimitFailure(key, windowMs) {
 function refundRateLimit(key) {
   const bucket = rateBuckets.get(key)
   if (bucket && bucket.count > 0) bucket.count -= 1
+}
+
+function rejectProtection(res, status, message, { json = false, retryAfter = null } = {}) {
+  res.locals.jcProtectionRejected = true
+  if (retryAfter) res.setHeader('Retry-After', String(retryAfter))
+  if (json) {
+    const error = status === 429 ? 'rate_limited' : status === 503 ? 'server_busy' : status === 404 ? 'not_found' : 'forbidden'
+    return res.status(status).json({ error, message })
+  }
+  return res.status(status).type('text/plain; charset=utf-8').send(message)
+}
+
+// Отдельный глобальный счётчик не участвует в очистке rateBuckets и не может быть
+// вытеснен потоком уникальных IP.
+function checkGlobalBurstLimit(limit, windowMs) {
+  const now = Date.now()
+  if (!protectionState.burstStartedAt || now - protectionState.burstStartedAt > windowMs) {
+    protectionState.burstStartedAt = now
+    protectionState.burstCount = 1
+    return true
+  }
+  protectionState.burstCount += 1
+  return protectionState.burstCount <= limit
+}
+
+function pruneCaptchaChallenges(now) {
+  if (captchaChallenges.size < 5000) return
+  for (const [id, challenge] of captchaChallenges) {
+    if (challenge.expiresAt <= now) captchaChallenges.delete(id)
+  }
+  while (captchaChallenges.size > CAPTCHA_STORE_MAX) {
+    const oldest = captchaChallenges.keys().next().value
+    if (oldest === undefined) break
+    captchaChallenges.delete(oldest)
+  }
+}
+
+function requireCaptcha(req, res) {
+  if (!CAPTCHA_REQUIRED) return true
+  if (!checkRateLimit(`captcha-check:${req.ip}`, 120, 10 * 60 * 1000)) {
+    res.status(429).json({ error: 'rate_limited', message: 'Слишком много проверок. Попробуйте позже.' })
+    return false
+  }
+  const id = String(req.body?.captchaId || '').trim().slice(0, 128)
+  const challenge = id ? captchaChallenges.get(id) : null
+  // Одноразовость: любая попытка проверки сжигает задание, даже если ответ неверный.
+  if (id) captchaChallenges.delete(id)
+  const valid = Boolean(challenge) && challenge.expiresAt > Date.now() && verifyCaptchaAnswer(challenge.answer, req.body?.captchaAnswer)
+  if (valid) return true
+  res.status(400).json({
+    error: 'bad_captcha',
+    message: challenge
+      ? 'Неверный проверочный код. Обновите картинку и попробуйте снова.'
+      : 'Проверочный код устарел. Обновите картинку и попробуйте снова.',
+  })
+  return false
 }
 
 // Атомарно резервирует попытку во всех бакетах до await scrypt, чтобы
@@ -2758,6 +2907,22 @@ async function sendEmailChangeCodeEmail({ email, name, code }) {
 
 /* -------------------------------- auth --------------------------------- */
 
+app.get('/api/captcha', (req, res) => {
+  if (!checkRateLimit(`captcha-issue:${req.ip}`, 120, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов проверочного кода. Попробуйте позже.' })
+  }
+  const now = Date.now()
+  pruneCaptchaChallenges(now)
+  const captcha = createCaptcha()
+  captchaChallenges.set(captcha.id, { answer: captcha.answer, expiresAt: captcha.expiresAt })
+  res.setHeader('Cache-Control', 'no-store')
+  res.json({
+    id: captcha.id,
+    image: captcha.image,
+    expiresIn: Math.max(1, Math.floor((captcha.expiresAt - now) / 1000)),
+  })
+})
+
 app.post('/api/auth/register', async (req, res) => {
   const email = normalizeEmail(req.body?.email).slice(0, 254)
   const name = String(req.body?.name || '').trim().slice(0, 60)
@@ -2771,6 +2936,7 @@ app.post('/api/auth/register', async (req, res) => {
   if (name.length < 2) return res.status(400).json({ error: 'bad_name', message: 'Укажите имя' })
   if (password.length < 8) return res.status(400).json({ error: 'bad_password', message: 'Пароль минимум 8 символов' })
   if (password.length > 200) return res.status(400).json({ error: 'bad_password', message: 'Пароль слишком длинный' })
+  if (!requireCaptcha(req, res)) return
   if (!checkRateLimit(`register-email-ip:${email}:${req.ip}`, 5, 10 * 60 * 1000)
     || !checkRateLimit(`register-email-global:${email}`, 5, 60 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток регистрации. Попробуйте позже.' })
@@ -2926,6 +3092,7 @@ app.post('/api/auth/login', async (req, res) => {
   ) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много попыток входа. Попробуйте позже.' })
   }
+  if (!requireCaptcha(req, res)) return
   if (!password || password.length > 200) {
     return res.status(401).json({ error: 'bad_credentials', message: 'Неверный email или пароль' })
   }
@@ -3105,6 +3272,7 @@ app.post('/api/auth/forgot-password', async (req, res) => {
   if (!isValidEmailAddress(email)) {
     return res.status(400).json({ error: 'bad_email', message: 'Укажите корректный email' })
   }
+  if (!requireCaptcha(req, res)) return
   if (
     !checkRateLimit(`forgot-email:${req.ip}:${email}`, 5, 10 * 60 * 1000)
     || !checkRateLimit(`forgot-email-global:${email}`, 10, 60 * 60 * 1000)
@@ -4073,6 +4241,7 @@ app.get('/api/config', (req, res) => {
     telegram: { configured: status.configured, botUsername: status.botUsername },
     email: { configured: canDeliverEmail() },
     uploads: { direct: isS3Configured() },
+    captcha: { required: CAPTCHA_REQUIRED },
     supportEmail: process.env.SUPPORT_EMAIL || '',
   })
 })
@@ -7188,11 +7357,14 @@ function publicAppBase(req) {
   return `https://${req.get('host') || 'localhost'}`
 }
 
-function renderShareHtml({ title, description, pageUrl, imageUrl, noscriptHref }) {
+function renderShareHtml({ title, description, pageUrl, imageUrl, noscriptHref, robots = 'noindex, nofollow, noarchive, nosnippet', canonical = '', jsonLd = '', bodyHtml = '' }) {
   const safeTitle = escapeAttr(title)
   const safeDescription = escapeAttr(description)
   const safeUrl = escapeAttr(pageUrl)
   const safeImage = escapeAttr(imageUrl)
+  const robotsTag = robots ? `<meta name="robots" content="${escapeAttr(robots)}">` : ''
+  const canonicalTag = canonical ? `<link rel="canonical" href="${escapeAttr(canonical)}">` : ''
+  const jsonLdTag = jsonLd ? `<script type="application/ld+json">${jsonLd.replace(/</g, '\\u003c')}</script>` : ''
   return `<!doctype html>
 <html lang="ru">
 <head>
@@ -7200,6 +7372,8 @@ function renderShareHtml({ title, description, pageUrl, imageUrl, noscriptHref }
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
 <meta name="description" content="${safeDescription}">
+${robotsTag}
+${canonicalTag}
 <meta property="og:site_name" content="JewelCast">
 <meta property="og:type" content="website">
 <meta property="og:url" content="${safeUrl}">
@@ -7210,10 +7384,105 @@ function renderShareHtml({ title, description, pageUrl, imageUrl, noscriptHref }
 <meta name="twitter:title" content="${safeTitle}">
 <meta name="twitter:description" content="${safeDescription}">
 <meta name="twitter:image" content="${safeImage}">
+${jsonLdTag}
 </head>
 <body>
 <script src="/share-redirect.js"></script>
-<noscript><a href="${escapeAttr(noscriptHref)}">Открыть JewelCast</a></noscript>
+${bodyHtml || `<noscript><a href="${escapeAttr(noscriptHref)}">Открыть JewelCast</a></noscript>`}
+</body>
+</html>`
+}
+
+function renderPortfolioHtml({ user, base }) {
+  const name = String(user.name || 'Дизайнер').trim().slice(0, 80) || 'Дизайнер'
+  const title = `Портфолио ${name} — JewelCast`
+  const bio = String(user.portfolio || '').trim().slice(0, 600)
+  const description = (bio || `Портфолио ювелирного дизайнера ${name} в JewelCast: работы, украшения и ссылки.`).slice(0, 180)
+  const canonical = `${base}/p/${encodeURIComponent(user.id)}`
+  const works = sortedPortfolioWorks(user)
+    .filter((work) => work?.id && work?.storedName)
+    .slice(0, 24)
+  const imageUrl = works[0]
+    ? `${base}/api/portfolio/${encodeURIComponent(user.id)}/works/${encodeURIComponent(works[0].id)}/image`
+    : `${base}/og-cover.png`
+  const links = sanitizePortfolioLinks(user.portfolioLinks, user.portfolioLink)
+  const linksHtml = links.length
+    ? `<ul>${links.map((link) => `<li><a href="${escapeAttr(link.url)}" rel="nofollow noopener noreferrer">${escapeHtml(link.label || link.url)}</a></li>`).join('')}</ul>`
+    : ''
+  const worksHtml = works.length
+    ? works.map((work) => {
+      const workTitle = String(work.title || 'Работа').trim().slice(0, 80) || 'Работа'
+      const workDescription = String(work.description || '').trim().slice(0, 400)
+      const workImage = `${base}/api/portfolio/${encodeURIComponent(user.id)}/works/${encodeURIComponent(work.id)}/image`
+      const width = Number.isFinite(Number(work.width)) && Number(work.width) > 0 ? ` width="${Math.round(Number(work.width))}"` : ''
+      const height = Number.isFinite(Number(work.height)) && Number(work.height) > 0 ? ` height="${Math.round(Number(work.height))}"` : ''
+      return `<li><img src="${escapeAttr(workImage)}" alt="${escapeAttr(`${workTitle} — работа ювелирного дизайнера ${name}`)}"${width}${height} loading="lazy"><h3>${escapeHtml(workTitle)}</h3>${workDescription ? `<p>${escapeHtml(workDescription)}</p>` : ''}</li>`
+    }).join('')
+    : '<li>Работы скоро появятся.</li>'
+  const jsonLd = JSON.stringify({
+    '@context': 'https://schema.org',
+    '@type': 'ProfilePage',
+    url: canonical,
+    name: title,
+    description,
+    inLanguage: 'ru-RU',
+    isPartOf: { '@type': 'WebSite', name: 'JewelCast', url: `${base}/` },
+    mainEntity: {
+      '@type': 'Person',
+      name,
+      description: bio || `Ювелирный дизайнер ${name}`,
+      url: canonical,
+      image: imageUrl,
+      sameAs: links.map((link) => link.url).slice(0, 8),
+    },
+    ...(works.length ? {
+      hasPart: {
+        '@type': 'ItemList',
+        itemListElement: works.map((work, index) => ({
+          '@type': 'ListItem',
+          position: index + 1,
+          item: {
+            '@type': 'ImageObject',
+            name: String(work.title || 'Работа').trim().slice(0, 80) || 'Работа',
+            contentUrl: `${base}/api/portfolio/${encodeURIComponent(user.id)}/works/${encodeURIComponent(work.id)}/image`,
+          },
+        })),
+      },
+    } : {}),
+  })
+  const bodyHtml = `<main>
+<header><a href="/">JewelCast</a></header>
+<h1>Портфолио ${escapeHtml(name)}</h1>
+${bio ? `<p>${escapeHtml(bio)}</p>` : ''}
+${linksHtml}
+<h2>Работы дизайнера</h2>
+<ul>${worksHtml}</ul>
+<p><a href="/">JewelCast — 3D-просмотр ювелирных моделей и правки клиента онлайн</a></p>
+</main>`
+  return renderShareHtml({
+    title,
+    description,
+    pageUrl: canonical,
+    imageUrl,
+    canonical,
+    robots: 'index, follow, max-image-preview:large, max-snippet:-1',
+    jsonLd,
+    bodyHtml,
+  })
+}
+
+function renderNotFoundPortfolioHtml(base) {
+  return `<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex, nofollow">
+<title>Портфолио не найдено — JewelCast</title>
+</head>
+<body>
+<h1>Портфолио не найдено</h1>
+<p>Возможно, страница удалена или ссылка неверна.</p>
+<p><a href="${escapeAttr(base)}/">Перейти на главную JewelCast</a></p>
 </body>
 </html>`
 }
@@ -7277,32 +7546,110 @@ app.get('/v/:token', (req, res) => {
 app.get('/p/:userId', (req, res) => {
   const userId = String(req.params.userId || '')
   const base = publicAppBase(req)
-  const encodedUserId = encodeURIComponent(userId)
-  let title = 'JewelCast — портфолио ювелирного дизайнера'
-  let description = 'Портфолио ювелирного дизайнера в JewelCast: работы, стиль и контакты мастера.'
-  let imageUrl = `${base}/og-cover.png`
   const user = (db.users || []).find((item) => item.id === userId)
-  if (user && !user.blocked) {
-    const name = String(user.name || 'Дизайнер').slice(0, 80)
-    title = `Портфолио ${name} — JewelCast`
-    const bio = String(user.portfolio || '').trim()
-    description = bio ? bio.slice(0, 180) : `Портфолио ювелирного дизайнера ${name} в JewelCast.`
-    const firstWork = sortedPortfolioWorks(user).find((work) => work?.id && work?.storedName)
-    if (firstWork) {
-      imageUrl = `${base}/api/portfolio/${encodeURIComponent(user.id)}/works/${encodeURIComponent(firstWork.id)}/image`
-    }
+  if (!user || user.blocked) {
+    res.status(404).setHeader('Content-Type', 'text/html; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-cache')
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow')
+    res.send(renderNotFoundPortfolioHtml(base))
+    return
   }
-  const html = renderShareHtml({
-    title,
-    description,
-    pageUrl: `${base}/p/${encodedUserId}`,
-    imageUrl,
-    noscriptHref: `/#/p/${encodedUserId}`,
-  })
+  const html = renderPortfolioHtml({ user, base })
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
-  res.setHeader('Cache-Control', 'no-store')
-  res.setHeader('X-Robots-Tag', 'noindex, nofollow')
+  res.setHeader('Cache-Control', 'public, max-age=60')
   res.send(html)
+})
+
+const SEO_AI_BOTS = [
+  'GPTBot',
+  'OAI-SearchBot',
+  'ChatGPT-User',
+  'ClaudeBot',
+  'Claude-Web',
+  'anthropic-ai',
+  'CCBot',
+  'Google-Extended',
+  'Applebot-Extended',
+  'Bytespider',
+  'Amazonbot',
+  'meta-externalagent',
+  'PerplexityBot',
+  'DuckAssistBot',
+  'cohere-ai',
+  'Diffbot',
+  'ImagesiftBot',
+  'YouBot',
+]
+
+function seoRobotsText(base) {
+  const lines = [
+    'User-agent: *',
+    'Allow: /',
+    'Disallow: /api/',
+    'Disallow: /library',
+    'Disallow: /model/',
+    'Disallow: /v/',
+    'Disallow: /reset-password',
+    'Disallow: /verify-email',
+    'Disallow: /admin',
+  ]
+  for (const bot of SEO_AI_BOTS) lines.push('', `User-agent: ${bot}`, 'Disallow: /')
+  lines.push('', `Sitemap: ${base}/sitemap.xml`, '')
+  return lines.join('\n')
+}
+
+function seoXmlEscape(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
+}
+
+function seoSitemapXml(base) {
+  const entries = [{
+    loc: `${base}/`,
+    lastmod: null,
+    changefreq: 'weekly',
+    priority: '1.0',
+  }]
+  for (const user of db.users || []) {
+    if (!user || user.blocked || !user.id) continue
+    const works = sortedPortfolioWorks(user).filter((work) => work?.id && work?.storedName)
+    if (!works.length) continue
+    const dates = works
+      .map((work) => String(work.updatedAt || work.createdAt || ''))
+      .filter(Boolean)
+      .sort()
+    entries.push({
+      loc: `${base}/p/${encodeURIComponent(user.id)}`,
+      lastmod: dates.length ? dates[dates.length - 1] : null,
+      changefreq: 'weekly',
+      priority: '0.8',
+    })
+  }
+  const urls = entries.map((entry) => [
+    '  <url>',
+    `    <loc>${seoXmlEscape(entry.loc)}</loc>`,
+    entry.lastmod ? `    <lastmod>${seoXmlEscape(entry.lastmod)}</lastmod>` : '',
+    `    <changefreq>${entry.changefreq}</changefreq>`,
+    `    <priority>${entry.priority}</priority>`,
+    '  </url>',
+  ].filter(Boolean).join('\n')).join('\n')
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`
+}
+
+app.get('/robots.txt', (req, res) => {
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8')
+  res.setHeader('Cache-Control', 'public, max-age=3600')
+  res.send(seoRobotsText(publicAppBase(req)))
+})
+
+app.get('/sitemap.xml', (req, res) => {
+  res.setHeader('Content-Type', 'application/xml; charset=utf-8')
+  res.setHeader('Cache-Control', 'public, max-age=600')
+  res.send(seoSitemapXml(publicAppBase(req)))
 })
 
 app.use('/api/admin', requireAdmin, createAdminRouter({
@@ -7333,8 +7680,16 @@ if (fs.existsSync(DIST)) {
     if (/\.[A-Za-z0-9]{1,8}$/.test(req.path)) return res.status(404).type('text/plain').send('Not found')
     const isRootDocument = req.path === '/' || req.path === '/index.html'
     res.status(isRootDocument ? 200 : 404)
-    res.setHeader('Cache-Control', 'no-cache')
-    res.sendFile(path.join(DIST, 'index.html'))
+    res.setHeader('Cache-Control', isRootDocument ? 'no-cache' : 'no-store')
+    if (!isRootDocument) res.setHeader('X-Robots-Tag', 'noindex, nofollow')
+    let html = fs.readFileSync(path.join(DIST, 'index.html'), 'utf8')
+    if (isRootDocument) {
+      const verification = String(process.env.GOOGLE_SITE_VERIFICATION || '').replace(/[^A-Za-z0-9_-]/g, '')
+      if (verification && !html.includes('name="google-site-verification"')) {
+        html = html.replace('</head>', `  <meta name="google-site-verification" content="${verification}" />\n  </head>`)
+      }
+    }
+    res.type('html').send(html)
   })
 } else {
   app.get('/', (req, res) => {
@@ -7438,9 +7793,12 @@ const server = app.listen(PORT, HOST, () => {
     void initTelegram().catch((error) => console.error('Telegram init failed:', error.message))
   }
 })
-server.headersTimeout = 20_000
+server.headersTimeout = 15_000
 server.requestTimeout = 180_000
 server.keepAliveTimeout = 65_000
+server.maxHeadersCount = 100
+server.maxRequestsPerSocket = 500
+server.maxConnections = MAX_CONNECTIONS
 
 let shuttingDown = false
 async function shutdown(signal) {

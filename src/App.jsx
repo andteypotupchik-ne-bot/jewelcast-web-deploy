@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from './AuthContext'
 import Landing from './pages/Landing'
 import NotFound from './pages/NotFound'
 import ErrorBoundary from './components/ErrorBoundary'
+import CookieConsent from './components/CookieConsent'
 import RouteShell from './components/RouteShell'
 import { ToastProvider } from './components/ui/Toast'
 import { Spinner } from './components/ui/Bits'
@@ -264,6 +265,7 @@ export default function App() {
             <RouteShell />
             <OfflineBanner />
             <SwUpdateBanner />
+            <CookieConsent />
             <AppRoutes />
           </AuthProvider>
         </ErrorBoundary>

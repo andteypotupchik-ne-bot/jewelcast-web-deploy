@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import { api } from '../api'
+import { usePageMeta } from '../hooks/usePageMeta'
 import { resizeAvatar } from '../avatar'
 import { workImageSrc } from '../portfolioImage'
 import { PortfolioLinkIcon, portfolioLinkMeta } from '../portfolioLinks'
@@ -779,6 +780,24 @@ export default function Portfolio() {
   const atWorkLimit = works.length >= maxWorks
   const profileDate = formatProfileDate(designer?.createdAt)
   const shareUrl = designer ? portfolioPublicUrl(designer.id || userId) : ''
+  const seoTitle = designer?.name
+    ? `Портфолио ${designer.name} — JewelCast`
+    : 'Портфолио дизайнера — JewelCast'
+  const seoDescription = designer
+    ? String(
+      designer.portfolio?.trim()
+      || `Портфолио ювелирного дизайнера ${designer.name || ''}: работы, украшения и ссылки.`.trim(),
+    ).slice(0, 160)
+    : 'Публичные работы ювелирного дизайнера в JewelCast: портфолио с рендерами украшений, описанием и ссылками.'
+  const seoCanonical = designer?.id && typeof window !== 'undefined'
+    ? `${window.location.origin}/p/${encodeURIComponent(designer.id)}`
+    : undefined
+  usePageMeta({
+    title: seoTitle,
+    description: seoDescription,
+    noindex: Boolean(state.notFound || (!state.loading && !designer)),
+    canonical: seoCanonical,
+  })
 
   return (
     <div className="brand-bg relative min-h-screen overflow-hidden bg-bg text-text">

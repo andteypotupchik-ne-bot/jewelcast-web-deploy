@@ -4,6 +4,7 @@ import { useAuth } from '../AuthContext'
 import { api } from '../api'
 import Logo from '../components/ui/Logo'
 import { Spinner } from '../components/ui/Bits'
+import CaptchaField, { useCaptcha } from '../components/ui/CaptchaField'
 import { EyeIcon, EyeOffIcon } from '../components/ui/icons'
 
 const bullets = [
@@ -11,8 +12,77 @@ const bullets = [
   'Пароль и 2FA: код на email или приложение-аутентификатор',
   'Ссылка клиенту без регистрации: 3D-просмотр и правки',
   'Параметры модели, вес по металлу и техкарта',
-  'Пароль и срок действия ссылки; скачивание STL и техкарты по умолчанию запрещено и включается в настройках',
+  'Пароль и срок действия ссылки; скачивание STL и техкарты разрешено по умолчанию и отключается в настройках',
   'Портфолио дизайнера: авторские рендеры и фото работ с водяным знаком JewelCast, а не 3D-модели',
+]
+
+const SEO_FEATURES = [
+  {
+    title: '3D-просмотр украшения в металле',
+    text: 'Модель кольца, серег, подвески или браслета открывается в браузере в выбранном металле: её можно вращать, приближать, включать сечение и измерять размеры.',
+  },
+  {
+    title: 'Правки клиента без регистрации',
+    text: 'Клиент открывает ссылку на телефоне или компьютере и оставляет правки точками, текстом или рисунком. Дизайнер видит их в кабинете и получает уведомление в Telegram.',
+  },
+  {
+    title: 'Защищённый 2D-режим',
+    text: 'Для чувствительных моделей включается защищённый просмотр: три 2D-проекции, свободный обзор и защита от ИИ с переключаемым зерном — без передачи STL и 3D-геометрии.',
+  },
+  {
+    title: 'Вес, усадка и техкарта',
+    text: 'Сервис считает объём, вес по плотности выбранного металла и габариты, учитывает усадку при экспорте STL и формирует технологическую карту для производства.',
+  },
+  {
+    title: 'Ссылка для заказчика',
+    text: 'Каноническая ссылка /v/…, QR-код и отправка в Telegram или WhatsApp. Можно задать пароль, одноразовый пароль, срок действия и запрет скачивания.',
+  },
+  {
+    title: 'Публичное портфолио',
+    text: 'Отдельная страница дизайнера с обложкой, описанием, ссылками и галереей работ. Из 2D-кадров модели можно выбрать до 10 фото для портфолио в пару кликов.',
+  },
+]
+
+const SEO_STEPS = [
+  {
+    title: 'Загрузите STL-модель',
+    text: 'Добавьте сборку и детали в STL до 150 МБ. JewelCast проверит геометрию, посчитает объём, вес, габариты и подготовит превью.',
+  },
+  {
+    title: 'Отправьте ссылку клиенту',
+    text: 'Настройте безопасность ссылки: обычный 3D-просмотр, запрет скачивания или защищённый 2D-режим с паролем и сроком действия.',
+  },
+  {
+    title: 'Получите правки и согласуйте',
+    text: 'Клиент оставляет замечания прямо на модели, а вы отвечаете, вносите изменения и выгружаете обновлённый STL с учётом усадки.',
+  },
+]
+
+const SEO_FAQ = [
+  {
+    question: 'Что такое JewelCast?',
+    answer: 'JewelCast — онлайн-сервис для ювелирных дизайнеров: загрузка 3D-моделей в STL, просмотр украшения в металле, ссылка для клиента и согласование правок.',
+  },
+  {
+    question: 'Нужна ли регистрация клиенту?',
+    answer: 'Нет. Клиент открывает ссылку в браузере на компьютере или телефоне, может вращать 3D-модель и оставлять правки без создания аккаунта.',
+  },
+  {
+    question: 'Можно ли запретить скачивание STL?',
+    answer: 'Да. По умолчанию скачивание STL и техкарты разрешено; дизайнер может запретить его в настройках ссылки. В защищённом 2D-режиме 3D-геометрия, STL и камни не передаются.',
+  },
+  {
+    question: 'Как защитить модель от копирования?',
+    answer: 'Включите защищённый 2D-режим: клиент увидит только защищённые кадры трёх проекций и свободный обзор, а не 3D-геометрию. Тумблер «Защита от ИИ» добавляет или убирает зерно и шум на кадрах.',
+  },
+  {
+    question: 'Какие форматы поддерживаются?',
+    answer: 'Для загрузки — STL (бинарный и ASCII), до 150 МБ на файл. Для портфолио — JPEG, PNG и WebP. Ссылку можно открыть в любом современном браузере.',
+  },
+  {
+    question: 'Есть ли портфолио у дизайнера?',
+    answer: 'Да, у дизайнера есть публичная страница портфолио с работами, обложкой и ссылками; её можно отправить заказчику.',
+  },
 ]
 
 const RESEND_COOLDOWN_SEC = 60
@@ -55,6 +125,7 @@ function fieldForError(code) {
   if (code === 'bad_name') return 'name'
   if (code === 'bad_email' || code === 'email_taken') return 'email'
   if (code === 'bad_password' || code === 'bad_credentials') return 'password'
+  if (code === 'bad_captcha') return 'captcha'
   return 'form'
 }
 
@@ -104,6 +175,7 @@ export default function Landing() {
   const [errorField, setErrorField] = useState('')
   const [notice, setNotice] = useState('')
   const [emailConfigured, setEmailConfigured] = useState(false)
+  const [captchaRequired, setCaptchaRequired] = useState(false)
   const [supportEmail, setSupportEmail] = useState('')
   const [configLoaded, setConfigLoaded] = useState(false)
   const [configError, setConfigError] = useState('')
@@ -113,6 +185,7 @@ export default function Landing() {
   const emailRef = useRef(null)
   const passwordRef = useRef(null)
   const codeRef = useRef(null)
+  const captchaInputRef = useRef(null)
   const prevModeRef = useRef(mode)
 
   useEffect(() => {
@@ -137,6 +210,7 @@ export default function Landing() {
         if (!data) throw new Error('Пустой ответ сервера')
         setConfigError('')
         setEmailConfigured(Boolean(data.email?.configured))
+        setCaptchaRequired(Boolean(data.captcha?.required))
         const support = typeof data.supportEmail === 'string' ? data.supportEmail.trim() : ''
         setSupportEmail(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(support) ? support : '')
       })
@@ -159,6 +233,7 @@ export default function Landing() {
       || (errorField === 'email' && emailRef.current)
       || (errorField === 'password' && passwordRef.current)
       || (errorField === 'code' && codeRef.current)
+      || (errorField === 'captcha' && captchaInputRef.current)
       || errorRef.current
     if (!target) return
     try {
@@ -192,6 +267,9 @@ export default function Landing() {
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
   }, [registrationChallenge, twoFactorChallenge, forgotSent])
+
+  const captchaEnabled = captchaRequired && !blocked && !hasChallenge
+  const captcha = useCaptcha(captchaEnabled, mode)
 
   if (loading) {
     return (
@@ -315,6 +393,23 @@ export default function Landing() {
         return
       }
     }
+    if (!verificationChallenge && captchaRequired) {
+      if (captcha.loading) {
+        showError('Дождитесь загрузки проверочного кода', 'captcha')
+        return
+      }
+      if (!captcha.id) {
+        showError(captcha.error || 'Обновите проверочный код и попробуйте снова', 'captcha')
+        return
+      }
+      if (!captcha.answer.trim()) {
+        showError('Введите код с картинки', 'captcha')
+        return
+      }
+    }
+    const captchaPayload = captchaRequired && !verificationChallenge
+      ? { captchaId: captcha.id, captchaAnswer: captcha.answer.trim() }
+      : {}
     setBusy(true)
     try {
       if (registrationChallenge) {
@@ -345,7 +440,7 @@ export default function Landing() {
       }
       if (mode === 'forgot') {
         const email = form.email.trim()
-        const data = await api.forgotPassword(email)
+        const data = await api.forgotPassword(email, captchaPayload)
         const sentAt = Date.now()
         setForgotSent({
           email,
@@ -354,10 +449,11 @@ export default function Landing() {
         })
         setNow(sentAt)
         setForm((current) => ({ ...current, password: '' }))
+        if (captchaRequired) void captcha.refresh()
         return
       }
       if (mode === 'login') {
-        const result = await login(form.email.trim(), form.password)
+        const result = await login(form.email.trim(), form.password, captchaPayload)
         if (result?.twoFactorRequired) {
           const receivedAt = Date.now()
           setTwoFactorChallenge({
@@ -372,7 +468,12 @@ export default function Landing() {
           return
         }
       } else {
-        const result = await register({ ...form, name: form.name.trim(), email: form.email.trim() })
+        const result = await register({
+          ...form,
+          name: form.name.trim(),
+          email: form.email.trim(),
+          ...captchaPayload,
+        })
         if (result?.registrationVerificationRequired) {
           const receivedAt = Date.now()
           setRegistrationChallenge({
@@ -390,6 +491,8 @@ export default function Landing() {
       navigate('/library', { replace: true })
     } catch (err) {
       const code = err?.data?.error
+      const wasChallenge = Boolean(registrationChallenge || twoFactorChallenge)
+      if (captchaRequired && !wasChallenge && captcha.id) void captcha.refresh()
       if (code === 'account_blocked') {
         setTwoFactorChallenge(null)
         setRegistrationChallenge(null)
@@ -398,7 +501,6 @@ export default function Landing() {
         setBlocked(blockedInfo(err))
         return
       }
-      const wasChallenge = Boolean(registrationChallenge || twoFactorChallenge)
       if (code === 'challenge_expired' || code === 'too_many_attempts') {
         setTwoFactorChallenge(null)
         setRegistrationChallenge(null)
@@ -416,7 +518,9 @@ export default function Landing() {
           : 'Регистрация временно недоступна: отправка писем не настроена. Попробуйте позже.'
       }
       let field = 'form'
-      if (wasChallenge) {
+      if (code === 'bad_captcha') {
+        field = 'captcha'
+      } else if (wasChallenge) {
         field = code === 'bad_two_factor_code' || code === 'rate_limited' ? 'code' : 'form'
       } else {
         field = fieldForError(code)
@@ -509,13 +613,19 @@ export default function Landing() {
   const forgotUnavailable = !verificationChallenge && mode === 'forgot' && configLoaded && !configError && !emailConfigured
   const forgotChecking = !verificationChallenge && mode === 'forgot' && !configLoaded
   const forgotConfigError = !verificationChallenge && mode === 'forgot' && configLoaded && Boolean(configError)
-  const visibleFieldKeys = verificationChallenge
-    ? ['code']
-    : mode === 'forgot'
-      ? (emailConfigured ? ['email'] : [])
-      : mode === 'register'
-        ? ['name', 'email', 'password']
-        : ['email', 'password']
+  const showCaptcha = captchaEnabled
+    && captchaRequired
+    && !(mode === 'forgot' && (forgotUnavailable || forgotChecking || forgotConfigError))
+  const visibleFieldKeys = [
+    ...(verificationChallenge
+      ? ['code']
+      : mode === 'forgot'
+        ? (emailConfigured ? ['email'] : [])
+        : mode === 'register'
+          ? ['name', 'email', 'password']
+          : ['email', 'password']),
+    ...(showCaptcha ? ['captcha'] : []),
+  ]
   const showFormAlert = Boolean(error) && !visibleFieldKeys.includes(errorField)
   const fieldError = (key) => (error && errorField === key ? error : '')
   const formErrorDescribedBy = showFormAlert ? 'landing-form-error' : undefined
@@ -538,7 +648,8 @@ export default function Landing() {
           <Logo />
         </header>
 
-        <main id="main-content" className="flex-1 grid lg:grid-cols-[1.15fr_0.85fr] gap-5 lg:gap-16 items-center py-6 lg:py-10">
+        <main id="main-content" className="flex-1 flex flex-col py-6 lg:py-10">
+          <div className="grid lg:grid-cols-[1.15fr_0.85fr] gap-5 lg:gap-16 items-center">
           <section className="flex flex-col">
             <h1 className="brand-metal-text text-4xl md:text-5xl lg:text-[56px] leading-[1.02] font-extrabold tracking-tight drop-shadow-[0_2px_22px_rgba(192,197,206,0.12)]">
               JEWELCAST
@@ -808,6 +919,18 @@ export default function Landing() {
                       </p>
                     )}
 
+                    {showCaptcha && (
+                      <CaptchaField
+                        captcha={captcha}
+                        inputRef={captchaInputRef}
+                        disabled={busy}
+                        error={fieldError('captcha')}
+                        onInput={() => {
+                          if (error && errorField === 'captcha') clearError()
+                        }}
+                      />
+                    )}
+
                     {mode === 'forgot' && forgotSent && (
                       <div className="rounded-xl border border-silver/25 bg-silver/[0.06] px-3.5 py-3 text-xs text-silver leading-relaxed space-y-1.5" role="status">
                         <div>
@@ -857,7 +980,7 @@ export default function Landing() {
                 {!forgotUnavailable && !forgotChecking && !forgotConfigError && (
                   <button
                     type="submit"
-                    disabled={busy || forgotSubmitBlocked}
+                    disabled={busy || forgotSubmitBlocked || (showCaptcha && captcha.loading && !captcha.id)}
                     className="w-full h-11 rounded-lg bg-silver text-bg font-semibold text-sm hover:opacity-90 transition disabled:opacity-50 flex items-center justify-center gap-2"
                   >
                     {busy && <Spinner className="w-4 h-4" label="" />}
@@ -904,7 +1027,7 @@ export default function Landing() {
                 {!verificationChallenge && mode !== 'forgot' && (
                   <div className="rounded-xl border border-border/70 bg-bg/30 px-3 py-2.5 space-y-2">
                     <p className="text-[11px] text-muted leading-relaxed">
-                      Клиенту регистрация не нужна: он получает ссылку на 3D-просмотр и правки. Скачивание STL и техкарты дизайнер включает в настройках ссылки — по умолчанию оно запрещено.
+                      Клиенту регистрация не нужна: он получает ссылку на 3D-просмотр и правки. Скачивание STL и техкарты разрешено по умолчанию, его можно отключить в настройках ссылки; для защиты геометрии включите защищённый 2D-режим.
                     </p>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[11px] text-muted leading-snug">
@@ -931,7 +1054,7 @@ export default function Landing() {
               <span aria-hidden="true">·</span>
               <span>пароль и срок ссылки</span>
               <span aria-hidden="true">·</span>
-              <span>скачивание по умолчанию запрещено</span>
+              <span>настройки скачивания и защищённый 2D-режим</span>
               <span aria-hidden="true">·</span>
               <span>вход с 2FA</span>
             </div>
@@ -950,9 +1073,65 @@ export default function Landing() {
               ))}
             </ul>
           </section>
+          </div>
+
+          <section aria-labelledby="about-jewelcast-heading" className="mt-10 border-t border-border/60 pt-8 md:mt-12 md:pt-10 space-y-8">
+          <div className="max-w-3xl">
+            <div className="text-[11px] uppercase tracking-[0.16em] text-muted mb-2">Ювелирный 3D-дизайн онлайн</div>
+            <h2 id="about-jewelcast-heading" className="text-xl md:text-2xl font-bold text-white leading-tight">
+              3D-просмотр ювелирных моделей и согласование правок с заказчиком
+            </h2>
+            <p className="mt-3 text-sm leading-relaxed text-silver/85">
+              JewelCast — онлайн-сервис для ювелирных дизайнеров и мастерских. Загрузите STL-модель
+              кольца, серьги или подвески, отправьте клиенту ссылку и получите правки прямо на модели —
+              без пересылки тяжёлых файлов в мессенджерах. Клиенту не нужна регистрация: он открывает
+              ссылку в браузере на компьютере или смартфоне, вращает украшение в металле, измеряет
+              размеры и оставляет комментарии.
+            </p>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {SEO_FEATURES.map((feature) => (
+              <article key={feature.title} className="brand-card rounded-2xl border border-border bg-panel/60 p-4">
+                <h3 className="text-sm font-semibold text-white">{feature.title}</h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-muted">{feature.text}</p>
+              </article>
+            ))}
+          </div>
+
+          <div>
+            <h2 className="text-lg md:text-xl font-bold text-white">Как это работает</h2>
+            <ol className="mt-3 grid gap-3 md:grid-cols-3">
+              {SEO_STEPS.map((step, index) => (
+                <li key={step.title} className="rounded-2xl border border-border bg-bg/40 p-4">
+                  <span className="brand-chip inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-panelLight text-xs font-bold text-silver">
+                    {index + 1}
+                  </span>
+                  <h3 className="mt-2.5 text-sm font-semibold text-white">{step.title}</h3>
+                  <p className="mt-1.5 text-xs leading-relaxed text-muted">{step.text}</p>
+                </li>
+              ))}
+            </ol>
+          </div>
+
+          <div>
+            <h2 className="text-lg md:text-xl font-bold text-white">Частые вопросы о JewelCast</h2>
+            <div className="mt-3 space-y-2">
+              {SEO_FAQ.map((item) => (
+                <details key={item.question} className="group rounded-2xl border border-border bg-panel/50 px-4 py-3">
+                  <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 text-sm font-semibold text-silver [&::-webkit-details-marker]:hidden">
+                    <span>{item.question}</span>
+                    <span aria-hidden="true" className="text-lg leading-none text-muted transition-transform group-open:rotate-45">+</span>
+                  </summary>
+                  <p className="mt-1 pb-1 text-xs leading-relaxed text-muted">{item.answer}</p>
+                </details>
+              ))}
+            </div>
+          </div>
+          </section>
         </main>
 
-        <footer className="safe-bottom-pad flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-muted border-t border-border/60 pt-4">
+        <footer className="safe-bottom-pad flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-muted border-t border-border/60 pt-4 mt-8">
           <span>JewelCast, 2026</span>
           <div className="flex flex-wrap items-center gap-x-2">
             <a href="#/privacy" className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center hover:text-silver transition-colors">

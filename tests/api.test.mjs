@@ -9,6 +9,7 @@ import http from 'node:http'
 import crypto from 'node:crypto'
 import { generateTotp } from '../server/twofactor.mjs'
 import { crc32 } from '../server/archive.mjs'
+import { CAPTCHA_GLYPHS, CAPTCHA_PIXEL_SIZE } from '../server/captcha.mjs'
 import { decodePreviewBuffer } from '../src/previewCodec.js'
 import { fileURLToPath } from 'node:url'
 
@@ -36,6 +37,44 @@ function assertPublicWatermark(headers, bytes, visitor, token) {
 }
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+// Разбирает пиксельные глифы тестовой капчи так же, как это мог бы сделать OCR:
+// проверяем, что картинка действительно кодирует ответ и его можно ввести.
+function solveCaptcha(dataUrl) {
+  assert.match(dataUrl, /^data:image\/svg\+xml;base64,/)
+  const svg = Buffer.from(dataUrl.split(',')[1], 'base64').toString('utf8')
+  const lookup = new Map(Object.entries(CAPTCHA_GLYPHS).map(([char, rows]) => [rows.join(''), char]))
+  const groups = [...svg.matchAll(/<g transform="rotate\([^"]+\) translate\([^"]+\)" fill="[^"]+">([\s\S]*?)<\/g>/g)]
+  let answer = ''
+  for (const group of groups) {
+    const grid = Array.from({ length: 7 }, () => Array(5).fill('.'))
+    for (const rect of group[1].matchAll(/<rect x="([\d.]+)" y="([\d.]+)"/g)) {
+      const col = Math.round(Number(rect[1]) / CAPTCHA_PIXEL_SIZE)
+      const row = Math.round(Number(rect[2]) / CAPTCHA_PIXEL_SIZE)
+      if (row >= 0 && row < 7 && col >= 0 && col < 5) grid[row][col] = '#'
+    }
+    const char = lookup.get(grid.map((line) => line.join('')).join(''))
+    assert.ok(char, 'captcha glyph recognized')
+    answer += char
+  }
+  assert.equal(answer.length, 5)
+  return answer
+}
+
+async function fetchSolvedCaptcha(base) {
+  const response = await fetch(`${base}/api/captcha`)
+  assert.equal(response.status, 200)
+  assert.match(response.headers.get('cache-control') || '', /no-store/)
+  const data = await response.json()
+  assert.ok(data.id)
+  assert.ok(data.expiresIn > 0)
+  assert.match(data.image, /^data:image\/svg\+xml;base64,/)
+  const svg = Buffer.from(data.image.split(',')[1], 'base64').toString('utf8')
+  assert.match(svg, /^<svg /)
+  const answer = solveCaptcha(data.image)
+  assert.equal(svg.includes('<text'), false, 'answer is rendered as pixel rects, not text')
+  return { id: data.id, answer }
+}
 
 function readStoredZipEntries(buffer) {
   let eocd = -1
@@ -146,6 +185,10 @@ async function startServer(extraEnv = {}, existingDataDir = null) {
     TELEGRAM_BOT_TOKEN: '',
     TELEGRAM_AUTO_WEBHOOK: 'false',
     EMAIL_DEV_MODE: '1',
+    CAPTCHA_REQUIRED: '',
+    ANTI_DDOS: '',
+    ANTI_DDOS_IP_PER_MIN: '',
+    ANTI_DDOS_GLOBAL_PER_MIN: '',
     ...extraEnv,
   }
   const child = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -403,7 +446,19 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
       if (fs.existsSync(path.join(ROOT, 'dist', 'robots.txt'))) {
         const robots = await fetch(`${base}/robots.txt`)
         assert.equal(robots.status, 200)
-        assert.match(await robots.text(), /Disallow: \/api\//)
+        const robotsText = await robots.text()
+        assert.match(robotsText, /Disallow: \/api\//)
+        assert.match(robotsText, /Sitemap: .*\/sitemap\.xml/)
+      }
+      if (fs.existsSync(path.join(ROOT, 'dist', 'index.html'))) {
+        const home = await fetch(`${base}/`)
+        assert.equal(home.status, 200)
+        const homeHtml = await home.text()
+        assert.match(homeHtml, /<link rel="canonical" href="[^"]+\/"\s*\/?>/)
+        assert.match(homeHtml, /<meta name="robots" content="index, follow/)
+        assert.match(homeHtml, /application\/ld\+json/)
+        assert.match(homeHtml, /"@type":"FAQPage"|"@type": "FAQPage"/)
+        assert.match(homeHtml, /"@type":"SoftwareApplication"|"@type": "SoftwareApplication"/)
       }
     }
   })
@@ -3322,4 +3377,149 @@ test('portfolio batch: per-model works limit, source model ownership and sourceM
   const ownerPortfolio = await owner.request(`/api/portfolio/${ownerId}`)
   assert.equal(ownerPortfolio.status, 200)
   assert.equal(ownerPortfolio.data.works.every((work) => typeof work.sourceModelId === 'string'), true)
+})
+
+test('captcha protects registration, login and password reset', async (t) => {
+  const server = await startServer({ CAPTCHA_REQUIRED: '1', REGISTRATION_2FA_REQUIRED: '0', EMAIL_DEV_MODE: '1' })
+  t.after(() => server.stop())
+  const { base } = server
+
+  const config = await fetch(`${base}/api/config`).then((response) => response.json())
+  assert.equal(config.captcha.required, true)
+
+  const client = createClient(base)
+  const payload = { email: 'captcha-user@example.test', name: 'Капча Тест', password: 'captcha-pass-123' }
+
+  const missing = await client.request('/api/auth/register', { method: 'POST', json: payload })
+  assert.equal(missing.status, 400)
+  assert.equal(missing.data.error, 'bad_captcha')
+
+  const first = await fetchSolvedCaptcha(base)
+  const wrong = await client.request('/api/auth/register', {
+    method: 'POST',
+    json: { ...payload, captchaId: first.id, captchaAnswer: 'ZZZZZ' },
+  })
+  assert.equal(wrong.status, 400)
+  assert.equal(wrong.data.error, 'bad_captcha')
+
+  // Одноразовость: после неверной попытки задание уже сгорело.
+  const replay = await client.request('/api/auth/register', {
+    method: 'POST',
+    json: { ...payload, captchaId: first.id, captchaAnswer: first.answer },
+  })
+  assert.equal(replay.status, 400)
+  assert.equal(replay.data.error, 'bad_captcha')
+
+  const regCaptcha = await fetchSolvedCaptcha(base)
+  const registered = await client.request('/api/auth/register', {
+    method: 'POST',
+    json: {
+      ...payload,
+      captchaId: regCaptcha.id,
+      captchaAnswer: regCaptcha.answer.toLowerCase(),
+    },
+  })
+  assert.equal(registered.status, 200)
+  assert.equal(registered.data.user.email, payload.email)
+
+  await client.request('/api/auth/logout', { method: 'POST' })
+  const loginClient = createClient(base)
+  const loginNoCaptcha = await loginClient.request('/api/auth/login', {
+    method: 'POST',
+    json: { email: payload.email, password: payload.password },
+  })
+  assert.equal(loginNoCaptcha.status, 400)
+  assert.equal(loginNoCaptcha.data.error, 'bad_captcha')
+
+  const badLoginCaptcha = await fetchSolvedCaptcha(base)
+  const badLogin = await loginClient.request('/api/auth/login', {
+    method: 'POST',
+    json: {
+      email: payload.email,
+      password: 'wrong-password',
+      captchaId: badLoginCaptcha.id,
+      captchaAnswer: badLoginCaptcha.answer,
+    },
+  })
+  assert.equal(badLogin.status, 401)
+  assert.equal(badLogin.data.error, 'bad_credentials')
+
+  const reusedForLogin = await loginClient.request('/api/auth/login', {
+    method: 'POST',
+    json: {
+      email: payload.email,
+      password: payload.password,
+      captchaId: badLoginCaptcha.id,
+      captchaAnswer: badLoginCaptcha.answer,
+    },
+  })
+  assert.equal(reusedForLogin.status, 400)
+  assert.equal(reusedForLogin.data.error, 'bad_captcha')
+
+  const loginCaptcha = await fetchSolvedCaptcha(base)
+  const loggedIn = await loginClient.request('/api/auth/login', {
+    method: 'POST',
+    json: {
+      email: payload.email,
+      password: payload.password,
+      captchaId: loginCaptcha.id,
+      captchaAnswer: loginCaptcha.answer,
+    },
+  })
+  assert.equal(loggedIn.status, 200)
+  assert.equal(loggedIn.data.user.email, payload.email)
+
+  const forgotNoCaptcha = await createClient(base).request('/api/auth/forgot-password', {
+    method: 'POST',
+    json: { email: payload.email },
+  })
+  assert.equal(forgotNoCaptcha.status, 400)
+  assert.equal(forgotNoCaptcha.data.error, 'bad_captcha')
+
+  const forgotCaptcha = await fetchSolvedCaptcha(base)
+  const forgot = await createClient(base).request('/api/auth/forgot-password', {
+    method: 'POST',
+    json: {
+      email: payload.email,
+      captchaId: forgotCaptcha.id,
+      captchaAnswer: forgotCaptcha.answer,
+    },
+  })
+  assert.equal(forgot.status, 200)
+  assert.equal(forgot.data.ok, true)
+})
+
+test('anti-bot and anti-DDoS guard blocks scanners and enforces per-IP burst limit', async (t) => {
+  const server = await startServer({ ANTI_DDOS_IP_PER_MIN: '6', ANTI_DDOS_GLOBAL_PER_MIN: '1000' })
+  t.after(() => server.stop())
+  const { base } = server
+
+  const blockedLogin = await fetch(`${base}/wp-login.php`)
+  assert.equal(blockedLogin.status, 404)
+  assert.equal((await blockedLogin.text()).trim(), 'Not found')
+
+  const blockedEnv = await fetch(`${base}/.env`)
+  assert.equal(blockedEnv.status, 404)
+
+  const blockedTraversal = await fetch(`${base}/%2e%2e%2f%2e%2e%2fetc/passwd`)
+  assert.equal(blockedTraversal.status, 404)
+
+  const scannerUa = await fetch(`${base}/api/health`, { headers: { 'user-agent': 'sqlmap/1.8.1' } })
+  assert.equal(scannerUa.status, 403)
+  assert.equal((await scannerUa.json()).error, 'forbidden')
+
+  // /api/health при старте уже израсходовал один запрос из лимита 6.
+  let limited = null
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const response = await fetch(`${base}/api/health`)
+    if (response.status === 429) {
+      limited = response
+      break
+    }
+    assert.equal(response.status, 200)
+  }
+  assert.ok(limited, 'per-IP burst limit returns 429')
+  assert.equal(limited.headers.get('retry-after'), '60')
+  const limitedBody = await limited.json()
+  assert.equal(limitedBody.error, 'rate_limited')
 })
