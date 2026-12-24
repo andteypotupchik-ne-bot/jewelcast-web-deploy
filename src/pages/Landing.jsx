@@ -153,15 +153,17 @@ function retryAfterSeconds(err, fallback = RESEND_COOLDOWN_SEC) {
 export default function Landing() {
   const { user, loading, login, verifyTwoFactor, register, verifyRegistration } = useAuth()
   const navigate = useNavigate()
-  const [mode, setMode] = useState(() => {
+  const [savedAuthMode] = useState(() => {
     try {
       const saved = sessionStorage.getItem('jc_auth_mode')
-      if (saved === 'register' || saved === 'forgot') return saved
+      if (saved === 'login' || saved === 'register' || saved === 'forgot') return saved
     } catch {
       // ignore
     }
-    return 'login'
+    return ''
   })
+  const [mode, setMode] = useState(savedAuthMode || 'login')
+  const [authOpen, setAuthOpen] = useState(Boolean(savedAuthMode))
   const [form, setForm] = useState({ name: '', email: '', password: '' })
   const [twoFactorChallenge, setTwoFactorChallenge] = useState(null)
   const [registrationChallenge, setRegistrationChallenge] = useState(null)
@@ -281,7 +283,8 @@ export default function Landing() {
   // Виджет капчи должен включаться только когда форма реально смонтирована:
   // при loading/уже вошедшем пользователе Landing возвращает заглушку/Navigate,
   // и ref контейнера Turnstile остаётся пустым.
-  const captchaEnabled = captchaRequired
+  const captchaEnabled = authOpen
+    && captchaRequired
     && !loading
     && !user
     && !blocked
@@ -341,6 +344,37 @@ export default function Landing() {
     setMode(nextMode)
   }
 
+  const openAuth = (nextMode) => {
+    if (busy) return
+    clearError()
+    setNotice('')
+    setBlocked(null)
+    setMode(nextMode)
+    setAuthOpen(true)
+    try {
+      window.scrollTo(0, 0)
+    } catch {
+      // ignore
+    }
+  }
+
+  const closeAuth = () => {
+    if (busy) return
+    clearError()
+    setNotice('')
+    setBlocked(null)
+    setTwoFactorChallenge(null)
+    setRegistrationChallenge(null)
+    setTwoFactorCode('')
+    setResendCooldownUntil(0)
+    setAuthOpen(false)
+    try {
+      window.scrollTo(0, 0)
+    } catch {
+      // ignore
+    }
+  }
+
   const fillDemo = () => {
     clearError()
     setNotice('')
@@ -350,6 +384,7 @@ export default function Landing() {
     setTwoFactorCode('')
     setResendCooldownUntil(0)
     setMode('login')
+    setAuthOpen(true)
     setForm((current) => ({ ...current, name: '', email: 'demo@jewelcast.local', password: 'jewelcast' }))
   }
 
@@ -689,13 +724,84 @@ export default function Landing() {
         </header>
 
         <main id="main-content" className="flex-1 flex flex-col py-6 lg:py-10">
-          <div className="grid lg:grid-cols-[1.15fr_0.85fr] gap-5 lg:gap-16 items-center">
-          <section className="flex flex-col">
-            <h1 className="brand-metal-text text-4xl md:text-5xl lg:text-[56px] leading-[1.02] font-extrabold tracking-tight drop-shadow-[0_2px_22px_rgba(192,197,206,0.12)]">
+          {!authOpen ? (
+            <>
+              <section className="relative overflow-hidden brand-card rounded-2xl border border-border bg-panel/60 p-5 sm:p-8 lg:p-10">
+                <div className="pointer-events-none absolute -right-24 -top-24 h-64 w-64 rounded-full bg-silver/[0.05] blur-3xl" aria-hidden="true" />
+                <div className="relative max-w-3xl">
+                  <div className="text-[11px] uppercase tracking-[0.16em] text-muted mb-2.5">Добро пожаловать в JewelCast</div>
+                  <h1 className="brand-metal-text text-4xl md:text-5xl lg:text-[56px] leading-[1.02] font-extrabold tracking-tight drop-shadow-[0_2px_22px_rgba(192,197,206,0.12)]">
+                    JEWELCAST
+                  </h1>
+                  <p className="text-silver/90 text-lg md:text-xl mt-3 md:mt-4 max-w-xl leading-snug">
+                    Веб-сервис для передачи, хранения и анализа 3D моделей
+                  </p>
+                  <p className="mt-3 max-w-2xl text-sm md:text-base leading-relaxed text-silver/80">
+                    Показывайте ювелирные модели клиентам в металле, собирайте правки прямо на модели
+                    и передавайте STL с техкартой в производство. Клиенту регистрация не нужна — достаточно ссылки.
+                  </p>
+                  <div className="mt-5 flex flex-col min-[380px]:flex-row gap-3">
+                    <button
+                      type="button"
+                      onClick={() => openAuth('login')}
+                      className="w-full min-[380px]:flex-1 min-h-12 rounded-lg bg-silver text-bg font-semibold text-sm hover:opacity-90 transition inline-flex items-center justify-center px-4"
+                    >
+                      Войти в кабинет
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openAuth('register')}
+                      className="w-full min-[380px]:flex-1 min-h-12 rounded-lg border border-border bg-panel/60 text-silver font-semibold text-sm hover:border-silver/50 hover:text-white transition inline-flex items-center justify-center px-4"
+                    >
+                      Создать кабинет
+                    </button>
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
+                    <span>Хотите сначала посмотреть?</span>
+                    <button
+                      type="button"
+                      onClick={fillDemo}
+                      className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center text-silver/85 hover:text-silver underline underline-offset-2 transition-colors"
+                    >
+                      Демо-доступ
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <section id="welcome-features" aria-labelledby="welcome-features-heading" className="mt-6 md:mt-8">
+                <div className="mb-3">
+                  <div className="text-[11px] uppercase tracking-[0.16em] text-muted mb-1">Коротко о сервисе</div>
+                  <h2 id="welcome-features-heading" className="text-lg md:text-xl font-bold text-white">Что умеет JewelCast</h2>
+                </div>
+                <ul className="grid grid-cols-1 min-[380px]:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {bullets.map((item, index) => (
+                    <li key={item} className="flex items-start gap-2.5 rounded-xl border border-border bg-panel/70 px-3.5 py-3">
+                      <span className="w-6 h-6 mt-px rounded-md bg-panelLight border border-border text-silver text-[11px] font-bold flex items-center justify-center shrink-0">
+                        {index + 1}
+                      </span>
+                      <span className="text-xs sm:text-sm text-text/90 leading-snug">{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            </>
+          ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-[1.15fr_0.85fr] gap-5 lg:gap-16 items-center">
+          <section className="flex min-w-0 flex-col">
+            <button
+              type="button"
+              onClick={closeAuth}
+              disabled={busy}
+              className="self-start min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center gap-1.5 text-xs text-silver/80 hover:text-silver transition-colors disabled:opacity-40"
+            >
+              ← На главную
+            </button>
+            <h1 className="brand-metal-text mt-3 md:mt-4 text-3xl md:text-5xl lg:text-[56px] leading-[1.02] font-extrabold tracking-tight drop-shadow-[0_2px_22px_rgba(192,197,206,0.12)]">
               JEWELCAST
             </h1>
-            <p className="text-silver/90 text-lg md:text-xl mt-3 md:mt-4 max-w-xl leading-snug">
-              Веб-сервис для передачи, хранения и анализа 3D моделей
+            <p className="text-silver/90 text-base md:text-xl mt-2.5 md:mt-4 max-w-xl leading-snug">
+              Вход и регистрация дизайнеров
             </p>
 
             <ol className="hidden lg:block mt-8 space-y-3 max-w-2xl">
@@ -710,7 +816,7 @@ export default function Landing() {
             </ol>
           </section>
 
-          <section className="w-full max-w-md mx-auto lg:mx-0">
+          <section className="w-full max-w-md min-w-0 mx-auto lg:mx-0">
             {blocked ? (
               <div className="brand-glass bg-panel/90 border border-border rounded-2xl shadow-2xl overflow-hidden backdrop-blur">
                 <div role="alert" className="p-6 space-y-4">
@@ -790,7 +896,7 @@ export default function Landing() {
                 </button>
               </div>
 
-              <form onSubmit={submit} className="p-6 space-y-4">
+              <form onSubmit={submit} className="p-4 sm:p-6 space-y-4">
                 {verificationChallenge ? (
                   <>
                     <div className="text-center">
@@ -1109,7 +1215,7 @@ export default function Landing() {
             </div>
           </section>
 
-          <section className="lg:hidden -mt-1">
+          <section className="lg:hidden -mt-1 min-w-0">
             <div className="text-[11px] uppercase tracking-[0.16em] text-muted mb-2">Что умеет JewelCast</div>
             <ul className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-2">
               {bullets.map((item, index) => (
@@ -1123,6 +1229,7 @@ export default function Landing() {
             </ul>
           </section>
           </div>
+          )}
 
           <section aria-labelledby="about-jewelcast-heading" className="mt-10 border-t border-border/60 pt-8 md:mt-12 md:pt-10 space-y-8">
           <div className="max-w-3xl">

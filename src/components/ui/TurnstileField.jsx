@@ -1,9 +1,40 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 const SCRIPT_ID = 'jc-turnstile-script'
 const SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+const WIDGET_WIDTH = 300
+const WIDGET_HEIGHT = 71
 
 let scriptPromise = null
+
+function useWidgetScale() {
+  const fitRef = useRef(null)
+  const [scale, setScale] = useState(1)
+
+  useLayoutEffect(() => {
+    const el = fitRef.current
+    if (!el) return undefined
+    const update = () => {
+      const width = el.clientWidth
+      if (!width) return
+      const next = Math.min(1, Math.max(0.5, width / WIDGET_WIDTH))
+      setScale((prev) => (Math.abs(prev - next) > 0.004 ? next : prev))
+    }
+    update()
+    let observer
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(update)
+      observer.observe(el)
+    }
+    window.addEventListener('resize', update)
+    return () => {
+      if (observer) observer.disconnect()
+      window.removeEventListener('resize', update)
+    }
+  }, [])
+
+  return { fitRef, scale }
+}
 
 function loadTurnstileScript() {
   if (typeof window === 'undefined') return Promise.reject(new Error('no_window'))
@@ -142,14 +173,30 @@ export function useTurnstile(enabled, siteKey, refreshKey = '') {
 
 export default function TurnstileField({ turnstile, error = '' }) {
   const shownError = error || turnstile.error
+  const { fitRef, scale } = useWidgetScale()
+  const scaledWidth = Math.round(WIDGET_WIDTH * scale * 100) / 100
+  const scaledHeight = Math.round(WIDGET_HEIGHT * scale * 100) / 100
   return (
-    <div>
+    <div className="min-w-0">
       <div className="mb-1.5 flex items-center justify-between gap-2">
         <span className="block text-[11px] uppercase tracking-wider text-muted">Проверка безопасности</span>
         <span className="text-[11px] text-muted">Cloudflare</span>
       </div>
-      <div className="min-h-[65px] w-full min-w-0 overflow-hidden rounded-lg border border-border bg-bg px-1 py-1">
-        <div ref={turnstile.containerRef} className="flex min-h-[56px] w-full min-w-0 items-center justify-center" />
+      <div className="min-w-0 w-full overflow-hidden rounded-lg border border-border bg-bg px-1 py-1">
+        <div ref={fitRef} className="flex w-full min-w-0 justify-center overflow-hidden">
+          <div className="relative shrink-0" style={{ width: scaledWidth, height: scaledHeight }}>
+            <div
+              ref={turnstile.containerRef}
+              className="absolute left-0 top-0 flex items-center justify-center"
+              style={{
+                width: WIDGET_WIDTH,
+                height: WIDGET_HEIGHT,
+                transform: `scale(${scale})`,
+                transformOrigin: 'top left',
+              }}
+            />
+          </div>
+        </div>
       </div>
       {turnstile.loading && !shownError && (
         <p className="mt-1.5 text-xs text-muted">Загрузка проверки…</p>
