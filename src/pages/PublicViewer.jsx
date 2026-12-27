@@ -1906,12 +1906,14 @@ export default function PublicViewer() {
       sheet.style.transition = 'none'
       sheet.style.transform = ''
     }
+    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
     sheetDragRef.current = {
       pointerId: event.pointerId,
       startY: event.clientY,
       startTime: performance.now(),
       lastY: event.clientY,
       active: true,
+      reduced: Boolean(reduced),
     }
     try {
       event.currentTarget.setPointerCapture?.(event.pointerId)
@@ -1925,8 +1927,7 @@ export default function PublicViewer() {
     if (!drag || drag.pointerId !== event.pointerId) return
     drag.lastY = event.clientY
     const deltaY = event.clientY - drag.startY
-    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    if (reduced) return
+    if (drag.reduced) return
     const sheet = sheetRef.current
     if (!sheet) return
     if (deltaY > 0) {
@@ -1960,7 +1961,7 @@ export default function PublicViewer() {
     }
     const sheet = sheetRef.current
     if (!sheet) return
-    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    const reduced = drag.reduced
     if (reduced) {
       sheet.style.transform = ''
       sheet.style.transition = ''
@@ -2600,8 +2601,8 @@ export default function PublicViewer() {
                   aria-valuenow={hasLoadTotal ? loadPercent : undefined}
                 >
                   <div
-                    className={`h-full rounded-full bg-silver transition-[width] duration-150 ${hasLoadTotal ? '' : 'w-1/3 animate-pulse-soft'}`}
-                    style={hasLoadTotal ? { width: `${loadPercent}%` } : undefined}
+                    className={`h-full rounded-full bg-silver ${hasLoadTotal ? 'w-full origin-left transition-transform duration-150' : 'w-1/3 animate-pulse-soft'}`}
+                    style={hasLoadTotal ? { transform: `scaleX(${Math.min(1, Math.max(0, loadPercent / 100))})` } : undefined}
                   />
                 </div>
                 {!isOnline && (

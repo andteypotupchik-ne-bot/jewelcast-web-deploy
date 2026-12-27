@@ -409,7 +409,11 @@ app.use('/api', (req, res, next) => {
   if (origin) {
     try {
       const parsed = new URL(origin)
-      if (parsed.host !== req.headers.host) {
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return res.status(403).json({ error: 'bad_origin', message: 'Запрос с недопустимого источника' })
+      }
+      const requestHost = String(req.headers.host || '').trim().toLowerCase()
+      if (!requestHost || parsed.host.toLowerCase() !== requestHost) {
         return res.status(403).json({ error: 'bad_origin', message: 'Запрос с недопустимого источника' })
       }
     } catch {
@@ -666,9 +670,25 @@ function viewFramesGate(req, res, next) {
   if (!checkRateLimit(`view-frames:${req.user.id}`, 20, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком часто. Попробуйте позже.' })
   }
-  if (viewFramesLocks.has(req.params.id)) {
+  const modelId = req.params.id
+  if (viewFramesLocks.has(modelId)) {
     return res.status(409).json({ error: 'frames_in_progress', message: 'Дождитесь завершения сохранения 2D-проекций' })
   }
+  // Блокируем только свою существующую модель: иначе чужой id позволил бы
+  // авторизованному пользователю держать блокировку чужой перегенерации.
+  const ownsModel = db.models.some((m) => m.id === modelId && m.ownerId === req.user.id && !m.deletedAt)
+  if (!ownsModel) return next()
+  // Захватываем блокировку до чтения тела запроса: параллельные сохранения
+  // не буферизуют мегабайты JSON одновременно и не перетирают кадры друг друга.
+  viewFramesLocks.add(modelId)
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    viewFramesLocks.delete(modelId)
+  }
+  res.on('finish', release)
+  res.on('close', release)
   next()
 }
 
@@ -4852,7 +4872,7 @@ app.get('/api/models/:id/stream', requireUser, (req, res) => {
 app.delete('/api/models/:id', requireUser, async (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
-  if (uploadLocks.has(req.user.id) || stonesLocks.has(model.id)) {
+  if (uploadLocks.has(req.user.id) || stonesLocks.has(model.id) || viewFramesLocks.has(model.id)) {
     return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения загрузки перед удалением модели' })
   }
   model.deletedAt = new Date().toISOString()
@@ -5043,9 +5063,6 @@ app.post('/api/models/:id/view-frames', requireUser, viewFramesGate, jsonFrames,
   }
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
-  if (viewFramesLocks.has(model.id)) {
-    return res.status(409).json({ error: 'upload_in_progress', message: '2D-проекции уже сохраняются' })
-  }
   const frames = req.body?.frames
   const rawProjections = req.body?.projections
   const rawOrbit = req.body?.orbit
@@ -5134,7 +5151,6 @@ app.post('/api/models/:id/view-frames', requireUser, viewFramesGate, jsonFrames,
   if (usage.usedBytes - oldFramesBytes + totalBytes > MAX_USER_STORAGE_BYTES) {
     return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище для 2D-проекций. Удалите старые модели.' })
   }
-  viewFramesLocks.add(model.id)
   const savedNames = []
   try {
     const version = crypto.randomBytes(4).toString('hex')
@@ -5156,17 +5172,25 @@ app.post('/api/models/:id/view-frames', requireUser, viewFramesGate, jsonFrames,
       ...(orbit ? { orbit } : {}),
       files,
     }
+    // В активном защищённом режиме настройка «Защита от ИИ» на ссылке и
+    // сгенерированные кадры всегда должны совпадать: владелец мог перегенерировать
+    // кадры под переключатель до нажатия «Сохранить настройки».
+    if (model.shareStrictMode && (model.shareAiProtection !== false) !== aiProtection) {
+      model.shareAiProtection = aiProtection
+    }
     model.updatedAt = model.viewFrames.updatedAt
     save()
     broadcastModel(model, { kind: 'model-updated' })
     await Promise.allSettled(oldFiles.map((name) => deleteUploadFile(name)))
-    res.json({ ok: true, viewFrames: modelViewFramesSummary(model) })
+    res.json({
+      ok: true,
+      viewFrames: modelViewFramesSummary(model),
+      shareAiProtection: model.shareAiProtection !== false,
+    })
   } catch (error) {
     await Promise.allSettled(savedNames.map((name) => deleteUploadFile(name)))
     console.error('Не удалось сохранить 2D-проекции модели:', error.message)
     if (!res.headersSent) res.status(500).json({ error: 'server_error', message: 'Не удалось сохранить 2D-проекции модели' })
-  } finally {
-    viewFramesLocks.delete(model.id)
   }
 })
 
@@ -6121,7 +6145,10 @@ function isSameOriginBrowserRequest(req) {
   const referer = String(req.headers.referer || '')
   if (!referer) return false
   try {
-    return new URL(referer).host === String(req.headers.host || '')
+    const parsed = new URL(referer)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    const requestHost = String(req.headers.host || '').trim().toLowerCase()
+    return Boolean(requestHost) && parsed.host.toLowerCase() === requestHost
   } catch {
     return false
   }
@@ -7406,10 +7433,17 @@ async function sendAdminTestEmail(user) {
   return { ok: true, to: email }
 }
 
+// Канонический адрес продакшена для SEO-ссылок, если APP_URL не задан в env.
+// Не строим canonical/OG/sitemap из заголовка Host: иначе он подменяется атакующим.
+const PUBLIC_SITE_ORIGIN = 'https://jewelcast.by'
+
 function publicAppBase(req) {
   const appUrl = getAppUrl()
   if (/^https?:\/\//i.test(appUrl)) return appUrl.replace(/\/+$/, '')
-  return `https://${req.get('host') || 'localhost'}`
+  if (isProductionLike) return PUBLIC_SITE_ORIGIN
+  const rawHost = String(req.get('host') || '').trim().toLowerCase()
+  const host = /^[a-z0-9.-]+(?::\d{1,5})?$/.test(rawHost) ? rawHost : 'localhost'
+  return `http://${host}`
 }
 
 function renderShareHtml({ title, description, pageUrl, imageUrl, noscriptHref, robots = 'noindex, nofollow, noarchive, nosnippet', canonical = '', jsonLd = '', bodyHtml = '' }) {
@@ -7717,7 +7751,7 @@ app.use('/api/admin', requireAdmin, createAdminRouter({
   closeModelStreams,
   checkRateLimit,
   revokeUserSecrets: (user) => revokeUserPendingSecrets(user),
-  isModelUploadBusy: (model) => uploadLocks.has(model.ownerId) || stonesLocks.has(model.id) || activeLargeUploads.has(model.ownerId),
+  isModelUploadBusy: (model) => uploadLocks.has(model.ownerId) || stonesLocks.has(model.id) || viewFramesLocks.has(model.id) || activeLargeUploads.has(model.ownerId),
   getDiagnostics: adminDiagnostics,
   runMaintenance,
   sendAdminTestEmail,

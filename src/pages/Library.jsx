@@ -2154,7 +2154,6 @@ export default function Library() {
 
 function UsageBar({ label, value, max, text }) {
   const ratio = max > 0 ? Math.min(1, Math.max(0, value / max)) : 0
-  const percent = Math.round(ratio * 100)
   const tone = ratio >= 0.95 ? 'bg-danger' : ratio >= 0.8 ? 'bg-amber-400' : 'bg-silver'
   return (
     <div className="rounded-xl border border-border bg-panel px-3.5 py-2.5">
@@ -2170,7 +2169,7 @@ function UsageBar({ label, value, max, text }) {
         aria-valuemax={max || 0}
         aria-valuenow={value}
       >
-        <div className={`h-full rounded-full ${tone} transition-[width] duration-300`} style={{ width: `${percent}%` }} />
+        <div className={`h-full rounded-full ${tone} origin-left transition-transform duration-300`} style={{ transform: `scaleX(${ratio})` }} />
       </div>
     </div>
   )

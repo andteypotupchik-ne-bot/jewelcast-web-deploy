@@ -164,8 +164,8 @@ export default function DownloadModal({ open, onClose, onConfirm, material, stat
                       }`}
                     />
                     <span
-                      className={`absolute top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-white shadow-sm transition-all ${
-                        inkSaver ? 'left-[22px]' : 'left-[6px]'
+                      className={`absolute left-[6px] top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-white shadow-sm transition-transform ${
+                        inkSaver ? 'translate-x-4' : 'translate-x-0'
                       }`}
                     />
                   </button>

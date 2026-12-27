@@ -276,7 +276,9 @@ export default function Landing() {
   useEffect(() => {
     if (!registrationChallenge && !twoFactorChallenge && !forgotSent) return undefined
     setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 1000)
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'hidden') setNow(Date.now())
+    }, 1000)
     return () => clearInterval(timer)
   }, [registrationChallenge, twoFactorChallenge, forgotSent])
 

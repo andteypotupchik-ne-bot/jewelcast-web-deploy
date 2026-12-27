@@ -660,7 +660,7 @@ export default function StonesModal({ open, onClose, model, onChanged }) {
                   aria-valuemax={100}
                   aria-valuenow={progress.percent}
                 >
-                  <div className="h-full bg-sky-300 transition-[width] duration-200" style={{ width: `${progress.percent}%` }} />
+                  <div className="h-full w-full origin-left bg-sky-300 transition-transform duration-200" style={{ transform: `scaleX(${Math.min(1, Math.max(0, progress.percent / 100))})` }} />
                 </div>
                 <button
                   type="button"

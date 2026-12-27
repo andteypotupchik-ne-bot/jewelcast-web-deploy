@@ -601,7 +601,8 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
       const field = selector ? formRef.current?.querySelector(selector) : null
       if (field) {
         field.focus({ preventScroll: true })
-        field.scrollIntoView({ block: 'center', behavior: 'smooth' })
+        const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+        field.scrollIntoView({ block: 'center', behavior: reduced ? 'auto' : 'smooth' })
       }
     })
   }
@@ -729,14 +730,18 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
 
   useEffect(() => {
     if (!open || !twoFactorDisableOpen || !twoFactorDisableEmail) return undefined
-    const timer = setInterval(() => setTwoFactorDisableNow(Date.now()), 1000)
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') setTwoFactorDisableNow(Date.now())
+    }, 1000)
     return () => clearInterval(timer)
   }, [open, twoFactorDisableOpen, twoFactorDisableEmail])
 
   useEffect(() => {
     if (!open) return undefined
     setNowTick(Date.now())
-    const timer = setInterval(() => setNowTick(Date.now()), 1000)
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') setNowTick(Date.now())
+    }, 1000)
     return () => clearInterval(timer)
   }, [open])
 
@@ -1819,7 +1824,7 @@ export default function ProfileModal({ open, onClose, autoConnectTelegram = fals
                   type="button"
                   onClick={connectTelegram}
                   disabled={tgBusy}
-                  className="brand-telegram group w-full h-11 rounded-xl bg-gradient-to-r from-[#2AABEE] to-[#229ED9] text-white text-sm font-semibold shadow-[0_8px_24px_rgba(42,171,238,0.32)] hover:brightness-110 active:scale-[0.99] transition-all disabled:opacity-50 disabled:active:scale-100 inline-flex items-center justify-center gap-2"
+                  className="brand-telegram group w-full h-11 rounded-xl bg-gradient-to-r from-[#2AABEE] to-[#229ED9] text-white text-sm font-semibold shadow-[0_8px_24px_rgba(42,171,238,0.32)] hover:brightness-110 active:scale-[0.99] transition-[filter,transform] disabled:opacity-50 disabled:active:scale-100 inline-flex items-center justify-center gap-2"
                 >
                   {tgBusy ? <Spinner className="w-4 h-4" /> : <TelegramIcon className="w-5 h-5" />}
                   Подключить Telegram

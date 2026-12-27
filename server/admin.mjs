@@ -1222,7 +1222,7 @@ export function createAdminRouter({
       return res.status(400).json({ error: 'bad_request', message: 'Передайте список ids' })
     }
     if (rawIds.length > 1000) {
-      return res.status(400).json({ error: 'too_many_ids', message: 'Слишком много пользователей за один раз (максимум 100)' })
+      return res.status(400).json({ error: 'too_many_ids', message: 'Слишком много идентификаторов за один раз' })
     }
     const ids = []
     const seen = new Set()

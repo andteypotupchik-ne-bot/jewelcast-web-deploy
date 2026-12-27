@@ -512,7 +512,10 @@ export default function ShareModal({
       const next = result?.viewFrames || null
       if (!next?.count) throw new Error('Сервер не сохранил кадры 2D-проекций')
       setFramesInfo(next)
-      onShareSettings?.({ viewFrames: next })
+      onShareSettings?.({
+        viewFrames: next,
+        ...(typeof result?.shareAiProtection === 'boolean' ? { shareAiProtection: result.shareAiProtection } : {}),
+      })
       return next
     } catch (err) {
       setFramesError(describeRequestError(err, 'Не удалось подготовить 2D-проекции'))

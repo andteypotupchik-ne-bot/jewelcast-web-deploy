@@ -677,7 +677,7 @@ function Toast({ toast, onClose }) {
 function AccessScreen({ title, description, children }) {
   return (
     <div className="brand-bg min-h-screen bg-bg text-text relative flex flex-col">
-      <header className="safe-top relative z-30 border-b border-border bg-bg/90 backdrop-blur">
+      <header className="safe-top relative z-30 border-b border-border bg-bg/95 desktop:bg-bg/90 desktop:backdrop-blur">
         <div className="max-w-6xl mx-auto px-4 md:px-6 py-3 flex items-center justify-between gap-3">
           <Link to="/library" className="min-h-11 desktop:min-h-6 inline-flex items-center rounded-lg text-xs text-muted hover:text-silver transition-colors">
             ← Кабинет
@@ -879,7 +879,9 @@ export default function Admin() {
     const expiresAt = overview?.system?.adminSessionExpiresAt
     if (!expiresAt) return undefined
     setClockNow(Date.now())
-    const timer = setInterval(() => setClockNow(Date.now()), 1000)
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') setClockNow(Date.now())
+    }, 1000)
     return () => clearInterval(timer)
   }, [overview?.system?.adminSessionExpiresAt])
 
@@ -1547,7 +1549,7 @@ export default function Admin() {
   return (
     <div className="brand-bg min-h-screen bg-bg text-text relative">
       <div className="pointer-events-none absolute inset-0 opacity-50 [background:radial-gradient(ellipse_at_15%_0%,rgba(192,197,206,0.12),transparent_50%)]" />
-      <header className="safe-top relative sticky top-0 z-30 border-b border-border bg-bg/90 backdrop-blur">
+      <header className="safe-top relative sticky top-0 z-30 border-b border-border bg-bg/95 desktop:bg-bg/90 desktop:backdrop-blur">
         <div className="max-w-6xl mx-auto px-4 md:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <Link to="/library" className="min-h-11 desktop:min-h-6 inline-flex items-center rounded-lg text-xs text-muted hover:text-silver transition-colors">

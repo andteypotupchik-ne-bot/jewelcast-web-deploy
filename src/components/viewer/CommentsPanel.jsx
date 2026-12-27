@@ -96,7 +96,8 @@ export default function CommentsPanel({
   useEffect(() => {
     if (!selectedId) return
     const node = cardRefs.current.get(selectedId)
-    node?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    node?.scrollIntoView?.({ block: 'center', behavior: reduced ? 'auto' : 'smooth' })
   }, [selectedId, activeFilter, effectiveScope])
 
   useEffect(() => {

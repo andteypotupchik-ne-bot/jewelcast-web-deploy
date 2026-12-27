@@ -268,6 +268,30 @@ async function startTelegramMockApi() {
   }
 }
 
+function rawHttpRequest(base, { method = 'GET', path = '/', headers = {}, body = null } = {}) {
+  const url = new URL(base)
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: url.hostname,
+      port: url.port,
+      method,
+      path,
+      headers,
+    }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        text: Buffer.concat(chunks).toString('utf8'),
+      }))
+    })
+    req.on('error', reject)
+    if (body) req.write(body)
+    req.end()
+  })
+}
+
 function createClient(base) {
   let cookie = ''
   return {
@@ -485,6 +509,27 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
     })
     assert.equal(crossSite.status, 403)
     assert.equal((await crossSite.json()).error, 'bad_origin')
+
+    // Сравнение Host/Origin регистронезависимое, но чужие и не-HTTP origin отклоняются.
+    const sameHostOtherCase = await rawHttpRequest(base, {
+      method: 'POST',
+      path: '/api/auth/logout',
+      headers: { Host: 'Example.Test:8080', Origin: 'http://example.test:8080' },
+    })
+    assert.equal(sameHostOtherCase.status, 200)
+    const foreignHost = await rawHttpRequest(base, {
+      method: 'POST',
+      path: '/api/auth/logout',
+      headers: { Host: 'example.test:8080', Origin: 'https://evil.test:8080' },
+    })
+    assert.equal(foreignHost.status, 403)
+    assert.equal(JSON.parse(foreignHost.text).error, 'bad_origin')
+    const badProtocol = await rawHttpRequest(base, {
+      method: 'POST',
+      path: '/api/auth/logout',
+      headers: { Host: 'example.test:8080', Origin: 'ftp://example.test:8080' },
+    })
+    assert.equal(badProtocol.status, 403)
   })
 
   await t.test('register, duplicate email, cookies, logout and password rotation', async () => {
@@ -2918,6 +2963,19 @@ test('strict mode: 2D turntable, no geometry, request 3D edits and switch back',
   })
   assert.equal(aiMismatch.status, 409)
   assert.equal(aiMismatch.data.error, 'frames_required')
+  // Перегенерация кадров под другой тумблер при активном строгом режиме
+  // синхронизирует настройку ссылки с кадрами, не выключая защищённый режим.
+  const regenProtected = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(8).fill(png), width: 800, height: 600, aiProtection: true },
+  })
+  assert.equal(regenProtected.status, 200)
+  assert.equal(regenProtected.data.viewFrames.aiProtection, true)
+  assert.equal(regenProtected.data.shareAiProtection, true)
+  const syncedMeta = await fetch(`${base}/api/public/${token}`, { headers: pheaders }).then((r) => r.json())
+  assert.equal(syncedMeta.strictMode, true)
+  assert.equal(syncedMeta.model.aiProtection, true)
+  assert.equal(syncedMeta.model.viewFrames.aiProtection, true)
   const aiOffAgain = await owner.request(`/api/models/${modelId}/share`, {
     method: 'PATCH',
     json: { strictMode: false, aiProtection: true },
@@ -2925,6 +2983,111 @@ test('strict mode: 2D turntable, no geometry, request 3D edits and switch back',
   assert.equal(aiOffAgain.status, 200)
   assert.equal(aiOffAgain.data.shareStrictMode, false)
   assert.equal(aiOffAgain.data.shareAiProtection, true)
+})
+
+test('view-frames regeneration locks per model before body parsing and releases on abort', async (t) => {
+  const server = await startServer({})
+  t.after(() => server.stop())
+  const { base } = server
+  const owner = createClient(base)
+  const email = 'frames-lock-owner@example.test'
+  const register = await owner.request('/api/auth/register', {
+    method: 'POST',
+    json: { email, name: 'Frames Lock', password: 'owner-pass-123' },
+  })
+  assert.equal(register.status, 200)
+  await verifyEmailFor(server, owner, email)
+  const upload = await owner.request('/api/models', {
+    method: 'POST',
+    json: {
+      name: 'Кольцо с блокировкой',
+      fileName: 'lock-ring.stl',
+      dataBase64: tinyBinaryStl().toString('base64'),
+    },
+  })
+  assert.equal(upload.status, 200)
+  const modelId = upload.data.model.id
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZBQAAAABJRU5ErkJggg=='
+  const seed = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(8).fill(png), width: 480, height: 360 },
+  })
+  assert.equal(seed.status, 200)
+
+  const partial = '{"frames":["'
+  const url = new URL(base)
+  const slow = http.request({
+    host: url.hostname,
+    port: url.port,
+    method: 'POST',
+    path: `/api/models/${modelId}/view-frames`,
+    headers: {
+      Cookie: owner.cookie,
+      'Content-Type': 'application/json',
+      'Sec-Fetch-Site': 'same-origin',
+      'Content-Length': String(partial.length + 100_000),
+    },
+  })
+  slow.on('error', () => {})
+  slow.write(partial)
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  const during = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(8).fill(png), width: 480, height: 360 },
+  })
+  assert.equal(during.status, 409)
+  assert.equal(during.data.error, 'frames_in_progress')
+  slow.destroy()
+  let afterAbort = null
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    afterAbort = await owner.request(`/api/models/${modelId}/view-frames`, {
+      method: 'POST',
+      json: { frames: Array(8).fill(png), width: 480, height: 360 },
+    })
+    if (afterAbort.status !== 409) break
+    await new Promise((resolve) => setTimeout(resolve, 40))
+  }
+  assert.equal(afterAbort.status, 200)
+
+  // Ошибочный запрос тоже освобождает блокировку.
+  const invalid = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: [png], width: 480, height: 360 },
+  })
+  assert.equal(invalid.status, 400)
+  const valid = await owner.request(`/api/models/${modelId}/view-frames`, {
+    method: 'POST',
+    json: { frames: Array(8).fill(png), width: 480, height: 360 },
+  })
+  assert.equal(valid.status, 200)
+})
+
+test('production SEO and share pages ignore spoofed Host header', async (t) => {
+  const server = await startServer({
+    NODE_ENV: 'production',
+    APP_URL: '',
+    RENDER_EXTERNAL_URL: '',
+    DEMO_READONLY: '0',
+    CAPTCHA_REQUIRED: '0',
+    ADMIN_2FA_REQUIRED: '0',
+    REGISTRATION_2FA_REQUIRED: '0',
+  })
+  t.after(() => server.stop())
+  const spoofed = 'evil.example'
+  const robots = await rawHttpRequest(server.base, { path: '/robots.txt', headers: { Host: spoofed } })
+  assert.equal(robots.status, 200)
+  assert.match(robots.text, /Sitemap: https:\/\/jewelcast\.by\/sitemap\.xml/)
+  const sitemap = await rawHttpRequest(server.base, { path: '/sitemap.xml', headers: { Host: spoofed } })
+  assert.equal(sitemap.status, 200)
+  assert.match(sitemap.text, /<loc>https:\/\/jewelcast\.by\/<\/loc>/)
+  const share = await rawHttpRequest(server.base, { path: '/v/unknown-token', headers: { Host: spoofed } })
+  assert.equal(share.status, 200)
+  assert.ok(share.text.includes('https://jewelcast.by/v/unknown-token'))
+  const portfolio = await rawHttpRequest(server.base, { path: '/p/no-such-user', headers: { Host: spoofed } })
+  assert.equal(portfolio.status, 404)
+  for (const body of [robots.text, sitemap.text, share.text, portfolio.text]) {
+    assert.equal(body.includes(spoofed), false)
+  }
 })
 
 test('existing unverified owner account is approved once by startup migration', async (t) => {

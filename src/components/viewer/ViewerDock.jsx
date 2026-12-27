@@ -423,8 +423,8 @@ export default function ViewerDock({
             aria-hidden="true"
           >
             <span
-              className={`absolute top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-white shadow-sm transition-all ${
-                autoRotate ? 'left-[18px]' : 'left-[3px]'
+              className={`absolute left-[3px] top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                autoRotate ? 'translate-x-[15px]' : 'translate-x-0'
               }`}
             />
           </span>

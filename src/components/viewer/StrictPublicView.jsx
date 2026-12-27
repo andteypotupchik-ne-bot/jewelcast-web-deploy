@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, formatDate, getVisitorHeaders, getVisitorId } from '../../api'
+import useMediaQuery from '../../useMediaQuery'
 import Logo from '../ui/Logo'
 import Modal from '../ui/Modal'
 import { Spinner } from '../ui/Bits'
@@ -148,6 +149,7 @@ export default function StrictPublicView({
   const preloaded = Boolean(count) && preloadedKey === preloadKey
   const [frameError, setFrameError] = useState('')
   const [autoRotate, setAutoRotate] = useState(false)
+  const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
   const [requesting, setRequesting] = useState(false)
   const [requestedLocal, setRequestedLocal] = useState(Boolean(requested))
   const [requestError, setRequestError] = useState('')
@@ -367,14 +369,18 @@ export default function StrictPublicView({
   }, [drawFrame])
 
   useEffect(() => {
-    if (!autoRotate || count <= 1) return undefined
+    if (reducedMotion) setAutoRotate(false)
+  }, [reducedMotion])
+
+  useEffect(() => {
+    if (!autoRotate || count <= 1 || reducedMotion) return undefined
     const timer = window.setInterval(() => {
-      if (dragRef.current) return
+      if (document.hidden || dragRef.current) return
       if (isOrbit) setOrbitYawIndex((value) => (value + 1) % orbitYaw)
       else setFrameIndex((value) => (value + 1) % count)
     }, 280)
     return () => window.clearInterval(timer)
-  }, [autoRotate, count, isOrbit, orbitYaw])
+  }, [autoRotate, count, isOrbit, orbitYaw, reducedMotion])
 
   const shiftFrame = useCallback((delta) => {
     if (isOrbit) {
@@ -695,9 +701,10 @@ export default function StrictPublicView({
                   )}
                   <button
                     type="button"
-                    onClick={() => setAutoRotate((value) => !value)}
-                    disabled={count <= 1}
+                    onClick={() => { if (!reducedMotion) setAutoRotate((value) => !value) }}
+                    disabled={count <= 1 || reducedMotion}
                     aria-pressed={autoRotate}
+                    title={reducedMotion ? 'Автоповорот недоступен: в системе включено уменьшение движения' : undefined}
                     className={`min-h-11 h-11 px-3 rounded-xl border text-xs font-medium transition disabled:opacity-40 ${
                       autoRotate ? 'bg-silver text-bg border-silver' : 'border-border text-silver hover:border-silver/50'
                     }`}

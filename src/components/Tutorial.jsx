@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import useMediaQuery from '../useMediaQuery'
 import { TelegramIcon } from './ui/icons'
 
 export default function Tutorial({ open, steps = [], onClose, onAction }) {
@@ -8,6 +9,8 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
   const [wasOpen, setWasOpen] = useState(open)
   const cardRef = useRef(null)
   const scrollTimer = useRef(null)
+  const measureRafRef = useRef(0)
+  const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
 
   if (open !== wasOpen) {
     setWasOpen(open)
@@ -35,16 +38,25 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
     }
     const set = () => {
       const next = el.getBoundingClientRect()
-      setRect({ top: next.top, left: next.left, width: next.width, height: next.height })
+      setRect((prev) => (
+        prev
+        && Math.abs(prev.top - next.top) < 0.5
+        && Math.abs(prev.left - next.left) < 0.5
+        && Math.abs(prev.width - next.width) < 0.5
+        && Math.abs(prev.height - next.height) < 0.5
+          ? prev
+          : { top: next.top, left: next.left, width: next.width, height: next.height }
+      ))
     }
     set()
     if (!scroll) return
     const r = el.getBoundingClientRect()
     if (r.top < 80 || r.bottom > window.innerHeight - 80) {
-      el.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
-      scrollTimer.current = window.setTimeout(set, 380)
+      el.scrollIntoView?.({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' })
+      if (reducedMotion) set()
+      else scrollTimer.current = window.setTimeout(set, 380)
     }
-  }, [step])
+  }, [reducedMotion, step])
 
   useLayoutEffect(() => {
     if (!open || !step) return undefined
@@ -70,11 +82,22 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
   useEffect(() => {
     if (!open) return undefined
     const update = () => measure(false)
+    const onScroll = () => {
+      if (measureRafRef.current) return
+      measureRafRef.current = window.requestAnimationFrame(() => {
+        measureRafRef.current = 0
+        measure(false)
+      })
+    }
     window.addEventListener('resize', update)
-    window.addEventListener('scroll', update, true)
+    window.addEventListener('scroll', onScroll, true)
     return () => {
       window.removeEventListener('resize', update)
-      window.removeEventListener('scroll', update, true)
+      window.removeEventListener('scroll', onScroll, true)
+      if (measureRafRef.current) {
+        window.cancelAnimationFrame(measureRafRef.current)
+        measureRafRef.current = 0
+      }
     }
   }, [open, measure])
 
@@ -180,7 +203,7 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
       <div className="fixed inset-0 z-[139]" aria-hidden="true" onClick={(event) => event.preventDefault()} />
       {rect && (
         <div
-          className="fixed z-[140] pointer-events-none rounded-xl border-2 border-silver/90 transition-all duration-200"
+          className="fixed z-[140] pointer-events-none rounded-xl border-2 border-silver/90"
           style={{
             top: Math.max(4, rect.top - pad),
             left: Math.max(4, rect.left - pad),
@@ -219,7 +242,7 @@ export default function Tutorial({ open, steps = [], onClose, onAction }) {
           <button
             type="button"
             onClick={() => onAction?.(step.action.id)}
-            className="mt-3 w-full h-12 rounded-xl bg-gradient-to-r from-[#2AABEE] to-[#229ED9] text-white text-xs font-semibold shadow-[0_8px_24px_rgba(42,171,238,0.3)] hover:brightness-110 active:scale-[0.99] transition-all inline-flex items-center justify-center gap-2"
+            className="mt-3 w-full h-12 rounded-xl bg-gradient-to-r from-[#2AABEE] to-[#229ED9] text-white text-xs font-semibold shadow-[0_8px_24px_rgba(42,171,238,0.3)] hover:brightness-110 active:scale-[0.99] transition-[filter,transform] inline-flex items-center justify-center gap-2"
           >
             {step.action.id === 'telegram' && <TelegramIcon className="w-4 h-4" />}
             {step.action.label}

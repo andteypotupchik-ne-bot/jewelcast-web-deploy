@@ -1013,7 +1013,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
               aria-valuemax={100}
               aria-valuenow={progress.percent}
             >
-              <div className="h-full bg-silver transition-[width] duration-200" style={{ width: `${progress.percent}%` }} />
+              <div className="h-full w-full origin-left bg-silver transition-transform duration-200" style={{ transform: `scaleX(${Math.min(1, Math.max(0, progress.percent / 100))})` }} />
             </div>
             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] text-muted">
               <span>Всего: {formatBytes(progress.loaded)} из {formatBytes(progress.total)}</span>
