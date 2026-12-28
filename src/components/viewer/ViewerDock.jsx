@@ -4,7 +4,7 @@ import { MATERIAL_GROUPS } from '../../materials'
 import { calculateWeight } from '../../utils'
 import {
   RulerIcon, MessageIcon, ScissorsIcon, HomeIcon, ChevronDownIcon, FullscreenIcon, CloseIcon,
-  CubeIcon, TrashIcon,
+  TrashIcon,
 } from '../ui/icons'
 
 const VIEW_MODES = [
@@ -13,27 +13,6 @@ const VIEW_MODES = [
   { id: 'xray', icon: '◐', label: 'xray' },
 ]
 
-const VIEW_PRESETS = [
-  { id: 'iso', label: 'Изометрия' },
-  { id: 'front', label: 'Спереди' },
-  { id: 'side', label: 'Сбоку' },
-  { id: 'top', label: 'Сверху' },
-]
-
-function usePrefersReducedMotion() {
-  const [reduced, setReduced] = useState(() => (
-    typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
-  ))
-  useEffect(() => {
-    const query = window.matchMedia?.('(prefers-reduced-motion: reduce)')
-    if (!query) return undefined
-    const update = () => setReduced(query.matches)
-    update()
-    query.addEventListener?.('change', update)
-    return () => query.removeEventListener?.('change', update)
-  }, [])
-  return reduced
-}
 
 function formatMeasurement(item) {
   const start = item?.start
@@ -85,23 +64,15 @@ export default function ViewerDock({
   const materials = useStore((s) => s.materials)
   const modelStats = useStore((s) => s.modelStats)
   const resetCamera = useStore((s) => s.resetCamera)
-  const cameraView = useStore((s) => s.cameraView)
-  const setCameraView = useStore((s) => s.setCameraView)
-  const autoRotate = useStore((s) => s.autoRotate)
-  const setAutoRotate = useStore((s) => s.setAutoRotate)
   const dfmHeatmap = useStore((s) => s.dfmHeatmap)
   const setDfmHeatmap = useStore((s) => s.setDfmHeatmap)
-  const reducedMotion = usePrefersReducedMotion()
 
   const [materialOpen, setMaterialOpen] = useState(false)
   const [materialQuery, setMaterialQuery] = useState('')
-  const [viewsOpen, setViewsOpen] = useState(false)
   const [measureListOpen, setMeasureListOpen] = useState(false)
   const materialSearchRef = useRef(null)
   const materialTriggerRef = useRef(null)
-  const viewsTriggerRef = useRef(null)
   const measureListTriggerRef = useRef(null)
-  const viewsMenuRef = useRef(null)
   const measureMenuRef = useRef(null)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
   const modelVolume = Number(modelStats?.volume) || 0
@@ -113,12 +84,6 @@ export default function ViewerDock({
       window.requestAnimationFrame(() => materialTriggerRef.current?.focus?.())
     }
   }
-  const closeViewsMenu = (restoreFocus = false) => {
-    setViewsOpen(false)
-    if (restoreFocus) {
-      window.requestAnimationFrame(() => viewsTriggerRef.current?.focus?.())
-    }
-  }
   const closeMeasureList = (restoreFocus = false) => {
     setMeasureListOpen(false)
     if (restoreFocus) {
@@ -127,28 +92,18 @@ export default function ViewerDock({
   }
 
   useEffect(() => {
-    if (!materialOpen && !viewsOpen && !measureListOpen) return undefined
+    if (!materialOpen && !measureListOpen) return undefined
     const onKeyDown = (event) => {
       if (event.key !== 'Escape') return
       event.preventDefault()
       event.stopPropagation()
       if (materialOpen) closeMaterialMenu(true)
-      else if (viewsOpen) closeViewsMenu(true)
       else closeMeasureList(true)
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [materialOpen, viewsOpen, measureListOpen])
-
-  useEffect(() => {
-    if (!viewsOpen) return undefined
-    const frame = window.requestAnimationFrame(() => {
-      const first = viewsMenuRef.current?.querySelector('button:not([disabled])')
-      first?.focus?.({ preventScroll: true })
-    })
-    return () => window.cancelAnimationFrame(frame)
-  }, [viewsOpen])
+  }, [materialOpen, measureListOpen])
 
   useEffect(() => {
     if (!measureListOpen) return undefined
@@ -187,22 +142,10 @@ export default function ViewerDock({
       closeMaterialMenu(false)
       return
     }
-    closeViewsMenu(false)
     closeMeasureList(false)
     materialTriggerRef.current = event?.currentTarget || null
     setMaterialQuery('')
     setMaterialOpen(true)
-  }
-
-  const toggleViewsMenu = (event) => {
-    if (viewsOpen) {
-      closeViewsMenu(false)
-      return
-    }
-    closeMaterialMenu(false)
-    closeMeasureList(false)
-    viewsTriggerRef.current = event?.currentTarget || null
-    setViewsOpen(true)
   }
 
   const toggleMeasureList = (event) => {
@@ -211,7 +154,6 @@ export default function ViewerDock({
       return
     }
     closeMaterialMenu(false)
-    closeViewsMenu(false)
     measureListTriggerRef.current = event?.currentTarget || null
     setMeasureListOpen(true)
   }
@@ -367,87 +309,6 @@ export default function ViewerDock({
             </div>
           ))}
         </div>
-      </div>
-    </>
-  )
-
-  const viewsMenu = viewsOpen && (
-    <>
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-label="Закрыть выбор ракурса"
-        className="fixed inset-0 z-30 cursor-default"
-        onClick={() => closeViewsMenu(true)}
-      />
-      <div
-        ref={viewsMenuRef}
-        role="dialog"
-        aria-label="Ракурсы камеры"
-        className="brand-glass absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-64 max-w-[calc(100vw-24px)] bg-panel border border-border rounded-xl shadow-2xl z-40 p-2 space-y-2"
-      >
-        <div className="px-1 text-[10px] uppercase tracking-wider text-muted">Ракурсы</div>
-        <div className="grid grid-cols-2 gap-1.5">
-          {VIEW_PRESETS.map((preset) => {
-            const active = cameraView === preset.id
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => {
-                  setCameraView(preset.id)
-                  closeViewsMenu(true)
-                }}
-                className={`min-h-11 px-2 rounded-lg border text-xs font-medium transition-colors ${
-                  active
-                    ? 'border-silver bg-silver/15 text-white'
-                    : 'border-border text-muted hover:text-silver hover:border-silver/40'
-                }`}
-              >
-                {preset.label}
-              </button>
-            )
-          })}
-        </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={autoRotate}
-          disabled={reducedMotion}
-          onClick={() => { if (!reducedMotion) setAutoRotate(!autoRotate) }}
-          title={reducedMotion
-            ? 'Автоповорот недоступен: в системе включено уменьшение движения'
-            : 'Плавно вращать модель вокруг оси'}
-          className={`w-full min-h-11 px-3 rounded-lg border text-xs font-medium flex items-center justify-between gap-2 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-            autoRotate
-              ? 'border-silver/60 bg-silver/10 text-white'
-              : 'border-border text-silver hover:border-silver/40'
-          }`}
-        >
-          <span>Автоповорот</span>
-          <span
-            className={`relative w-9 h-5 rounded-full border transition-colors ${autoRotate ? 'bg-silver border-silver' : 'bg-panelLight border-border'}`}
-            aria-hidden="true"
-          >
-            <span
-              className={`absolute left-[3px] top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-white shadow-sm transition-transform ${
-                autoRotate ? 'translate-x-[15px]' : 'translate-x-0'
-              }`}
-            />
-          </span>
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            resetCamera()
-            closeViewsMenu(true)
-          }}
-          className="w-full min-h-11 px-3 rounded-lg border border-border text-xs text-silver hover:border-silver/50 hover:bg-panelLight transition-colors inline-flex items-center justify-center gap-2"
-        >
-          <HomeIcon className="w-4 h-4" />
-          Сбросить камеру
-        </button>
       </div>
     </>
   )
@@ -632,7 +493,6 @@ export default function ViewerDock({
         </button>
       )}
 
-      {viewsMenu}
       {measureListMenu}
       {clippingPanel}
       {hintBar}
@@ -730,19 +590,6 @@ export default function ViewerDock({
         >
           <span className="w-4 h-4 rounded-full border border-white/20 shrink-0" style={{ backgroundColor: activeMaterial?.color }} />
           <span className={mobileLabel}>{activeMaterialShort}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={toggleViewsMenu}
-          className={mobileToolClass(viewsOpen)}
-          title="Ракурсы камеры"
-          aria-label="Ракурсы камеры"
-          aria-haspopup="dialog"
-          aria-expanded={viewsOpen}
-        >
-          <CubeIcon className="w-5 h-5" />
-          <span className={mobileLabel}>Ракурсы</span>
         </button>
 
         <button
@@ -848,18 +695,6 @@ export default function ViewerDock({
             <ChevronDownIcon className="w-3 h-3 text-muted shrink-0" />
           </button>
         </div>
-
-        <button
-          type="button"
-          onClick={toggleViewsMenu}
-          className={toolClass(viewsOpen)}
-          title="Ракурсы камеры"
-          aria-label="Ракурсы камеры"
-          aria-haspopup="dialog"
-          aria-expanded={viewsOpen}
-        >
-          <CubeIcon className="w-4 h-4" />
-        </button>
 
         <button type="button" onClick={resetCamera} className="w-9 h-9 rounded-lg text-muted hover:text-white hover:bg-panelLight flex items-center justify-center" title="Сбросить камеру (R)" aria-label="Сбросить камеру" aria-keyshortcuts="R">
           <HomeIcon className="w-4 h-4" />
