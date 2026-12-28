@@ -724,6 +724,9 @@ function Viewport({
   const clippingAxis = useStore((s) => s.clippingAxis)
   const clippingInverted = useStore((s) => s.clippingInverted)
   const resetCamera = useStore((s) => s.resetCamera)
+  const modelStats = useStore((s) => s.modelStats)
+  const activeMaterialId = useStore((s) => s.activeMaterialId)
+  const materials = useStore((s) => s.materials)
   const dfmHeatmap = useStore((s) => s.dfmHeatmap)
   const modelGeometryState = useSTLGeometry(modelUrl)
   const compareGeometryState = useSTLGeometry(compareModelUrl)
@@ -1165,6 +1168,8 @@ function ModelViewer({
   dfmThickness = null,
 }) {
   const invalidate = useThree((s) => s.invalidate)
+  const activeMaterialId = useStore((s) => s.activeMaterialId)
+  const materials = useStore((s) => s.materials)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
   const color = activeMaterial?.color || '#C0C5CE'
 
