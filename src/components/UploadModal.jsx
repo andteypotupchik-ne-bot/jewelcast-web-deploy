@@ -22,7 +22,7 @@ import {
 } from '../thumbnail'
 import { linkPasswordError, generateLinkPassword } from '../linkPassword'
 import { DFM_THIN_WALL_MM, summarizeDfm } from '../dfm'
-import { calculateStoneCarats, extractGltfComponents, guessComponentRole, isGltfFile, isStlOrGltfFile, mergeStlFilesToOne } from '../components3d'
+import { calculateStoneCarats, extractModelComponents, guessComponentRole, isConvertibleModelFile, isStlModelFile, isSupportedModelFile, mergeStlFilesToOne, MODEL_ACCEPT, MODEL_FORMATS_LABEL, UNSUPPORTED_MODEL_MESSAGE } from '../components3d'
 import { UploadIcon, PlusIcon, TrashIcon, ChevronDownIcon, ShieldIcon } from './ui/icons'
 
 const SECURITY_PRESETS = [
@@ -60,7 +60,7 @@ const EXPIRY_OPTIONS = [
 ]
 
 function isStlFile(file) {
-  return typeof file?.name === 'string' && file.name.toLowerCase().endsWith('.stl')
+  return isStlModelFile(file)
 }
 
 function fileIdentity(file) {
@@ -440,7 +440,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     if (pickLockRef.current || partsLockRef.current || uploadLockRef.current) return
     const all = Array.from(files || [])
     if (!all.length) return
-    const gltfFile = all.find(isGltfFile)
+    const gltfFile = all.find(isConvertibleModelFile)
     if (gltfFile) {
       const seq = ++pickSeqRef.current
       pickLockRef.current = true
@@ -450,13 +450,13 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
       setError('')
       setNotice('')
       setBusy(true)
-      setPhase('Разбираем GLB/GLTF на компоненты…')
+      setPhase('Читаем ' + gltfFile.name.split('.').pop().toUpperCase() + ' и разбираем на компоненты…')
       try {
-        const extracted = await extractGltfComponents(gltfFile)
+        const extracted = await extractModelComponents(gltfFile)
         if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
         const data = await prepareModelUpload(extracted.assemblyFile, { withThumbnail: true, signal })
         if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
-        setPrepared({ ...data, name: gltfFile.name.replace(/\.(glb|gltf)$/i, '').replace(/[_-]+/g, ' ').trim() || data.name })
+        setPrepared({ ...data, name: gltfFile.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || data.name })
         const added = []
         for (const comp of extracted.components.slice(0, MAX_MODEL_PARTS)) {
           if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
@@ -475,7 +475,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
         }
       } catch (err) {
         if (aliveRef.current && openRef.current && seq === pickSeqRef.current && !isAbortError(err)) {
-          setError(err?.message || 'Не удалось разобрать GLB/GLTF')
+          setError(err?.message || 'Не удалось разобрать файл')
         }
       } finally {
         if (abortRef.current === controller) abortRef.current = null
@@ -490,9 +490,9 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
       return
     }
     const stl = all.filter(isStlFile)
-    const rejected = all.filter((file) => !isStlOrGltfFile(file))
+    const rejected = all.filter((file) => !isSupportedModelFile(file))
     if (!stl.length) {
-      setError('Поддерживаются файлы STL, GLB и GLTF')
+      setError(UNSUPPORTED_MODEL_MESSAGE)
       return
     }
     const [assemblyFile, ...restFiles] = stl
@@ -511,7 +511,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
       if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
       setPrepared(data)
       let nextError = rejected.length
-        ? `Пропущены не-STL файлы: ${rejected.map((file) => file?.name || 'файл').join(', ')}`
+        ? `Пропущены неподдерживаемые файлы: ${rejected.map((file) => file?.name || 'файл').join(', ')}`
         : ''
       if (restFiles.length) {
         setPhase(`Читаем детали (${restFiles.length})…`)
@@ -581,10 +581,10 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     if (partsLockRef.current || pickLockRef.current || uploadLockRef.current) return
     const all = Array.from(files || [])
     if (!all.length) return
-    const list = all.filter(isStlFile)
-    const rejected = all.filter((file) => !isStlFile(file))
+    const list = all.filter(isSupportedModelFile)
+    const rejected = all.filter((file) => !isSupportedModelFile(file))
     if (!list.length) {
-      setError('Поддерживаются только STL-файлы')
+      setError(UNSUPPORTED_MODEL_MESSAGE)
       return
     }
     if (parts.length + list.length > MAX_MODEL_PARTS) {
@@ -607,11 +607,27 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     setNotice('')
     setError('')
     const added = []
-    const failed = rejected.map((file) => `${file?.name || 'файл'}: поддерживаются только STL-файлы`)
+    const failed = rejected.map((file) => `${file?.name || 'файл'}: ${UNSUPPORTED_MODEL_MESSAGE.toLowerCase()}`)
     try {
       for (const file of list) {
         if (!aliveRef.current || !openRef.current || seq !== partsSeqRef.current) return
         try {
+          if (isConvertibleModelFile(file)) {
+            const extracted = await extractModelComponents(file)
+            for (const comp of extracted.components) {
+              if (added.length >= MAX_MODEL_PARTS) break
+              const compData = await prepareModelUpload(comp.file, { withThumbnail: false, signal })
+              added.push({
+                name: comp.name || compData.name,
+                role: comp.role || guessComponentRole(comp.name || compData.fileName),
+                fileName: compData.fileName,
+                file: compData.file,
+                stats: compData.stats,
+                meshCheck: compData.meshCheck,
+              })
+            }
+            continue
+          }
           const data = await prepareModelUpload(file, { withThumbnail: false, signal })
           added.push({
             name: data.name,
@@ -988,7 +1004,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
       open={open}
       onClose={busy || partsBusy ? undefined : onClose}
       title="Новая модель"
-      subtitle="Сборка и детали в STL: файл до 150 МБ, суммарно до 200 МБ"
+      subtitle={MODEL_FORMATS_LABEL + ": файл до 150 МБ, суммарно до 200 МБ"}
       width="max-w-2xl"
       busy={busy || partsBusy}
       footer={
@@ -1107,7 +1123,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
           <div
             role="button"
             tabIndex={0}
-            aria-label="Выбрать STL или GLB/GLTF сборки"
+            aria-label="Выбрать файл сборки"
             aria-busy={busy}
             onDragOver={(event) => { event.preventDefault(); if (!busy) setDragging(true) }}
             onDragLeave={(event) => {
@@ -1135,16 +1151,16 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
             </div>
             <div className="text-center px-3">
               <div className="text-sm font-semibold text-text">
-                {busy ? phase : 'Перетащите STL сборки или нажмите'}
+                {busy ? phase : 'Перетащите файл сборки или нажмите'}
               </div>
               <div className="text-xs text-muted mt-1">
-                Можно выбрать несколько файлов: первый станет сборкой, остальные — деталями
+                {MODEL_FORMATS_LABEL}. Несколько STL: первый станет сборкой, остальные — деталями
               </div>
             </div>
             <input
               ref={mainInputRef}
               type="file"
-              accept=".stl,.glb,.gltf"
+              accept={MODEL_ACCEPT}
               multiple
               className="hidden"
               onChange={(event) => {
@@ -1472,12 +1488,12 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
                 className="h-11 desktop:h-8 px-3 rounded-lg border border-border text-xs desktop:text-[11px] text-silver hover:border-silver/50 transition inline-flex items-center gap-1.5 disabled:opacity-40 shrink-0"
               >
                 {partsBusy ? <Spinner className="w-3.5 h-3.5" /> : <PlusIcon className="w-3.5 h-3.5" />}
-                Добавить STL
+                Добавить деталь
               </button>
               <input
                 ref={partsInputRef}
                 type="file"
-                accept=".stl"
+                accept={MODEL_ACCEPT}
                 multiple
                 disabled={partsBusy || busy}
                 className="hidden"

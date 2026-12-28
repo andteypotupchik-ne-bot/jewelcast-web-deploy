@@ -75,8 +75,14 @@ export function describeError(error, fallback = DEFAULT_ERROR_MESSAGE) {
   const localized = rawMessages.find((value) => HAS_CYRILLIC.test(value))
   if (localized) return scrubSensitiveText(truncate(localized, 300))
 
+  if (isChunkLoadError(error)) {
+    return CHUNK_LOAD_MESSAGE
+  }
+
   if (status === 0) {
-    if (rawMessages.length > 0) {
+    // «Нет соединения» — только для настоящих сетевых сбоев fetch; ошибки рендера
+    // и загрузки модулей без HTTP-статуса не должны маскироваться под проблему сети.
+    if (rawMessages.some((value) => NETWORK_ERROR_RE.test(value))) {
       return 'Нет соединения. Проверьте подключение к интернету и попробуйте ещё раз.'
     }
     return safeFallback
@@ -86,6 +92,10 @@ export function describeError(error, fallback = DEFAULT_ERROR_MESSAGE) {
   }
   return statusMessage(status) || safeFallback
 }
+
+export const CHUNK_LOAD_MESSAGE = 'Вышла новая версия сайта, и часть файлов не загрузилась. Обновите страницу.'
+
+const NETWORK_ERROR_RE = /failed to fetch|networkerror|network request failed|load failed|network error|err_internet|err_network|err_connection|fetch failed/i
 
 // Короткий идентификатор для обращения в поддержку: requestId сервера или HTTP-статус.
 export function errorReference(error) {

@@ -8,6 +8,23 @@ import {
   reportClientError,
 } from '../lib/errors'
 
+const CHUNK_RELOAD_KEY = 'jc-chunk-reload-at'
+
+// Устаревший чанк после выкладки новой версии: один раз перезагружаем страницу,
+// повторная ошибка в течение минуты уже показывает экран ошибки (без бесконечного цикла).
+export function reloadOnceOnChunkError(error) {
+  if (!isChunkLoadError(error) || typeof window === 'undefined') return false
+  try {
+    const last = Number(window.sessionStorage.getItem(CHUNK_RELOAD_KEY) || 0)
+    if (Date.now() - last < 60000) return false
+    window.sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()))
+  } catch {
+    return false
+  }
+  window.location.reload()
+  return true
+}
+
 // Глобальный/маршрутный error boundary. Фолбэк автономен (не зависит от роутера,
 // авторизации и UI-кита), показывает понятное сообщение, код ошибки, кнопки
 // «Попробовать снова» / «На главную» и копирование очищенных деталей.
@@ -36,6 +53,7 @@ export default class ErrorBoundary extends Component {
 
   componentDidCatch(error, info) {
     this.componentStack = info?.componentStack || ''
+    reloadOnceOnChunkError(error)
     reportClientError(error, {
       source: this.props.scope ? `error-boundary:${this.props.scope}` : 'error-boundary',
       reference: this.state.reference || undefined,

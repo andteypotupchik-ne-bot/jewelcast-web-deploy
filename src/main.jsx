@@ -3,8 +3,15 @@ import ReactDOM from 'react-dom/client'
 import App from './App'
 import './index.css'
 import { installGlobalErrorReporting } from './lib/errors'
+import { reloadOnceOnChunkError } from './components/ErrorBoundary'
 
 installGlobalErrorReporting()
+
+// Vite сообщает о неудачной загрузке ленивого чанка этим событием.
+window.addEventListener('vite:preloadError', (event) => {
+  const error = event?.payload || new Error('Failed to fetch dynamically imported module')
+  if (reloadOnceOnChunkError(error)) event.preventDefault()
+})
 
 // Service worker только в production-сборке и только при поддержке браузером.
 // Событие jc:sw-update показывает баннер «Доступна новая версия» в App,

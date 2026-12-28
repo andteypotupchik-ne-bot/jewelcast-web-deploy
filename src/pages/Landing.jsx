@@ -1171,7 +1171,7 @@ export default function Landing() {
             )}
 
             <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 mt-5 text-[11px] text-muted">
-              <span>STL · вес по металлу · техкарта · усадка</span>
+              <span>STL, OBJ, 3MF, GLB и другие форматы · вес по металлу · техкарта · усадка</span>
               <span aria-hidden="true">·</span>
               <span>пароль и срок ссылки</span>
               <span aria-hidden="true">·</span>

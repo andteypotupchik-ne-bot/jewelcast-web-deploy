@@ -8538,7 +8538,18 @@ app.use('/api', (req, res) => {
 })
 
 if (fs.existsSync(DIST)) {
-  app.use(express.static(DIST, { index: false }))
+  app.use(express.static(DIST, {
+    index: false,
+    setHeaders(res, filePath) {
+      const normalized = String(filePath).replace(/\\/g, '/')
+      if (normalized.includes('/assets/')) {
+        // Хешированные файлы Vite неизменяемы
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
+      } else if (/\/(index\.html|sw\.js)$/i.test(normalized)) {
+        res.setHeader('Cache-Control', 'no-cache')
+      }
+    },
+  }))
   app.use((req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next()
     if (req.path.startsWith('/api')) return next()

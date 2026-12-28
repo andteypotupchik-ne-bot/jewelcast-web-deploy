@@ -8,6 +8,14 @@ import {
   prepareModelUpload,
   uploadFileWithProgress,
 } from '../../upload'
+import {
+  extractModelComponents,
+  isConvertibleModelFile,
+  isSupportedModelFile,
+  MODEL_ACCEPT,
+  MODEL_FORMATS_LABEL,
+  UNSUPPORTED_MODEL_MESSAGE,
+} from '../../components3d'
 import Modal from '../ui/Modal'
 import { Spinner } from '../ui/Bits'
 import { PlusIcon, TrashIcon, EyeIcon, UploadIcon, ClockIcon } from '../ui/icons'
@@ -335,9 +343,9 @@ export function VersionUploadModal({
     setParseError('')
     setParsed(null)
     setProgress(0)
-    if (!/\.stl$/i.test(nextFile.name || '')) {
+    if (!isSupportedModelFile(nextFile)) {
       setFile(null)
-      setParseError('Поддерживаются только STL-файлы')
+      setParseError(UNSUPPORTED_MODEL_MESSAGE)
       return
     }
     if (!nextFile.size) {
@@ -353,12 +361,20 @@ export function VersionUploadModal({
     setFile(nextFile)
     setParsing(true)
     try {
-      const result = await prepareModelUpload(nextFile, { withThumbnail: true, signal: controller.signal })
+      let sourceFile = nextFile
+      if (isConvertibleModelFile(nextFile)) {
+        // Другие форматы переводим в STL в браузере: сервер хранит версии как STL
+        const extracted = await extractModelComponents(nextFile)
+        sourceFile = extracted.fullFile
+      }
       if (controller.signal.aborted) return
-      setParsed(result)
+      const result = await prepareModelUpload(sourceFile, { withThumbnail: true, signal: controller.signal })
+      if (controller.signal.aborted) return
+      setFile(sourceFile)
+      setParsed({ ...result, fileName: nextFile.name })
     } catch (err) {
       if (err?.name === 'AbortError' || controller.signal.aborted) return
-      setParseError(err?.message || 'Не удалось разобрать STL')
+      setParseError(err?.message || 'Не удалось разобрать файл')
     } finally {
       if (!controller.signal.aborted) setParsing(false)
     }
@@ -478,7 +494,7 @@ export function VersionUploadModal({
       open={open}
       onClose={busy ? undefined : close}
       title="Новая версия"
-      subtitle={model?.name ? `Модель «${model.name}»` : 'Загрузка STL и сохранение текущей версии в историю'}
+      subtitle={model?.name ? `Модель «${model.name}»` : 'Загрузка новой версии и сохранение текущей в историю'}
       busy={busy}
       footer={
         <div className="flex gap-2">
@@ -507,7 +523,7 @@ export function VersionUploadModal({
             ref={inputRef}
             id="jc-version-stl-input"
             type="file"
-            accept=".stl,model/stl"
+            accept={MODEL_ACCEPT}
             className="sr-only"
             disabled={busy || parsing}
             onChange={(event) => {
@@ -523,7 +539,7 @@ export function VersionUploadModal({
             }`}
           >
             <UploadIcon className="w-4 h-4" />
-            {file ? 'Выбрать другой STL' : 'Выбрать STL-файл'}
+            {file ? 'Выбрать другой файл' : 'Выбрать файл модели'}
           </label>
           {file && (
             <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-muted">
@@ -629,7 +645,7 @@ export function VersionUploadModal({
 
         <div className="text-[11px] text-muted leading-relaxed">
           Текущая версия сохранится в истории, а загруженная станет текущей: её увидят клиенты по ссылке.
-          Файл — STL до 150 МБ, до 20 версий на модель. История и сравнение «Было / Стало» работают внутри той же ссылки.
+          Файл — {MODEL_FORMATS_LABEL}, до 150 МБ, до 20 версий на модель. История и сравнение «Было / Стало» работают внутри той же ссылки.
         </div>
       </div>
     </Modal>

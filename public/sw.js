@@ -87,7 +87,9 @@ function isCacheableStatic(pathname, request) {
 async function handleNavigate(request, url) {
   const cache = await caches.open(STATIC_CACHE)
   try {
-    const response = await fetch(request)
+    // no-store: не берём index.html из HTTP-кеша браузера, иначе после выкладки
+    // можно получить старую оболочку со ссылками на удалённые чанки.
+    const response = await fetch(request, { cache: 'no-store' })
     const isShellPath = url.pathname === '/' || url.pathname === '/index.html'
     // Обновляем офлайн-копию оболочки только для корневого документа приложения.
     if (isShellPath && response && response.ok && response.type === 'basic') {
