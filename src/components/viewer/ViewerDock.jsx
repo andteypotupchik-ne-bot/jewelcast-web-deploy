@@ -89,6 +89,8 @@ export default function ViewerDock({
   const setCameraView = useStore((s) => s.setCameraView)
   const autoRotate = useStore((s) => s.autoRotate)
   const setAutoRotate = useStore((s) => s.setAutoRotate)
+  const dfmHeatmap = useStore((s) => s.dfmHeatmap)
+  const setDfmHeatmap = useStore((s) => s.setDfmHeatmap)
   const reducedMotion = usePrefersReducedMotion()
 
   const [materialOpen, setMaterialOpen] = useState(false)
@@ -259,6 +261,12 @@ export default function ViewerDock({
   const cycleViewMode = () => {
     const index = VIEW_MODES.findIndex((m) => m.id === viewMode)
     setViewMode(VIEW_MODES[(index + 1) % VIEW_MODES.length].id)
+  }
+
+  const toggleDfmHeatmap = () => {
+    const next = !dfmHeatmap
+    setDfmHeatmap(next)
+    if (next && viewMode !== 'solid') setViewMode('solid')
   }
 
   const rangeMin = Number.isFinite(Number(clipRange?.min)) ? Number(clipRange.min) : -30
@@ -697,6 +705,22 @@ export default function ViewerDock({
 
         <button
           type="button"
+          onClick={toggleDfmHeatmap}
+          className={mobileToolClass(dfmHeatmap)}
+          title="Тепловая карта толщины стенок"
+          aria-label="Тепловая карта толщины стенок"
+          aria-pressed={dfmHeatmap}
+        >
+          <span
+            className="w-5 h-5 rounded-full border border-white/20"
+            style={{ background: 'conic-gradient(#ef4444, #facc15, #22c55e, #3b82f6, #ef4444)' }}
+            aria-hidden="true"
+          />
+          <span className={mobileLabel}>Стенки</span>
+        </button>
+
+        <button
+          type="button"
           onClick={toggleMaterialMenu}
           className={mobileToolClass(materialOpen)}
           title={`Материал: ${activeMaterial?.name || 'Металл'}`}
@@ -793,6 +817,21 @@ export default function ViewerDock({
             </button>
           ))}
         </div>
+
+        <button
+          type="button"
+          onClick={toggleDfmHeatmap}
+          className={toolClass(dfmHeatmap)}
+          title="Тепловая карта толщины стенок (DFM)"
+          aria-label="Тепловая карта толщины стенок"
+          aria-pressed={dfmHeatmap}
+        >
+          <span
+            className="w-4 h-4 rounded-full border border-white/15"
+            style={{ background: 'linear-gradient(135deg, #ef4444, #facc15, #22c55e, #3b82f6)' }}
+            aria-hidden="true"
+          />
+        </button>
 
         <div className="relative flex-1 min-w-0 flex justify-end">
           <button

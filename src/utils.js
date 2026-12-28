@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { analyzeMeshData } from './dfm.js'
 
 function disposeGeometry(geometry) {
   try {
@@ -103,48 +104,8 @@ export function analyzeGeometry(geometry) {
 export function checkMesh(geometry) {
   return withNonIndexed(geometry, (geom) => {
     const position = geom?.attributes?.position
-    if (!position || position.count < 3) {
-      return { isWatertight: false, openEdges: 0, totalEdges: 0 }
-    }
-    const array = position.array
-    const edgeMap = new Map()
-
-    const addEdge = (ax, ay, az, bx, by, bz) => {
-      const r = 1000
-      const a = `${Math.round(ax * r)},${Math.round(ay * r)},${Math.round(az * r)}`
-      const b = `${Math.round(bx * r)},${Math.round(by * r)},${Math.round(bz * r)}`
-      const forward = a < b
-      const key = forward ? `${a}|${b}` : `${b}|${a}`
-      const entry = edgeMap.get(key)
-      if (entry) {
-        entry.count += 1
-        entry.dir += forward ? 1 : -1
-      } else {
-        edgeMap.set(key, { count: 1, dir: forward ? 1 : -1 })
-      }
-    }
-
-    for (let i = 0; i + 8 < array.length; i += 9) {
-      const ax = array[i], ay = array[i + 1], az = array[i + 2]
-      const bx = array[i + 3], by = array[i + 4], bz = array[i + 5]
-      const cx = array[i + 6], cy = array[i + 7], cz = array[i + 8]
-      addEdge(ax, ay, az, bx, by, bz)
-      addEdge(bx, by, bz, cx, cy, cz)
-      addEdge(cx, cy, cz, ax, ay, az)
-    }
-
-    let openEdges = 0
-    for (const { count, dir } of edgeMap.values()) {
-      // Замкнутая ориентированная поверхность: каждое ребро ровно у двух
-      // треугольников и обходится ими в противоположных направлениях.
-      if (count !== 2 || dir !== 0) openEdges++
-    }
-
-    return {
-      isWatertight: edgeMap.size > 0 && openEdges === 0,
-      openEdges,
-      totalEdges: edgeMap.size,
-    }
+    if (!position || position.count < 3) return analyzeMeshData(null)
+    return analyzeMeshData(position.array)
   })
 }
 

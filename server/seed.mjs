@@ -25,7 +25,15 @@ const DEMO_STATS = {
   bbox: { x: 59.65543746948242, y: 9, z: 88.28696823120117 },
   polygons: 1490,
 }
-const DEMO_MESH = { isWatertight: true, openEdges: 0, totalEdges: 2234 }
+const DEMO_MESH = {
+  isWatertight: false,
+  openEdges: 1,
+  totalEdges: 2234,
+  minWallThickness: 1.31,
+  thinAreaPercent: 0,
+  selfIntersections: 0,
+  invertedNormals: false,
+}
 
 function demoPasswordFields() {
   const salt = crypto.randomBytes(16).toString('hex')
@@ -277,7 +285,12 @@ export async function seedDemo() {
     model.storedName = storedName
     model.size = buffer.length
     if (!model.stats) model.stats = structuredClone(DEMO_STATS)
-    if (!model.meshCheck) model.meshCheck = { ...DEMO_MESH }
+    if (!model.meshCheck) {
+      model.meshCheck = { ...DEMO_MESH }
+    } else if (model.meshCheck.minWallThickness === undefined) {
+      // Демо-модель всегда одна и та же: досчитываем DFM-поля для старых БД.
+      model.meshCheck = { ...DEMO_MESH }
+    }
     model.smoothing = true
     model.parts = []
     model.stones = null

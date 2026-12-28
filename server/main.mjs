@@ -2708,11 +2708,27 @@ function sanitizeStats(stats) {
 
 function sanitizeMeshCheck(raw) {
   const m = raw && typeof raw === 'object' ? raw : {}
-  return {
+  const result = {
     isWatertight: m.isWatertight === true,
     openEdges: boundedNumber(m.openEdges, { min: 0, max: 10_000_000, integer: true }),
     totalEdges: boundedNumber(m.totalEdges, { min: 0, max: 10_000_000, integer: true }),
   }
+  // DFM-поля появились позже: у старых моделей их нет, и нельзя выдавать
+  // отсутствие расчёта за «0 самопересечений / нормали в порядке».
+  const hasDfm = m.minWallThickness !== undefined
+    || m.thinAreaPercent !== undefined
+    || m.selfIntersections !== undefined
+    || m.invertedNormals !== undefined
+  if (hasDfm) {
+    const thickness = typeof m.minWallThickness === 'number' && Number.isFinite(m.minWallThickness) && m.minWallThickness > 0
+      ? Math.min(10_000, Math.max(0.001, Math.round(m.minWallThickness * 100) / 100))
+      : null
+    result.minWallThickness = thickness
+    result.thinAreaPercent = Math.round(boundedNumber(m.thinAreaPercent, { min: 0, max: 100 }) * 10) / 10
+    result.selfIntersections = boundedNumber(m.selfIntersections, { min: 0, max: 10_000, integer: true })
+    result.invertedNormals = m.invertedNormals === true
+  }
+  return result
 }
 
 function hashToken(value) {

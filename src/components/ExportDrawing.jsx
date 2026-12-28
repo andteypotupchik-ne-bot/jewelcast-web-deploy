@@ -3,6 +3,7 @@ import { useThree } from '@react-three/fiber'
 import { useStore } from '../store'
 import * as THREE from 'three'
 import { calculateWeight, shrinkFactor, scaledStats, downloadBlob } from '../utils'
+import { DFM_THIN_WALL_MM, summarizeDfm } from '../dfm'
 
 const SHEET_W = 3508
 const SHEET_H = 2480
@@ -543,12 +544,36 @@ function drawPassportCell(ctx, cell, data, theme) {
   const meshKnown = Boolean(meshCheck && typeof meshCheck.isWatertight === 'boolean')
   const meshOk = Boolean(meshCheck?.isWatertight)
   const meshText = meshKnown ? (meshOk ? 'герметична' : `${Number(meshCheck.openEdges) || 0} дыр`) : '—'
+  const dfm = summarizeDfm(meshCheck)
+  const defectParts = []
+  if (dfm.known) {
+    if (dfm.selfIntersections > 0) defectParts.push(`перес.: ${dfm.selfIntersections}`)
+    if (dfm.invertedNormals) defectParts.push('нормали')
+  }
+  const dfmRows = dfm.known ? [
+    {
+      label: 'МИН. СТЕНКА',
+      value: dfm.minWallThickness != null ? `${dfm.minWallThickness.toFixed(2)} мм` : '—',
+      color: dfm.hasThinWall ? theme.meshBad : theme.ink,
+    },
+    {
+      label: `ТОНЬШЕ ${String(DFM_THIN_WALL_MM).replace('.', ',')} ММ`,
+      value: `${dfm.thinAreaPercent.toFixed(1)} %`,
+      color: dfm.hasThinArea ? theme.meshBad : theme.ink,
+    },
+    {
+      label: 'ДЕФЕКТЫ',
+      value: defectParts.length ? defectParts.join(' · ') : 'нет',
+      color: defectParts.length ? theme.meshBad : theme.meshOk,
+    },
+  ] : []
   const rows = [
     { label: 'МАТЕРИАЛ', value: material?.name || '—', dot: material?.color || null },
     { label: 'ПЛОТНОСТЬ', value: `${material?.density ?? '—'} г/см³` },
     { label: 'УСАДКА', value: material?.shrinkage != null ? `≈ ${Number(material.shrinkage).toFixed(1)} %` : '—' },
     { label: 'ПОЛИГОНЫ', value: Number(stats.polygons || 0).toLocaleString('ru-RU') },
     { label: 'СЕТКА', value: meshText, color: meshKnown ? (meshOk ? theme.meshOk : theme.meshBad) : theme.ink },
+    ...dfmRows,
     { label: 'ДЕТАЛЕЙ', value: String(Number.isFinite(Number(partsCount)) ? Number(partsCount) : 0) },
     { label: 'ФАЙЛ', value: fileName || '—' },
     { label: 'ДИЗАЙНЕР', value: ownerName || '—' },

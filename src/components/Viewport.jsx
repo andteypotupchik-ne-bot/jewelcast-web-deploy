@@ -7,6 +7,7 @@ import * as THREE from 'three'
 import { applyAutoSmoothNormals } from '../smoothing'
 import { useStore } from '../store'
 import { analyzeGeometry, calculateWeight } from '../utils'
+import { analyzeMeshData, thicknessHeatColor } from '../dfm'
 import ExportDrawing from './ExportDrawing'
 import ViewportBoundary from './ViewportBoundary'
 
@@ -523,6 +524,179 @@ function WebGLContextHandler({ onLost, onRestored }) {
   return null
 }
 
+// Результат расчёта толщины стенок кэшируется по uuid геометрии: переключение
+// тепловой карты туда-обратно не запускает пересчёт заново.
+const dfmHeatmapCache = new Map()
+const DFM_HEATMAP_CACHE_LIMIT = 4
+
+function cacheDfmHeatmap(key, thickness) {
+  if (!key) return thickness
+  dfmHeatmapCache.delete(key)
+  dfmHeatmapCache.set(key, thickness)
+  while (dfmHeatmapCache.size > DFM_HEATMAP_CACHE_LIMIT) {
+    const oldest = dfmHeatmapCache.keys().next().value
+    dfmHeatmapCache.delete(oldest)
+  }
+  return thickness
+}
+
+function useDfmHeatmap(enabled, geometry) {
+  const key = enabled && geometry ? geometry.uuid : null
+  const [state, setState] = useState(() => {
+    if (!key) return { key: null, status: 'idle', thickness: null, minWallThickness: null, thinAreaPercent: 0, error: '' }
+    const cached = dfmHeatmapCache.get(key)
+    if (cached) return { key, status: 'ready', thickness: cached, minWallThickness: cached.minWallThickness, thinAreaPercent: cached.thinAreaPercent, error: '' }
+    return { key, status: 'loading', thickness: null, minWallThickness: null, thinAreaPercent: 0, error: '' }
+  })
+
+  useEffect(() => {
+    if (!key || !geometry?.attributes?.position) {
+      setState({ key: null, status: 'idle', thickness: null, minWallThickness: null, thinAreaPercent: 0, error: '' })
+      return undefined
+    }
+    const cached = dfmHeatmapCache.get(key)
+    if (cached) {
+      setState({
+        key,
+        status: 'ready',
+        thickness: cached,
+        minWallThickness: cached.minWallThickness,
+        thinAreaPercent: cached.thinAreaPercent,
+        error: '',
+      })
+      return undefined
+    }
+    setState({ key, status: 'loading', thickness: null, minWallThickness: null, thinAreaPercent: 0, error: '' })
+    const source = geometry.attributes.position.array
+    let cancelled = false
+    let worker = null
+    const finish = (next) => {
+      if (cancelled) return
+      if (next.thickness) {
+        next.thickness.minWallThickness = next.minWallThickness
+        next.thickness.thinAreaPercent = next.thinAreaPercent
+        cacheDfmHeatmap(key, next.thickness)
+      }
+      setState({ key, ...next })
+    }
+    const fallback = () => {
+      try {
+        const result = analyzeMeshData(source, {
+          selfIntersections: false,
+          wallThickness: true,
+          includeThicknessField: true,
+        })
+        finish({
+          status: 'ready',
+          thickness: result.thicknessField,
+          minWallThickness: result.minWallThickness,
+          thinAreaPercent: result.thinAreaPercent,
+          error: '',
+        })
+      } catch (error) {
+        finish({
+          status: 'error',
+          thickness: null,
+          minWallThickness: null,
+          thinAreaPercent: 0,
+          error: error?.message || 'Не удалось рассчитать толщину стенок',
+        })
+      }
+    }
+    try {
+      worker = new Worker(new URL('../workers/dfmWorker.js', import.meta.url), { type: 'module' })
+    } catch {
+      fallback()
+      return undefined
+    }
+    worker.onmessage = (event) => {
+      const data = event.data || {}
+      worker?.terminate()
+      worker = null
+      if (cancelled) return
+      if (!data.ok || !data.thickness) {
+        fallback()
+        return
+      }
+      finish({
+        status: 'ready',
+        thickness: new Float32Array(data.thickness),
+        minWallThickness: Number.isFinite(Number(data.minWallThickness)) ? Number(data.minWallThickness) : null,
+        thinAreaPercent: Number(data.thinAreaPercent) || 0,
+        error: '',
+      })
+    }
+    worker.onerror = () => {
+      worker?.terminate()
+      worker = null
+      if (!cancelled) fallback()
+    }
+    try {
+      const copy = new Float32Array(source)
+      worker.postMessage({ buffer: copy.buffer }, [copy.buffer])
+    } catch {
+      worker?.terminate()
+      worker = null
+      fallback()
+    }
+    return () => {
+      cancelled = true
+      worker?.terminate()
+    }
+  }, [key, geometry])
+
+  if (state.key === key) return state
+  return { key, status: key ? 'loading' : 'idle', thickness: null, minWallThickness: null, thinAreaPercent: 0, error: '' }
+}
+
+function DfmLegend({ state }) {
+  if (state.status === 'loading') {
+    return (
+      <div className="brand-glass flex items-center gap-2 rounded-xl border border-border bg-panel/95 px-3 py-2 text-[11px] text-silver shadow-xl" role="status">
+        <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-silver/30 border-t-silver animate-spin" aria-hidden="true" />
+        Считаем толщину стенок…
+      </div>
+    )
+  }
+  if (state.status === 'error') {
+    return (
+      <div className="brand-glass max-w-[220px] rounded-xl border border-danger/40 bg-panel/95 px-3 py-2 text-[11px] text-danger shadow-xl" role="alert">
+        {state.error || 'Не удалось рассчитать толщину стенок'}
+      </div>
+    )
+  }
+  if (state.status !== 'ready') return null
+  const min = Number.isFinite(Number(state.minWallThickness)) ? Number(state.minWallThickness) : null
+  const thin = Number(state.thinAreaPercent) || 0
+  return (
+    <div
+      className="brand-glass rounded-xl border border-border bg-panel/95 px-2.5 py-2 shadow-xl"
+      role="group"
+      aria-label={`Тепловая карта толщины стенок. Минимальная толщина: ${min != null ? `${min.toFixed(2)} мм` : 'нет данных'}. Тонкие стенки менее 0,5 мм: ${thin.toFixed(1)}% площади.`}
+    >
+      <div className="text-[10px] uppercase tracking-wider text-muted">Толщина стенок</div>
+      <div
+        className="mt-1 h-2 w-36 rounded-full"
+        style={{ background: 'linear-gradient(90deg, #ef4444 0%, #ff7800 27%, #facc15 40%, #22c55e 67%, #3b82f6 100%)' }}
+        aria-hidden="true"
+      />
+      <div className="mt-0.5 flex w-36 justify-between text-[9px] text-muted tabular-nums" aria-hidden="true">
+        <span>0</span>
+        <span>0,4</span>
+        <span>0,6</span>
+        <span>1,5 мм</span>
+      </div>
+      <div className="mt-1 text-[10px] text-silver leading-snug">
+        Мин: <span className="font-semibold tabular-nums">{min != null ? `${min.toFixed(2)} мм` : '—'}</span>
+        <span className="text-muted"> · </span>
+        <span className={thin > 0 ? 'text-amber-200' : 'text-muted'}>
+          {'<'}0,5 мм: {thin.toFixed(1)}%
+        </span>
+      </div>
+    </div>
+  )
+}
+
 function Viewport({
   annotations = [],
   onAnnotationClick = null,
@@ -545,10 +719,12 @@ function Viewport({
   const clippingInverted = useStore((s) => s.clippingInverted)
   const resetCamera = useStore((s) => s.resetCamera)
   const modelStats = useStore((s) => s.modelStats)
+  const dfmHeatmap = useStore((s) => s.dfmHeatmap)
   const modelGeometryState = useSTLGeometry(modelUrl)
   const stonesGeometryState = useSTLGeometry(stonesUrl)
   const modelGeometry = modelGeometryState.geometry
   const stonesGeometry = stonesGeometryState.geometry
+  const dfmState = useDfmHeatmap(dfmHeatmap && Boolean(modelUrl), modelGeometry)
   const coarse = useCoarsePointer()
   const polygonCount = Number(modelStats?.polygons) || 0
   const heavyModel = polygonCount > 60_000 || (Boolean(stonesUrl) && polygonCount > 30_000)
@@ -587,6 +763,14 @@ function Viewport({
         F — полноэкранный режим.
       </p>
       {modelStats && <WeightBadge />}
+      {modelUrl && dfmHeatmap && viewMode === 'solid' && (
+        <div
+          className="pointer-events-none absolute left-2 z-10 max-w-[calc(100%-16px)]"
+          style={{ bottom: 'calc(92px + env(safe-area-inset-bottom, 0px))' }}
+        >
+          <DfmLegend state={dfmState} />
+        </div>
+      )}
 
       <ViewportBoundary onRetry={restartCanvas}>
         <Canvas
@@ -632,6 +816,8 @@ function Viewport({
                   onSelectAnnotation={onSelectAnnotation}
                   selectedAnnotationId={selectedAnnotationId}
                   coarse={coarse}
+                  dfmHeatmap={dfmHeatmap}
+                  dfmThickness={dfmState.status === 'ready' ? dfmState.thickness : null}
                 />
               ) : null
             ) : fallbackTestObject ? (
@@ -903,7 +1089,10 @@ function ModelViewer({
   onSelectAnnotation,
   selectedAnnotationId,
   coarse = false,
+  dfmHeatmap = false,
+  dfmThickness = null,
 }) {
+  const invalidate = useThree((s) => s.invalidate)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
   const materials = useStore((s) => s.materials)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
@@ -968,6 +1157,43 @@ function ModelViewer({
     else setClipRange({ min, max })
   }, [centered, clippingAxis, setClipRange])
 
+  const heatmapActive = Boolean(dfmHeatmap && viewMode === 'solid' && dfmThickness && centered)
+  const [heatmapVersion, setHeatmapVersion] = useState(0)
+  useEffect(() => {
+    if (!centered) return undefined
+    if (!heatmapActive || !dfmThickness) {
+      if (centered.getAttribute('color')) {
+        centered.deleteAttribute('color')
+        invalidate()
+      }
+      return undefined
+    }
+    const position = centered.attributes.position
+    const posCount = position?.count || 0
+    const triCount = Math.floor(posCount / 3)
+    const colors = new Float32Array(posCount * 3)
+    for (let t = 0; t < triCount; t++) {
+      const color = thicknessHeatColor(dfmThickness[t])
+      const base = t * 9
+      colors[base] = color.r
+      colors[base + 1] = color.g
+      colors[base + 2] = color.b
+      colors[base + 3] = color.r
+      colors[base + 4] = color.g
+      colors[base + 5] = color.b
+      colors[base + 6] = color.r
+      colors[base + 7] = color.g
+      colors[base + 8] = color.b
+    }
+    centered.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+    setHeatmapVersion((value) => value + 1)
+    invalidate()
+    return () => {
+      if (centered.getAttribute('color')) centered.deleteAttribute('color')
+    }
+  }, [centered, heatmapActive, dfmThickness, invalidate])
+  const heatmapMaterial = heatmapActive && Boolean(centered?.getAttribute('color'))
+
   const handleClick = (e) => {
     if (!isValid) return
     if (activeTool !== 'measure' && activeTool !== 'comment') return
@@ -996,23 +1222,36 @@ function ModelViewer({
   const clipProps = clippingEnabled ? { clippingPlanes: [clipPlane], clipShadows: true } : {}
 
   let mainMat
-  switch (viewMode) {
-    case 'wireframe':
-      mainMat = <meshBasicMaterial color={color} wireframe={true} {...clipProps} />
-      break
-    case 'xray':
-      mainMat = <meshStandardMaterial color={color} transparent={true} opacity={0.2} metalness={1} roughness={0.1} {...clipProps} />
-      break
-    default:
-      mainMat = (
-        <meshStandardMaterial
-          color={color}
-          metalness={activeMaterial?.metalness ?? 1}
-          roughness={activeMaterial?.roughness ?? 0.2}
-          envMapIntensity={activeMaterial?.envMapIntensity ?? 1.5}
-          {...clipProps}
-        />
-      )
+  if (heatmapMaterial) {
+    mainMat = (
+      <meshStandardMaterial
+        key={`dfm-${heatmapVersion}`}
+        vertexColors={true}
+        metalness={0.1}
+        roughness={0.62}
+        envMapIntensity={0.45}
+        {...clipProps}
+      />
+    )
+  } else {
+    switch (viewMode) {
+      case 'wireframe':
+        mainMat = <meshBasicMaterial color={color} wireframe={true} {...clipProps} />
+        break
+      case 'xray':
+        mainMat = <meshStandardMaterial color={color} transparent={true} opacity={0.2} metalness={1} roughness={0.1} {...clipProps} />
+        break
+      default:
+        mainMat = (
+          <meshStandardMaterial
+            color={color}
+            metalness={activeMaterial?.metalness ?? 1}
+            roughness={activeMaterial?.roughness ?? 0.2}
+            envMapIntensity={activeMaterial?.envMapIntensity ?? 1.5}
+            {...clipProps}
+          />
+        )
+    }
   }
 
   return (

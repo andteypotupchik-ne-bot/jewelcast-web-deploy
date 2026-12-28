@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useStore } from '../../store'
 import { calculateWeight, shrinkFactor } from '../../utils'
+import { DFM_THIN_WALL_MM, summarizeDfm } from '../../dfm'
 import { formatBytes, formatDate } from '../../api'
 import { Badge } from '../ui/Bits'
 import { CubeIcon, RulerIcon, MessageIcon, DiamondIcon, CopyIcon, CheckIcon, EyeIcon, EyeOffIcon, DownloadIcon } from '../ui/icons'
@@ -20,6 +21,7 @@ function buildSpecsText({
   meshKnown,
   meshOk,
   mesh,
+  dfm,
   stonesTable,
   stonesCarats,
   stonesWeight,
@@ -35,6 +37,12 @@ function buildSpecsText({
     `Объём: ${volume.toFixed(2)} мм³`,
     `Полигоны: ${polygons.toLocaleString('ru-RU')}`,
     `Сетка: ${meshKnown ? (meshOk ? 'герметична' : `${Number(mesh?.openEdges) || 0} дыр`) : '—'}`,
+    dfm.known
+      ? `Мин. толщина стенки: ${dfm.minWallThickness != null ? `${dfm.minWallThickness.toFixed(2)} мм` : '—'}; тоньше ${String(DFM_THIN_WALL_MM).replace('.', ',')} мм: ${dfm.thinAreaPercent.toFixed(1)}% площади`
+      : null,
+    dfm.known
+      ? `Самопересечения: ${dfm.selfIntersections}; вывернутые нормали: ${dfm.invertedNormals ? 'да' : 'нет'}`
+      : null,
     model.fileName ? `Файл: ${model.fileName}` : null,
     model.ownerName ? `Дизайнер: ${model.ownerName}` : null,
   ]
@@ -93,6 +101,10 @@ export default function ModelInfoPanel({
   const stonesVolume = useStore((s) => s.stonesVolume)
   const stonesVisible = useStore((s) => s.stonesVisible)
   const setStonesVisible = useStore((s) => s.setStonesVisible)
+  const dfmHeatmap = useStore((s) => s.dfmHeatmap)
+  const setDfmHeatmap = useStore((s) => s.setDfmHeatmap)
+  const setViewMode = useStore((s) => s.setViewMode)
+  const viewMode = useStore((s) => s.viewMode)
   const [copyStatus, setCopyStatus] = useState('')
   const copyTimerRef = useRef(null)
 
@@ -117,6 +129,7 @@ export default function ModelInfoPanel({
   const factor = shrinkFactor(activeMaterial.shrinkage || 0)
   const meshKnown = Boolean(displayMesh && typeof displayMesh.isWatertight === 'boolean')
   const meshOk = Boolean(displayMesh?.isWatertight)
+  const dfm = summarizeDfm(displayMesh)
   const stonesTable = (Array.isArray(model.stonesTable) ? model.stonesTable : [])
     .filter((row) => row && (String(row.size ?? '').trim() || String(row.count ?? '').trim()))
   const hasStonesLayer = Boolean(model.stones) || stonesVolume != null
@@ -136,6 +149,7 @@ export default function ModelInfoPanel({
     meshKnown,
     meshOk,
     mesh: displayMesh,
+    dfm,
     stonesTable,
     stonesCarats,
     stonesWeight,
@@ -221,13 +235,64 @@ export default function ModelInfoPanel({
       </div>
 
       <div>
-        <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Целостность</div>
+        <div className="text-[10px] uppercase tracking-wider text-muted mb-2">Целостность и DFM</div>
         <Row
           label="Сетка"
           value={meshKnown ? (meshOk ? 'Герметична' : `${Number(displayMesh.openEdges) || 0} дыр`) : '—'}
           color={meshKnown ? (meshOk ? 'text-white' : 'text-danger') : 'text-muted'}
           badge={meshKnown ? (meshOk ? 'OK' : 'WARN') : undefined}
         />
+        <Row
+          label="Мин. стенка"
+          value={dfm.known ? (dfm.minWallThickness != null ? `${dfm.minWallThickness.toFixed(2)} мм` : '—') : '—'}
+          color={dfm.known && dfm.hasThinWall ? 'text-danger' : 'text-white'}
+          badge={dfm.known && dfm.minWallThickness != null ? (dfm.hasThinWall ? 'WARN' : 'OK') : undefined}
+        />
+        <Row
+          label={`Тоньше ${String(DFM_THIN_WALL_MM).replace('.', ',')} мм`}
+          value={dfm.known ? `${dfm.thinAreaPercent.toFixed(1)}%` : '—'}
+          color={dfm.known && dfm.hasThinArea ? 'text-amber-200' : 'text-white'}
+          badge={dfm.known && dfm.hasThinArea ? 'WARN' : undefined}
+        />
+        <Row
+          label="Самопересечения"
+          value={dfm.known ? dfm.selfIntersections.toLocaleString('ru-RU') : '—'}
+          color={dfm.known && dfm.selfIntersections > 0 ? 'text-danger' : 'text-white'}
+          badge={dfm.known ? (dfm.selfIntersections > 0 ? 'WARN' : 'OK') : undefined}
+        />
+        <Row
+          label="Нормали"
+          value={dfm.known ? (dfm.invertedNormals ? 'Вывернуты' : 'В порядке') : '—'}
+          color={dfm.known && dfm.invertedNormals ? 'text-danger' : 'text-white'}
+          badge={dfm.known && dfm.invertedNormals ? 'WARN' : undefined}
+        />
+        {dfm.known && dfm.hasIssues && (
+          <p className="mt-2 text-[10px] text-muted leading-relaxed">
+            Красным на тепловой карте отмечены стенки тоньше {String(DFM_THIN_WALL_MM).replace('.', ',')} мм — проверьте
+            их перед литьём или печатью.
+          </p>
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            const next = !dfmHeatmap
+            setDfmHeatmap(next)
+            if (next && viewMode !== 'solid') setViewMode('solid')
+          }}
+          aria-pressed={dfmHeatmap}
+          className={`mt-2 w-full h-11 desktop:h-9 rounded-lg border text-xs desktop:text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors ${
+            dfmHeatmap
+              ? 'border-sky-400/50 bg-sky-400/10 text-sky-200'
+              : 'border-border text-silver hover:border-silver/50 hover:bg-panelLight/40'
+          }`}
+        >
+          <span
+            className="w-3.5 h-3.5 rounded-full border border-white/15"
+            style={{ background: 'linear-gradient(135deg, #ef4444, #facc15, #22c55e, #3b82f6)' }}
+            aria-hidden="true"
+          />
+          {dfmHeatmap ? 'Скрыть карту толщины' : 'Карта толщины стенок'}
+        </button>
       </div>
 
       {(onImportStones || stonesTable.length > 0 || model.stones) && (
@@ -367,7 +432,7 @@ function Row({ label, value, color = 'text-silver', badge }) {
       <div className="flex items-center gap-1.5 min-w-0">
         <span className={`${color} font-medium truncate`} title={value}>{value}</span>
         {badge && (
-          <Badge tone={badge === 'OK' ? 'success' : 'danger'}>{badge}</Badge>
+          <Badge tone={badge === 'OK' ? 'success' : (badge === 'WARN' ? 'gold' : 'danger')}>{badge}</Badge>
         )}
       </div>
     </div>

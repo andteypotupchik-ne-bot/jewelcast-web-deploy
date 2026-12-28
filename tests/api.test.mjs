@@ -837,18 +837,45 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
         fileName: 'qa ring.stl',
         dataBase64: tinyBinaryStl().toString('base64'),
         stats: { volume: 1, polygons: 1, bbox: { x: 1, y: 1, z: 1 } },
+        meshCheck: {
+          isWatertight: true,
+          openEdges: 0,
+          totalEdges: 18,
+          minWallThickness: 1.234,
+          thinAreaPercent: 12.34,
+          selfIntersections: 5,
+          invertedNormals: false,
+          sneaky: 'ignored',
+        },
       },
     })
     assert.equal(upload.status, 200)
     modelId = upload.data.model.id
     assert.equal(fs.existsSync(path.join(server.dataDir, 'uploads', `${modelId}.stl`)), true)
+    assert.deepEqual(upload.data.model.meshCheck, {
+      isWatertight: true,
+      openEdges: 0,
+      totalEdges: 18,
+      minWallThickness: 1.23,
+      thinAreaPercent: 12.3,
+      selfIntersections: 5,
+      invertedNormals: false,
+    })
+    assert.equal('sneaky' in upload.data.model.meshCheck, false)
 
     // Лимит MAX_MODELS_PER_USER=3: у демо-аккаунта уже есть демо-модель
     const upload2 = await owner.request('/api/models', {
       method: 'POST',
-      json: { name: 'QA 2', fileName: 'qa2.stl', dataBase64: tinyBinaryStl().toString('base64') },
+      json: {
+        name: 'QA 2',
+        fileName: 'qa2.stl',
+        dataBase64: tinyBinaryStl().toString('base64'),
+        // Старый клиент без DFM-полей: не выдумываем нули и сохраняем только 3 поля.
+        meshCheck: { isWatertight: false, openEdges: 2, totalEdges: 9 },
+      },
     })
     assert.equal(upload2.status, 200)
+    assert.deepEqual(upload2.data.model.meshCheck, { isWatertight: false, openEdges: 2, totalEdges: 9 })
     const upload3 = await owner.request('/api/models', {
       method: 'POST',
       json: { name: 'QA 3', fileName: 'qa3.stl', dataBase64: tinyBinaryStl().toString('base64') },

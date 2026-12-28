@@ -21,6 +21,7 @@ import {
   makeTurntableAllFrames,
 } from '../thumbnail'
 import { linkPasswordError, generateLinkPassword } from '../linkPassword'
+import { DFM_THIN_WALL_MM, summarizeDfm } from '../dfm'
 import { UploadIcon, PlusIcon, TrashIcon, ChevronDownIcon, ShieldIcon } from './ui/icons'
 
 const SECURITY_PRESETS = [
@@ -238,6 +239,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     activeCount: propUsage?.activeCount ?? storageUsage?.activeCount ?? null,
     maxModels: propUsage?.maxModels ?? storageUsage?.maxModels ?? null,
   } : null
+  const preparedDfm = summarizeDfm(prepared?.meshCheck)
   const selectedBytes = (prepared?.file?.size || 0)
     + parts.reduce((sum, part) => sum + (part.file?.size || 0), 0)
   const freeBytes = quota && quota.maxBytes != null && quota.usedBytes != null
@@ -1111,6 +1113,23 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
                   value={prepared.meshCheck.isWatertight ? 'герметична' : `${prepared.meshCheck.openEdges} дыр`}
                   danger={!prepared.meshCheck.isWatertight}
                 />
+                <Stat
+                  label="Мин. стенка"
+                  value={preparedDfm.minWallThickness != null ? `${preparedDfm.minWallThickness.toFixed(2)} мм` : '—'}
+                  danger={preparedDfm.hasThinWall}
+                />
+                <Stat
+                  label={`Тоньше ${String(DFM_THIN_WALL_MM).replace('.', ',')} мм`}
+                  value={`${preparedDfm.thinAreaPercent.toFixed(1)}%`}
+                  warn={preparedDfm.hasThinArea}
+                />
+                {preparedDfm.known && (preparedDfm.selfIntersections > 0 || preparedDfm.invertedNormals) && (
+                  <div className="col-span-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11px] text-danger leading-relaxed">
+                    DFM: {preparedDfm.selfIntersections > 0 ? `самопересечения — ${preparedDfm.selfIntersections}` : ''}
+                    {preparedDfm.selfIntersections > 0 && preparedDfm.invertedNormals ? ', ' : ''}
+                    {preparedDfm.invertedNormals ? 'вывернутые нормали' : ''}. Исправьте перед печатью или литьём.
+                  </div>
+                )}
               </div>
               <button
                 type="button"
@@ -1419,6 +1438,11 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
                       <div className="text-[10px] text-muted mt-1 truncate" title={part.fileName}>
                         {part.fileName} · {part.stats.volume.toFixed(0)} мм³ · {part.stats.polygons.toLocaleString('ru-RU')} полигонов
                         {!part.meshCheck.isWatertight && <span className="text-danger"> · {part.meshCheck.openEdges} дыр</span>}
+                        {summarizeDfm(part.meshCheck).minWallThickness != null && (
+                          <span className={summarizeDfm(part.meshCheck).hasThinWall ? 'text-danger' : undefined}>
+                            {' '}· стенка {summarizeDfm(part.meshCheck).minWallThickness.toFixed(2)} мм
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div className="flex items-center gap-0.5 shrink-0">
@@ -1476,11 +1500,11 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
   )
 }
 
-function Stat({ label, value, danger }) {
+function Stat({ label, value, danger, warn }) {
   return (
     <div className="bg-bg border border-border rounded-lg px-2.5 py-2">
       <div className="text-[10px] uppercase tracking-wide text-muted">{label}</div>
-      <div className={`text-xs font-semibold mt-0.5 ${danger ? 'text-danger' : 'text-silver'}`}>{value}</div>
+      <div className={`text-xs font-semibold mt-0.5 ${danger ? 'text-danger' : (warn ? 'text-amber-200' : 'text-silver')}`}>{value}</div>
     </div>
   )
 }

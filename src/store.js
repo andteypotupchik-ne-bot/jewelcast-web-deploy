@@ -31,6 +31,7 @@ const VIEWER_SESSION_DEFAULTS = {
   cameraView: 'iso',
   autoRotate: false,
   stonesVisible: true,
+  dfmHeatmap: false,
   isExporting: false,
   exportShrink: 0,
   exportFormat: 'png',
@@ -57,6 +58,7 @@ function resetModelViewState() {
     cameraView: 'iso',
     autoRotate: false,
     stonesVisible: true,
+    dfmHeatmap: false,
   }
 }
 
@@ -152,6 +154,7 @@ export const useStore = create((set) => ({
   })),
   setAutoRotate: (v) => set({ autoRotate: Boolean(v) }),
   setStonesVisible: (v) => set({ stonesVisible: Boolean(v) }),
+  setDfmHeatmap: (v) => set({ dfmHeatmap: Boolean(v) }),
 
   // Экспорт
   setIsExporting: (val) => set({ isExporting: val }),
