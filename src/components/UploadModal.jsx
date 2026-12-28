@@ -22,6 +22,7 @@ import {
 } from '../thumbnail'
 import { linkPasswordError, generateLinkPassword } from '../linkPassword'
 import { DFM_THIN_WALL_MM, summarizeDfm } from '../dfm'
+import { calculateStoneCarats, extractGltfComponents, guessComponentRole, isGltfFile, isStlOrGltfFile, mergeStlFilesToOne } from '../components3d'
 import { UploadIcon, PlusIcon, TrashIcon, ChevronDownIcon, ShieldIcon } from './ui/icons'
 
 const SECURITY_PRESETS = [
@@ -439,10 +440,59 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     if (pickLockRef.current || partsLockRef.current || uploadLockRef.current) return
     const all = Array.from(files || [])
     if (!all.length) return
+    const gltfFile = all.find(isGltfFile)
+    if (gltfFile) {
+      const seq = ++pickSeqRef.current
+      pickLockRef.current = true
+      const controller = new AbortController()
+      abortRef.current = controller
+      const signal = controller.signal
+      setError('')
+      setNotice('')
+      setBusy(true)
+      setPhase('Разбираем GLB/GLTF на компоненты…')
+      try {
+        const extracted = await extractGltfComponents(gltfFile)
+        if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
+        const data = await prepareModelUpload(extracted.assemblyFile, { withThumbnail: true, signal })
+        if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
+        setPrepared({ ...data, name: gltfFile.name.replace(/\.(glb|gltf)$/i, '').replace(/[_-]+/g, ' ').trim() || data.name })
+        const added = []
+        for (const comp of extracted.components.slice(0, MAX_MODEL_PARTS)) {
+          if (!aliveRef.current || !openRef.current || seq !== pickSeqRef.current) return
+          const partData = await prepareModelUpload(comp.file, { withThumbnail: false, signal })
+          added.push({
+            name: comp.name || partData.name,
+            role: comp.role || guessComponentRole(comp.name || partData.fileName),
+            fileName: partData.fileName,
+            file: partData.file,
+            stats: partData.stats,
+            meshCheck: partData.meshCheck,
+          })
+        }
+        if (aliveRef.current && openRef.current && seq === pickSeqRef.current) {
+          setParts(added)
+        }
+      } catch (err) {
+        if (aliveRef.current && openRef.current && seq === pickSeqRef.current && !isAbortError(err)) {
+          setError(err?.message || 'Не удалось разобрать GLB/GLTF')
+        }
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null
+        if (seq === pickSeqRef.current) {
+          pickLockRef.current = false
+          if (aliveRef.current && openRef.current) {
+            setBusy(false)
+            setPhase('')
+          }
+        }
+      }
+      return
+    }
     const stl = all.filter(isStlFile)
-    const rejected = all.filter((file) => !isStlFile(file))
+    const rejected = all.filter((file) => !isStlOrGltfFile(file))
     if (!stl.length) {
-      setError('Поддерживаются только STL-файлы')
+      setError('Поддерживаются файлы STL, GLB и GLTF')
       return
     }
     const [assemblyFile, ...restFiles] = stl
@@ -483,6 +533,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
             const partData = await prepareModelUpload(file, { withThumbnail: false, signal })
             added.push({
               name: partData.name,
+              role: guessComponentRole(partData.name || partData.fileName),
               fileName: partData.fileName,
               file: partData.file,
               stats: partData.stats,
@@ -598,6 +649,10 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
     }
   }
 
+  const togglePartRole = (index, nextRole) => {
+    setParts((current) => current.map((part, i) => (i === index ? { ...part, role: nextRole } : part)))
+  }
+
   const updatePartName = (index, name) => {
     setParts((current) => current.map((part, i) => (i === index ? { ...part, name } : part)))
   }
@@ -637,7 +692,25 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
       return
     }
     const selected = prepared
-    const selectedParts = parts.map((part, index) => ({ ...part, name: resolvePartName(part, index) }))
+    const allTaggedParts = parts.map((part, index) => ({ ...part, name: resolvePartName(part, index), role: part.role === 'stone' ? 'stone' : 'metal' }))
+    const selectedParts = allTaggedParts.filter((part) => part.role !== 'stone')
+    const stoneParts = allTaggedParts.filter((part) => part.role === 'stone')
+    const attachStoneParts = async (createdModel) => {
+      if (!stoneParts.length || !createdModel?.id) return createdModel
+      if (stillCurrent()) setPhase('Объединяем вставки и считаем караты…')
+      try {
+        const merged = await mergeStlFilesToOne(stoneParts.map((p) => p.file), 'stones.stl')
+        const stonesBase64 = await fileToBase64(merged.file, { signal })
+        const res = await api.request(`/api/models/${encodeURIComponent(createdModel.id)}/stones`, {
+          method: 'POST',
+          body: { fileName: merged.file.name, dataBase64: stonesBase64, stats: merged.stats },
+          signal,
+        })
+        return res?.model || createdModel
+      } catch {
+        return createdModel
+      }
+    }
     const totalBytes = (selected.file?.size || 0)
       + selectedParts.reduce((sum, part) => sum + (part.file?.size || 0), 0)
     if (totalBytes > MAX_MODEL_TOTAL_BYTES) {
@@ -784,7 +857,8 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
           try {
             const data = await api.request('/api/models', { method: 'POST', body: payload, signal })
             if (!data?.model) throw new Error('Сервер не вернул данные модели')
-            const outcome = await applyPostUploadSecurity(data.model, signal, stillCurrent, { notifyCreated: true })
+            const finalModel = await attachStoneParts(data.model)
+        const outcome = await applyPostUploadSecurity(finalModel, signal, stillCurrent, { notifyCreated: true })
             if (outcome.ok && stillCurrent()) onClose?.()
             return
           } catch (err) {
@@ -874,7 +948,8 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
         if (stillCurrent()) setPhase('Сохраняем модель в библиотеке…')
         const data = await api.request('/api/models', { method: 'POST', body: payload, signal })
         if (!data?.model) throw new Error('Сервер не вернул данные модели')
-        const outcome = await applyPostUploadSecurity(data.model, signal, stillCurrent, { notifyCreated: true })
+        const finalModel = await attachStoneParts(data.model)
+        const outcome = await applyPostUploadSecurity(finalModel, signal, stillCurrent, { notifyCreated: true })
         if (outcome.ok && stillCurrent()) onClose?.()
       }
     } catch (err) {
@@ -1032,7 +1107,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
           <div
             role="button"
             tabIndex={0}
-            aria-label="Выбрать STL сборки"
+            aria-label="Выбрать STL или GLB/GLTF сборки"
             aria-busy={busy}
             onDragOver={(event) => { event.preventDefault(); if (!busy) setDragging(true) }}
             onDragLeave={(event) => {
@@ -1069,7 +1144,7 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
             <input
               ref={mainInputRef}
               type="file"
-              accept=".stl"
+              accept=".stl,.glb,.gltf"
               multiple
               className="hidden"
               onChange={(event) => {
@@ -1420,6 +1495,21 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
               </div>
             ) : (
               <div className="mt-3 space-y-2">
+                {(() => {
+                  const stones = parts.filter((p) => p.role === 'stone')
+                  if (!stones.length) return null
+                  const totalStoneVol = stones.reduce((sum, p) => sum + (Number(p.stats?.volume) || 0), 0)
+                  const diam = calculateStoneCarats(totalStoneVol, 'diamond')
+                  const cz = calculateStoneCarats(totalStoneVol, 'cz')
+                  return (
+                    <div className="rounded-lg border border-sky-400/35 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-100 space-y-0.5">
+                      <div className="font-semibold">Вставки ({stones.length} комп., {totalStoneVol.toFixed(1)} мм³)</div>
+                      <div className="text-sky-200/90 tabular-nums">
+                        Бриллиант (3,52 г/см³): <strong>≈ {diam.carats.toFixed(2)} ct</strong> ({diam.grams.toFixed(2)} г) · Фианит (5,80 г/см³): <strong>≈ {cz.carats.toFixed(2)} ct</strong> ({cz.grams.toFixed(2)} г)
+                      </div>
+                    </div>
+                  )
+                })()}
                 {parts.map((part, index) => (
                   <div key={`${part.fileName}-${index}`} className="flex items-center gap-2 bg-bg border border-border rounded-lg px-2.5 py-2">
                     <span className="w-6 h-6 rounded-md bg-panelLight border border-border text-[11px] font-bold text-silver flex items-center justify-center shrink-0">
@@ -1435,6 +1525,39 @@ export default function UploadModal({ open, onClose, onUploaded, usage = null })
                         aria-label={`Название детали ${index + 1}`}
                         className="w-full h-11 desktop:h-9 bg-panel border border-border rounded-lg px-2.5 text-base desktop:text-xs text-text placeholder:text-muted/50 outline-none focus:border-silver/60 transition disabled:opacity-50"
                       />
+                      <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => togglePartRole(index, 'metal')}
+                          disabled={busy || partsBusy}
+                          aria-pressed={part.role !== 'stone'}
+                          className={`h-7 px-2 rounded-md border text-[11px] font-medium transition ${
+                            part.role !== 'stone'
+                              ? 'border-silver bg-silver/15 text-white'
+                              : 'border-border bg-panel text-muted hover:text-silver'
+                          }`}
+                        >
+                          Металл
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => togglePartRole(index, 'stone')}
+                          disabled={busy || partsBusy}
+                          aria-pressed={part.role === 'stone'}
+                          className={`h-7 px-2 rounded-md border text-[11px] font-medium transition ${
+                            part.role === 'stone'
+                              ? 'border-sky-400/60 bg-sky-500/20 text-sky-100'
+                              : 'border-border bg-panel text-muted hover:text-silver'
+                          }`}
+                        >
+                          Камень
+                        </button>
+                        {part.role === 'stone' && part.stats?.volume > 0 && (
+                          <span className="text-[10px] text-sky-200/90 tabular-nums">
+                            ≈ {calculateStoneCarats(part.stats.volume, 'diamond').carats.toFixed(2)} ct брилл. / {calculateStoneCarats(part.stats.volume, 'cz').carats.toFixed(2)} ct фианит
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[10px] text-muted mt-1 truncate" title={part.fileName}>
                         {part.fileName} · {part.stats.volume.toFixed(0)} мм³ · {part.stats.polygons.toLocaleString('ru-RU')} полигонов
                         {!part.meshCheck.isWatertight && <span className="text-danger"> · {part.meshCheck.openEdges} дыр</span>}

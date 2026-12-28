@@ -158,7 +158,7 @@ const MOBILE_PUBLIC_TOUR_STEPS = [
 
 export default function PublicViewer() {
   const { token } = useParams()
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const ownerPreviewRequested = (() => {
     if (searchParams.get('preview') === '1') return true
     if (typeof window === 'undefined') return false
@@ -171,6 +171,9 @@ export default function PublicViewer() {
   const clearModel = useStore((s) => s.clearModel)
   const setStonesTable = useStore((s) => s.setStonesTable)
   const setStonesUrl = useStore((s) => s.setStonesUrl)
+  const setCompareModelUrl = useStore((s) => s.setCompareModelUrl)
+  const setCompareInfo = useStore((s) => s.setCompareInfo)
+  const clearCompare = useStore((s) => s.clearCompare)
   const clearMeasurements = useStore((s) => s.clearMeasurements)
   const setActiveTool = useStore((s) => s.setActiveTool)
   const isExporting = useStore((s) => s.isExporting)
@@ -191,6 +194,13 @@ export default function PublicViewer() {
   const [meta, setMeta] = useState(null)
   const [comments, setComments] = useState([])
   const [selectedPart, setSelectedPart] = useState('assembly')
+  const requestedVersionId = searchParams.get('version') || ''
+  const requestedCompareId = searchParams.get('compare') || ''
+  const [viewVersionId, setViewVersionId] = useState(requestedVersionId)
+  const [compareVersionId, setCompareVersionId] = useState(requestedCompareId)
+  const viewVersionRef = useRef(viewVersionId)
+  viewVersionRef.current = viewVersionId
+  const compareObjectUrlRef = useRef(null)
   const [tab, setTab] = useState('info')
   const [panelOpen, setPanelOpen] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
@@ -358,16 +368,18 @@ export default function PublicViewer() {
     })
   }, [])
 
-  const requestPublicMeta = useCallback(async () => {
+  const requestPublicMeta = useCallback(async (versionOverride) => {
     // Публичный meta выдаёт одноразовые токены и обновляет view-cookie.
     // Параллельные запросы могут перетереть cookie друг друга, поэтому
     // выстраиваем их в очередь.
     let release
     const previous = metaLockRef.current
     metaLockRef.current = new Promise((resolve) => { release = resolve })
+    const ver = versionOverride !== undefined ? versionOverride : viewVersionRef.current
+    const query = ver ? `?version=${encodeURIComponent(ver)}` : ''
     try {
       await previous.catch(() => {})
-      return await api.request(`/api/public/${encodeURIComponent(token)}`, { headers: publicHeaders() })
+      return await api.request(`/api/public/${encodeURIComponent(token)}${query}`, { headers: publicHeaders() })
     } finally {
       release()
     }
@@ -685,9 +697,11 @@ export default function PublicViewer() {
     let cancelled = false
     let refreshGeneration = 0
     const part = selectedPart === 'assembly' ? null : (model.parts || []).find((item) => item.id === selectedPart)
-    const baseUrl = part
-      ? `/api/public/${encodeURIComponent(token)}/model?part=${encodeURIComponent(part.id)}`
-      : `/api/public/${encodeURIComponent(token)}/model`
+    const modelParams = new URLSearchParams()
+    if (part) modelParams.set('part', part.id)
+    if (viewVersionId) modelParams.set('version', viewVersionId)
+    const modelQs = modelParams.toString()
+    const baseUrl = `/api/public/${encodeURIComponent(token)}/model${modelQs ? `?${modelQs}` : ''}`
 
     const isActive = () => !cancelled && !signal.aborted
     const abortError = () => {
@@ -879,7 +893,9 @@ export default function PublicViewer() {
               await refreshTokens()
               if (!isActive()) return
             }
-            const stonesBlob = await fetchPreviewBlob(`/api/public/${encodeURIComponent(token)}/stones?v=${encodeURIComponent(stonesVersion)}`, 'stones')
+            const stonesParams = new URLSearchParams({ v: stonesVersion })
+            if (viewVersionId) stonesParams.set('version', viewVersionId)
+            const stonesBlob = await fetchPreviewBlob(`/api/public/${encodeURIComponent(token)}/stones?${stonesParams.toString()}`, 'stones')
             if (!isActive()) return
             const nextStonesUrl = URL.createObjectURL(stonesBlob)
             const previousStonesUrl = stonesObjectUrlRef.current
@@ -916,10 +932,100 @@ export default function PublicViewer() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    state, model?.fileUrl, stonesVersion, selectedPart, token, fileRetryKey,
+    state, model?.fileUrl, stonesVersion, selectedPart, viewVersionId, token, fileRetryKey,
     requestPublicMeta, setModel, setStonesTable, setStonesUrl, clearMeasurements,
     setActiveTool, setIsExporting, setClippingEnabled,
   ])
+
+  const handleSelectVersion = useCallback((nextId) => {
+    const normalized = nextId || ''
+    const currentId = metaRef.current?.model?.currentVersionId || ''
+    const effective = normalized && normalized !== currentId ? normalized : ''
+    setViewVersionId(effective)
+    viewVersionRef.current = effective
+    setSelectedPart('assembly')
+    setCompareVersionId((prev) => (prev && prev === (effective || currentId) ? '' : prev))
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      if (effective) next.set('version', effective)
+      else next.delete('version')
+      if (next.get('compare') && next.get('compare') === (effective || currentId)) next.delete('compare')
+      return next
+    }, { replace: true })
+    loadMeta({ mode: 'background' })
+  }, [loadMeta, setSearchParams])
+
+  const handleToggleCompare = useCallback((targetId) => {
+    setCompareVersionId((prev) => {
+      const nextId = prev === targetId ? '' : (targetId || '')
+      setSearchParams((sp) => {
+        const next = new URLSearchParams(sp)
+        if (nextId) next.set('compare', nextId)
+        else next.delete('compare')
+        return next
+      }, { replace: true })
+      return nextId
+    })
+  }, [setSearchParams])
+
+  useEffect(() => {
+    const isStrict = Boolean(meta?.model?.strictMode)
+    if (state !== 'ready' || isStrict || !compareVersionId || !meta?.model) {
+      if (compareObjectUrlRef.current) {
+        URL.revokeObjectURL(compareObjectUrlRef.current)
+        compareObjectUrlRef.current = null
+      }
+      clearCompare()
+      return undefined
+    }
+    const versionsList = Array.isArray(meta.model.versions) ? meta.model.versions : []
+    const target = versionsList.find((v) => v.id === compareVersionId)
+    if (!target) {
+      clearCompare()
+      return undefined
+    }
+    const controller = new AbortController()
+    let cancelled = false
+    const run = async () => {
+      try {
+        const fresh = await requestPublicMeta(compareVersionId)
+        if (cancelled) return
+        const cmpToken = fresh?.viewerToken || viewerTokenRef.current
+        const headers = publicHeaders()
+        if (cmpToken) headers['x-jewelcast-view'] = cmpToken
+        const resp = await fetch(
+          `/api/public/${encodeURIComponent(token)}/model?version=${encodeURIComponent(compareVersionId)}`,
+          { credentials: 'include', headers, signal: controller.signal },
+        )
+        if (!resp.ok || cancelled) return
+        const encoding = resp.headers.get('x-jewelcast-encoding') || ''
+        const raw = await resp.arrayBuffer()
+        if (cancelled) return
+        const decoded = decodePreviewBuffer(raw, cmpToken, encoding, `visitor:${getVisitorId().slice(0, 16)}`)
+        const blobUrl = URL.createObjectURL(new Blob([decoded], { type: 'model/stl' }))
+        const oldUrl = compareObjectUrlRef.current
+        compareObjectUrlRef.current = blobUrl
+        setCompareModelUrl(blobUrl)
+        setCompareInfo(target)
+        if (oldUrl && oldUrl !== blobUrl) URL.revokeObjectURL(oldUrl)
+      } catch {
+        // ignore abort/network
+      }
+    }
+    run()
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [state, meta?.model?.strictMode, compareVersionId, meta?.model?.id, token, requestPublicMeta, publicHeaders, setCompareModelUrl, setCompareInfo, clearCompare])
+
+  useEffect(() => () => {
+    if (compareObjectUrlRef.current) {
+      URL.revokeObjectURL(compareObjectUrlRef.current)
+      compareObjectUrlRef.current = null
+    }
+    clearCompare()
+  }, [clearCompare])
 
   useEffect(() => {
     // Владельческий предпросмотр тоже получает живые обновления (read-only),
@@ -2290,6 +2396,11 @@ export default function PublicViewer() {
         deleting={deleting}
         error={error}
         onRetry={retryLoad}
+        versions={Array.isArray(meta?.model?.versions) ? meta.model.versions : []}
+        selectedVersionId={viewVersionId || meta?.model?.selectedVersionId || meta?.model?.currentVersionId || ''}
+        currentVersionId={meta?.model?.currentVersionId || ''}
+        selectedVersionNote={meta?.model?.versionNote || ''}
+        onSelectVersion={handleSelectVersion}
       />
     )
   }
@@ -2547,6 +2658,42 @@ export default function PublicViewer() {
 
       <div className="flex-1 flex min-h-0 relative">
         <div className="flex-1 flex flex-col min-w-0 relative">
+          {Array.isArray(model?.versions) && model.versions.length > 1 && (
+            <div className="absolute top-3 left-3 z-20 flex items-center gap-2 flex-wrap max-w-[calc(100%-24px)] px-2.5 py-1.5 rounded-xl bg-panel/90 border border-border backdrop-blur-md shadow-lg">
+              <select
+                value={viewVersionId || model.selectedVersionId || model.currentVersionId || model.versions[0]?.id || ''}
+                onChange={(e) => handleSelectVersion(e.target.value)}
+                aria-label="Выбор версии модели"
+                className="h-9 rounded-lg bg-panelLight border border-border px-2 text-base sm:text-xs text-white focus:outline-none focus:border-silver/60"
+              >
+                {model.versions.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label || v.id}{v.isCurrent ? ' (текущая)' : ''}
+                  </option>
+                ))}
+              </select>
+              {(() => {
+                const activeId = viewVersionId || model.selectedVersionId || model.currentVersionId || model.versions[0]?.id
+                const other = model.versions.find((v) => v.id !== activeId)
+                if (!other) return null
+                const isComparing = Boolean(compareVersionId)
+                return (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleCompare(isComparing ? compareVersionId : other.id)}
+                    aria-pressed={isComparing}
+                    className={`h-9 px-2.5 rounded-lg border text-xs font-medium transition ${
+                      isComparing
+                        ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                        : 'border-border text-silver hover:text-white hover:border-silver/50'
+                    }`}
+                  >
+                    {isComparing ? 'Скрыть Было/Стало' : `Было / Стало (${other.label || 'прошлая'})`}
+                  </button>
+                )
+              })()}
+            </div>
+          )}
           <Viewport
             tourId="client-view"
             annotations={annotations}

@@ -2,13 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import { useStore } from '../../store'
 import { calculateWeight, shrinkFactor } from '../../utils'
 import { DFM_THIN_WALL_MM, summarizeDfm } from '../../dfm'
+import { STONE_TYPES, calculateStoneCarats } from '../../components3d'
 import { formatBytes, formatDate } from '../../api'
 import { Badge } from '../ui/Bits'
 import { CubeIcon, RulerIcon, MessageIcon, DiamondIcon, CopyIcon, CheckIcon, EyeIcon, EyeOffIcon, DownloadIcon } from '../ui/icons'
 
 const DEFAULT_MATERIAL = { name: 'Серебро 925', density: 10.4, shrinkage: 4, color: '#D9DDE3' }
-const DIAMOND_DENSITY = 3.52
-const CARATS_PER_GRAM = 5
 
 function buildSpecsText({
   model,
@@ -25,13 +24,14 @@ function buildSpecsText({
   stonesTable,
   stonesCarats,
   stonesWeight,
+  stoneType,
 }) {
   const lines = [
     `Изделие: ${model.name || '—'}`,
     partName ? `Деталь: ${partName}` : null,
     `Материал: ${material.name} (плотность ${material.density ?? '—'} г/см³, усадка ~${Number(material.shrinkage ?? 0).toFixed(1)}%)`,
     `Вес металла: ${weight.toFixed(2)} г`,
-    stonesCarats != null ? `Вставки (оценка по STL): ≈ ${stonesCarats.toFixed(2)} ct` : null,
+    stonesCarats != null ? `Вставки (${stoneType?.name || 'Бриллиант'}, оценка по STL): ≈ ${stonesCarats.toFixed(2)} ct` : null,
     stonesWeight != null ? `Общий вес с камнями (оценка): ≈ ${(weight + stonesWeight).toFixed(2)} г` : null,
     `Габариты: ${bbox.x.toFixed(1)} × ${bbox.y.toFixed(1)} × ${bbox.z.toFixed(1)} мм`,
     `Объём: ${volume.toFixed(2)} мм³`,
@@ -53,7 +53,7 @@ function buildSpecsText({
     }
   }
   if (stonesCarats != null) {
-    lines.push('Вставки — оценка по объёму STL камней (плотность алмаза 3,52 г/см³, 1 г = 5 ct); не входят в вес металла, STL и техкарту.')
+    lines.push(`Вставки — оценка по объёму STL камней (${stoneType?.name || 'Бриллиант'}, плотность ${String(stoneType?.density ?? 3.52).replace('.', ',')} г/см³, 1 г = 5 ct); не входят в вес металла, STL и техкарту.`)
   }
   return lines.filter(Boolean).join('\n')
 }
@@ -133,10 +133,13 @@ export default function ModelInfoPanel({
   const stonesTable = (Array.isArray(model.stonesTable) ? model.stonesTable : [])
     .filter((row) => row && (String(row.size ?? '').trim() || String(row.count ?? '').trim()))
   const hasStonesLayer = Boolean(model.stones) || stonesVolume != null
-  const stonesCarats = Number.isFinite(stonesVolume) && stonesVolume > 0
-    ? calculateWeight(stonesVolume, DIAMOND_DENSITY) * CARATS_PER_GRAM
+  const [stoneTypeId, setStoneTypeId] = useState('diamond')
+  const stoneCalc = Number.isFinite(stonesVolume) && stonesVolume > 0
+    ? calculateStoneCarats(stonesVolume, stoneTypeId)
     : null
-  const stonesWeight = stonesCarats != null ? stonesCarats / CARATS_PER_GRAM : null
+  const stonesCarats = stoneCalc ? stoneCalc.carats : null
+  const stonesWeight = stoneCalc ? stoneCalc.grams : null
+  const activeStoneType = stoneCalc?.stoneType || STONE_TYPES[0]
   const totalWithStones = stonesWeight != null ? weight + stonesWeight : null
   const specsText = buildSpecsText({
     model,
@@ -153,6 +156,7 @@ export default function ModelInfoPanel({
     stonesTable,
     stonesCarats,
     stonesWeight,
+    stoneType: activeStoneType,
   })
   const hasStonesOrTable = Boolean(model.stones) || stonesTable.length > 0
   const importStonesLabel = hasStonesOrTable ? 'Изменить камни' : 'Импортировать камни'
@@ -205,8 +209,25 @@ export default function ModelInfoPanel({
               {totalWithStones != null ? `≈ ${totalWithStones.toFixed(2)} г` : '—'}
             </span>
           </div>
+          <div className="flex items-center gap-1.5" role="group" aria-label="Плотность вставок">
+            {STONE_TYPES.map((st) => (
+              <button
+                key={st.id}
+                type="button"
+                onClick={() => setStoneTypeId(st.id)}
+                aria-pressed={stoneTypeId === st.id}
+                className={`flex-1 h-8 rounded-lg border text-[11px] font-medium transition ${
+                  stoneTypeId === st.id
+                    ? 'border-sky-400/60 bg-sky-500/15 text-sky-100'
+                    : 'border-border bg-bg/40 text-muted hover:text-silver'
+                }`}
+              >
+                {st.shortName} · {String(st.density).replace('.', ',')}
+              </button>
+            ))}
+          </div>
           <p className="text-[10px] text-muted leading-relaxed">
-            Оценка вставок по объёму STL камней: плотность алмаза 3,52 г/см³, 1 г = 5 ct.
+            Оценка вставок по объёму STL камней: {activeStoneType.name.toLowerCase()}, плотность {String(activeStoneType.density).replace('.', ',')} г/см³, 1 г = 5 ct.
             Камни не входят в вес металла, STL и техкарту.
           </p>
           <button

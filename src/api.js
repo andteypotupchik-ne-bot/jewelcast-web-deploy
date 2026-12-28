@@ -272,6 +272,12 @@ export const api = {
   },
   uploadModel: (payload) => request('/api/models', { method: 'POST', body: payload }),
   presignUpload: (payload) => request('/api/uploads/presign', { method: 'POST', body: payload }),
+  presignModelVersion: (id, payload) =>
+    request(`/api/models/${encodePathSegment(id)}/versions/presign`, { method: 'POST', body: payload }),
+  uploadModelVersion: (id, payload) =>
+    request(`/api/models/${encodePathSegment(id)}/versions`, { method: 'POST', body: payload }),
+  deleteModelVersion: (id, versionId) =>
+    request(`/api/models/${encodePathSegment(id)}/versions/${encodePathSegment(versionId)}`, { method: 'DELETE' }),
   presignStones: (id, payload) => request(`/api/models/${encodePathSegment(id)}/stones/presign`, { method: 'POST', body: payload }),
   uploadStones: (id, payload) => request(`/api/models/${encodePathSegment(id)}/stones`, { method: 'POST', body: payload }),
   deleteStones: (id) => request(`/api/models/${encodePathSegment(id)}/stones`, { method: 'DELETE' }),
@@ -328,7 +334,10 @@ export const api = {
   adminAddAdmin: (email) => request('/api/admin/admins', { method: 'POST', body: { email } }),
   adminRemoveAdmin: (userId) => request(`/api/admin/admins/${encodePathSegment(userId)}`, { method: 'DELETE' }),
 
-  publicMeta: (token) => request(`/api/public/${encodePathSegment(token)}`, { headers: visitorHeaders() }),
+  publicMeta: (token, options = {}) => {
+    const query = buildQueryString({ version: options?.version })
+    return request(`/api/public/${encodePathSegment(token)}${query ? `?${query}` : ''}`, { headers: visitorHeaders() })
+  },
   publicComment: (token, payload) =>
     request(`/api/public/${encodePathSegment(token)}/comments`, {
       method: 'POST',

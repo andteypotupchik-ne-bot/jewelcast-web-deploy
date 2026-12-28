@@ -69,6 +69,11 @@ export default function StrictPublicView({
   deleting = false,
   error = '',
   onRetry,
+  versions = [],
+  selectedVersionId = '',
+  currentVersionId = '',
+  selectedVersionNote = '',
+  onSelectVersion = null,
 }) {
   const width = Number(model?.viewFrames?.width) || 480
   const height = Number(model?.viewFrames?.height) || 360
@@ -211,22 +216,30 @@ export default function StrictPublicView({
     }
   }
 
+  const effectiveVersionId = selectedVersionId || model?.selectedVersionId || currentVersionId || model?.currentVersionId || ''
+  const versionList = Array.isArray(versions) && versions.length > 0
+    ? versions
+    : (Array.isArray(model?.versions) ? model.versions : [])
+
   useEffect(() => {
     setFrameIndex(0)
     setOrbitYawIndex(0)
     setOrbitPitchIndex(Math.floor((orbit?.pitch || 1) / 2))
-  }, [token, effectiveMode, offset, updatedAt, orbit?.pitch])
+  }, [token, effectiveMode, offset, updatedAt, effectiveVersionId, orbit?.pitch])
 
   useEffect(() => {
     imageCacheRef.current = new Map()
     noiseCanvasRef.current = null
     sessionSeedRef.current = Math.floor(Math.random() * 0xffffffff)
-  }, [token, updatedAt])
+  }, [token, updatedAt, effectiveVersionId])
 
   const frameUrl = useCallback((index) => {
-    const query = updatedAt ? `?v=${encodeURIComponent(updatedAt)}` : ''
-    return `/api/public/${encodeURIComponent(token)}/view/${index}${query}`
-  }, [token, updatedAt])
+    const params = new URLSearchParams()
+    if (effectiveVersionId) params.set('version', effectiveVersionId)
+    if (updatedAt) params.set('v', updatedAt)
+    const qs = params.toString()
+    return `/api/public/${encodeURIComponent(token)}/view/${index}${qs ? `?${qs}` : ''}`
+  }, [token, updatedAt, effectiveVersionId])
 
   useEffect(() => {
     if (!count) {
@@ -515,6 +528,30 @@ export default function StrictPublicView({
           <Logo compact />
         </div>
       </header>
+      {versionList.length > 1 && onSelectVersion && (
+        <div className="px-4 py-2 border-b border-border bg-panel/70 flex items-center gap-3 flex-wrap shrink-0">
+          <label className="inline-flex items-center gap-2 text-xs text-muted">
+            <span>Версия:</span>
+            <select
+              value={effectiveVersionId || versionList[0]?.id || ''}
+              onChange={(e) => onSelectVersion(e.target.value)}
+              aria-label="Выбор версии модели"
+              className="h-11 sm:h-9 rounded-lg bg-panelLight border border-border px-2.5 text-base sm:text-xs text-white focus:outline-none focus:border-silver/60"
+            >
+              {versionList.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.label || v.id}{v.isCurrent ? ' (текущая)' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          {selectedVersionNote && (
+            <span className="text-xs text-silver/80 truncate max-w-md" title={selectedVersionNote}>
+              {selectedVersionNote}
+            </span>
+          )}
+        </div>
+      )}
 
       {ownerPreview && (
         <div role="status" className="shrink-0 border-b border-sky-400/30 bg-sky-400/10 px-3 py-1.5 text-center text-[11px] leading-snug text-sky-100">

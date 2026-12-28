@@ -65,10 +65,41 @@ function isLinkAlive(model, owner = null) {
   )
 }
 
+function forEachModelStorageFile(model, callback) {
+  const visit = (data) => {
+    if (!data) return
+    if (data.storedName) callback(data.storedName, Number(data.size) || 0)
+    for (const part of data.parts || []) {
+      if (part?.storedName) callback(part.storedName, Number(part.size) || 0)
+    }
+    if (data.stones?.storedName) callback(data.stones.storedName, Number(data.stones.size) || 0)
+    for (const item of data.viewFrames?.files || []) {
+      if (item?.storedName) callback(item.storedName, Number(item?.size) || 0)
+    }
+  }
+  visit(model)
+  for (const version of Array.isArray(model?.versions) ? model.versions : []) {
+    if (version && typeof version === 'object') visit(version)
+  }
+}
+
 function modelStorageBytes(model) {
-  return (Number(model?.size) || 0)
-    + (model?.parts || []).reduce((sum, part) => sum + (Number(part?.size) || 0), 0)
-    + (Number(model?.stones?.size) || 0)
+  const seen = new Set()
+  let total = 0
+  forEachModelStorageFile(model, (name, size) => {
+    if (seen.has(name)) return
+    seen.add(name)
+    total += size
+  })
+  return total
+}
+
+function modelStoredFiles(model) {
+  const files = new Set()
+  forEachModelStorageFile(model, (name) => {
+    if (name) files.add(name)
+  })
+  return [...files]
 }
 
 function modelCountsFor(model) {
@@ -1419,12 +1450,7 @@ export function createAdminRouter({
     model.deletedAt = new Date().toISOString()
     model.shareRevokedAt = model.shareRevokedAt || model.deletedAt
     model.updatedAt = model.deletedAt
-    const storedFiles = [
-      model.storedName,
-      ...(model.parts || []).map((part) => part.storedName),
-      model.stones?.storedName,
-      ...(model.viewFrames?.files || []).map((item) => item?.storedName),
-    ].filter(Boolean)
+    const storedFiles = modelStoredFiles(model)
     closeModelStreams(model.id)
     closeOwnerModelStreams(model.id)
     addAudit(req, 'model.delete', { type: 'model', id: model.id, label: model.name }, {

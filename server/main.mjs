@@ -106,6 +106,8 @@ function envNumber(name, fallback) {
 
 const MAX_COMMENTS_PER_MODEL = Math.floor(envNumber('MAX_COMMENTS_PER_MODEL', 2000))
 const MAX_MODELS_PER_USER = Math.floor(envNumber('MAX_MODELS_PER_USER', 100))
+const MAX_MODEL_VERSIONS = Math.max(2, Math.floor(envNumber('MAX_MODEL_VERSIONS', 20)))
+const MAX_MODEL_VERSION_FILES_BYTES = 200 * 1024 * 1024
 const MAX_PORTFOLIO_WORKS = Math.max(1, Math.floor(envNumber('MAX_PORTFOLIO_WORKS', 100)))
 const MAX_PORTFOLIO_WORKS_PER_MODEL = Math.max(1, Math.floor(envNumber('MAX_PORTFOLIO_WORKS_PER_MODEL', 10)))
 const MAX_USER_STORAGE_BYTES = Math.floor(envNumber('MAX_USER_STORAGE_MB', 500) * 1024 * 1024)
@@ -466,6 +468,7 @@ app.use((req, res, next) => {
   // Большой JSON принимаем только у авторизованных загрузок модели и STL камней (после requireUser)
   const normalized = req.path.replace(/\/+$/, '').toLowerCase()
   if (req.method === 'POST' && normalized === '/api/models') return next()
+  if (req.method === 'POST' && /^\/api\/models\/[^/]+\/versions$/.test(normalized)) return next()
   if (req.method === 'POST' && /^\/api\/models\/[^/]+\/stones$/.test(normalized)) return next()
   if (req.method === 'POST' && /^\/api\/models\/[^/]+\/view-frames$/.test(normalized)) return next()
   if (req.method === 'POST' && normalized === '/api/me/portfolio/works/batch') return next()
@@ -495,6 +498,7 @@ const stonesLocks = new Set()
 const activeLargeUploads = new Set()
 const portfolioUploadLocks = new Set()
 const viewFramesLocks = new Set()
+const versionLocks = new Set()
 const linkPasswordLocks = new Map()
 const telegramSeenUpdates = new Map()
 const FRAMES_TOKEN_SECRET = crypto.randomBytes(32)
@@ -678,6 +682,9 @@ function viewFramesGate(req, res, next) {
   // авторизованному пользователю держать блокировку чужой перегенерации.
   const ownsModel = db.models.some((m) => m.id === modelId && m.ownerId === req.user.id && !m.deletedAt)
   if (!ownsModel) return next()
+  if (uploadLocks.has(req.user.id) || versionLocks.has(modelId)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения операции с версиями модели' })
+  }
   // Захватываем блокировку до чтения тела запроса: параллельные сохранения
   // не буферизуют мегабайты JSON одновременно и не перетирают кадры друг друга.
   viewFramesLocks.add(modelId)
@@ -712,6 +719,42 @@ function modelUploadGate(req, res, next) {
     activeLargeUploads.delete(req.user.id)
   }
   req.releaseModelUpload = release
+  res.on('finish', release)
+  res.on('close', release)
+  next()
+}
+
+function versionUploadGate(req, res, next) {
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+  if (DEMO_READONLY && isDemoUser(req.user)) {
+    return res.status(403).json({ error: 'demo_readonly', message: 'В демо-режиме нельзя изменять модель.' })
+  }
+  if (!checkRateLimit(`version-upload:${req.user.id}`, 60, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок версий. Попробуйте позже.' })
+  }
+  if (uploadLocks.has(req.user.id) || stonesLocks.has(model.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения другой загрузки' })
+  }
+  if (versionLocks.has(model.id) || viewFramesLocks.has(model.id)) {
+    return res.status(409).json({ error: 'version_in_progress', message: 'Дождитесь завершения операции с версиями модели' })
+  }
+  if (activeLargeUploads.size >= MAX_CONCURRENT_LARGE_UPLOADS) {
+    return res.status(429).json({ error: 'too_many_uploads', message: 'Слишком много одновременных загрузок. Попробуйте позже.' })
+  }
+  uploadLocks.add(req.user.id)
+  versionLocks.add(model.id)
+  activeLargeUploads.add(req.user.id)
+  req.versionModel = model
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    uploadLocks.delete(req.user.id)
+    versionLocks.delete(model.id)
+    activeLargeUploads.delete(req.user.id)
+  }
+  req.releaseVersionUpload = release
   res.on('finish', release)
   res.on('close', release)
   next()
@@ -1969,6 +2012,192 @@ function modelTagsForOutput(model) {
   return model.tags.filter((tag) => typeof tag === 'string').map((tag) => tag.trim()).filter(Boolean).slice(0, 8)
 }
 
+function cleanVersionText(value, maxLength) {
+  return String(value ?? '')
+  // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .trim()
+    .slice(0, maxLength)
+}
+
+function currentVersionIdOf(model) {
+  return model?.currentVersionId || 'current'
+}
+
+function modelVersionSnapshots(model) {
+  return Array.isArray(model?.versions) ? model.versions.filter((item) => item && typeof item === 'object' && item.id) : []
+}
+
+function currentVersionLabelOf(model) {
+  const label = cleanVersionText(model?.versionLabel, 80)
+  if (label) return label
+  return `Версия ${modelVersionSnapshots(model).length + 1}`
+}
+
+function currentVersionCreatedAtOf(model) {
+  return model?.versionCreatedAt || model?.createdAt || null
+}
+
+function currentVersionData(model) {
+  return {
+    storedName: model?.storedName || '',
+    fileName: model?.fileName || 'model.stl',
+    size: Number(model?.size) || 0,
+    stats: model?.stats || null,
+    meshCheck: model?.meshCheck || null,
+    smoothing: model?.smoothing !== false,
+    parts: Array.isArray(model?.parts) ? model.parts : [],
+    stones: model?.stones?.storedName ? model.stones : null,
+    stonesTable: Array.isArray(model?.stonesTable) ? model.stonesTable : [],
+    viewFrames: model?.viewFrames || null,
+  }
+}
+
+function snapshotVersionData(snapshot) {
+  const stones = snapshot?.stones && typeof snapshot.stones === 'object'
+    ? (snapshot.stones.storedName ? snapshot.stones : null)
+    : null
+  return {
+    storedName: snapshot?.storedName || '',
+    fileName: snapshot?.fileName || 'model.stl',
+    size: Number(snapshot?.size) || 0,
+    stats: snapshot?.stats || null,
+    meshCheck: snapshot?.meshCheck || null,
+    smoothing: snapshot?.smoothing !== false,
+    parts: Array.isArray(snapshot?.parts) ? snapshot.parts : [],
+    stones,
+    stonesTable: Array.isArray(snapshot?.stonesTable) ? snapshot.stonesTable : [],
+    viewFrames: snapshot?.viewFrames || null,
+  }
+}
+
+function resolveModelVersion(model, rawVersion) {
+  const requested = rawVersion === undefined || rawVersion === null ? '' : String(rawVersion).trim()
+  const currentId = currentVersionIdOf(model)
+  if (!requested || requested === currentId) {
+    return { current: true, id: currentId, snapshot: null, data: currentVersionData(model) }
+  }
+  if (requested.length > 100) return null
+  const snapshot = modelVersionSnapshots(model).find((item) => item.id === requested)
+  if (!snapshot) return null
+  return { current: false, id: snapshot.id, snapshot, data: snapshotVersionData(snapshot) }
+}
+
+function versionDescriptorForData(entry, { strict = false } = {}) {
+  const data = entry.data
+  const id = String(entry.id || 'current')
+  const label = cleanVersionText(entry.label, 80)
+  const note = cleanVersionText(entry.note, 400)
+  if (strict) {
+    return {
+      id,
+      label,
+      note,
+      createdAt: entry.createdAt || null,
+      savedAt: entry.savedAt || entry.createdAt || null,
+      isCurrent: Boolean(entry.isCurrent),
+      dimensions: strictModelDimensions(data),
+      hasStones: Boolean(data.stones),
+      stonesTable: sanitizeStonesTable(data.stonesTable),
+      viewFrames: modelViewFramesSummary({ viewFrames: data.viewFrames }),
+    }
+  }
+  const parts = Array.isArray(data.parts) ? data.parts : []
+  return {
+    id,
+    label,
+    note,
+    createdAt: entry.createdAt || null,
+    savedAt: entry.savedAt || entry.createdAt || null,
+    isCurrent: Boolean(entry.isCurrent),
+    fileName: data.fileName || 'model.stl',
+    size: Number(data.size) || 0,
+    stats: sanitizeStats(data.stats),
+    meshCheck: sanitizeMeshCheck(data.meshCheck),
+    smoothing: data.smoothing !== false,
+    hasStones: Boolean(data.stones),
+    stones: data.stones
+      ? {
+          fileName: data.stones.fileName,
+          size: data.stones.size,
+          createdAt: data.stones.createdAt || null,
+        }
+      : null,
+    stonesTable: sanitizeStonesTable(data.stonesTable),
+    partsCount: parts.length,
+    parts: parts.map((part) => ({
+      id: part.id,
+      name: part.name,
+      fileName: part.fileName,
+      size: part.size,
+      stats: part.stats || null,
+      meshCheck: part.meshCheck || null,
+    })),
+    viewFrames: modelViewFramesSummary({ viewFrames: data.viewFrames }),
+  }
+}
+
+function modelPublicVersions(model, { strict = false } = {}) {
+  const currentId = currentVersionIdOf(model)
+  const current = versionDescriptorForData({
+    id: currentId,
+    label: currentVersionLabelOf(model),
+    note: model?.versionNote || '',
+    createdAt: currentVersionCreatedAtOf(model),
+    savedAt: model?.updatedAt || currentVersionCreatedAtOf(model),
+    isCurrent: true,
+    data: currentVersionData(model),
+  }, { strict })
+  const allSnapshots = Array.isArray(model?.versions) ? model.versions : []
+  const history = []
+  for (let index = allSnapshots.length - 1; index >= 0; index -= 1) {
+    const snapshot = allSnapshots[index]
+    if (!snapshot || typeof snapshot !== 'object' || !snapshot.id) continue
+    history.push(versionDescriptorForData({
+      id: snapshot.id,
+      label: snapshot.label || `Версия ${index + 1}`,
+      note: snapshot.note || '',
+      createdAt: snapshot.createdAt || snapshot.savedAt || model?.createdAt || null,
+      savedAt: snapshot.savedAt || snapshot.createdAt || model?.updatedAt || null,
+      isCurrent: false,
+      data: snapshotVersionData(snapshot),
+    }, { strict }))
+  }
+  return [current, ...history]
+}
+
+function publicModelVersionMeta(model, { strict = false } = {}) {
+  return {
+    currentVersionId: currentVersionIdOf(model),
+    versionLabel: currentVersionLabelOf(model),
+    versionNote: cleanVersionText(model?.versionNote, 400),
+    versionCreatedAt: currentVersionCreatedAtOf(model),
+    versions: modelPublicVersions(model, { strict }),
+  }
+}
+
+function versionDataStoredFiles(data) {
+  const files = new Set()
+  if (data?.storedName) files.add(data.storedName)
+  for (const part of data?.parts || []) {
+    if (part?.storedName) files.add(part.storedName)
+  }
+  if (data?.stones?.storedName) files.add(data.stones.storedName)
+  for (const item of data?.viewFrames?.files || []) {
+    if (item?.storedName) files.add(item.storedName)
+  }
+  return [...files]
+}
+
+function cloneJsonValue(value) {
+  if (value === undefined || value === null) return null
+  try {
+    return JSON.parse(JSON.stringify(value))
+  } catch {
+    return null
+  }
+}
+
 function publicModel(model, user) {
   let lastClientAt = null
   let linkOpened = false
@@ -2002,6 +2231,7 @@ function publicModel(model, user) {
     shareAiProtection: model.shareAiProtection !== false,
     strictModeRequestedAt: model.strictModeRequestedAt || null,
     viewFrames: modelViewFramesSummary(model),
+    ...publicModelVersionMeta(model),
     shareAlive: isLinkAlive(model),
     commentsCount: (model.comments || []).filter((comment) => !comment.hidden).length,
     counts: modelCounts(model),
@@ -2148,12 +2378,25 @@ async function hydratePendingUploads() {
   if (changed) saveSoon()
 }
 
+function storedFileReferenced(name, { ignoreCurrentStonesOf = null } = {}) {
+  if (!name) return false
+  for (const model of db.models) {
+    if (model?.storedName === name) return true
+    if ((model?.parts || []).some((part) => part?.storedName === name)) return true
+    if (model !== ignoreCurrentStonesOf && model?.stones?.storedName === name) return true
+    if (modelViewFrameFiles(model).includes(name)) return true
+    for (const snapshot of modelVersionSnapshots(model)) {
+      if (snapshot.storedName === name) return true
+      if ((snapshot.parts || []).some((part) => part?.storedName === name)) return true
+      if (snapshot.stones?.storedName === name) return true
+      if (modelViewFrameFiles(snapshot).includes(name)) return true
+    }
+  }
+  return false
+}
+
 function modelReferencesDirectKey(key) {
-  return db.models.some((model) => (
-    model.storedName === key
-    || (model.parts || []).some((part) => part.storedName === key)
-    || model.stones?.storedName === key
-  ))
+  return storedFileReferenced(key)
 }
 
 const VIEW_FRAME_AXES = ['y', 'x', 'z']
@@ -2225,27 +2468,47 @@ function modelViewFrameFiles(model) {
     .filter(Boolean)
 }
 
+function forEachModelFileEntry(model, callback) {
+  const visit = (data) => {
+    if (!data) return
+    if (data.storedName) callback('models', data.storedName, Number(data.size) || 0)
+    for (const part of data.parts || []) {
+      if (part?.storedName) callback('parts', part.storedName, Number(part.size) || 0)
+    }
+    if (data.stones?.storedName) callback('stones', data.stones.storedName, Number(data.stones.size) || 0)
+    for (const item of data.viewFrames?.files || []) {
+      if (item?.storedName) callback('frames', item.storedName, Number(item?.size) || 0)
+    }
+  }
+  visit(currentVersionData(model))
+  for (const snapshot of modelVersionSnapshots(model)) visit(snapshotVersionData(snapshot))
+}
+
 function modelStoredFiles(model) {
-  return [
-    model?.storedName,
-    ...(model?.parts || []).map((part) => part.storedName),
-    model?.stones?.storedName,
-    ...modelViewFrameFiles(model),
-  ].filter(Boolean)
+  const files = new Set()
+  forEachModelFileEntry(model, (_category, name) => {
+    if (name) files.add(name)
+  })
+  return [...files]
 }
 
 function userStorageUsage(userId) {
   const active = db.models.filter((model) => model.ownerId === userId && !model.deletedAt)
   const user = db.users.find((item) => item.id === userId)
+  const seen = new Set()
   let models = 0
   let parts = 0
   let stones = 0
   let frames = 0
   for (const model of active) {
-    models += Number(model.size) || 0
-    parts += (model.parts || []).reduce((sum, part) => sum + (Number(part.size) || 0), 0)
-    stones += Number(model.stones?.size) || 0
-    frames += (model.viewFrames?.files || []).reduce((sum, item) => sum + (Number(item?.size) || 0), 0)
+    forEachModelFileEntry(model, (category, name, size) => {
+      if (seen.has(name)) return
+      seen.add(name)
+      if (category === 'models') models += size
+      else if (category === 'parts') parts += size
+      else if (category === 'stones') stones += size
+      else if (category === 'frames') frames += size
+    })
   }
   const portfolio = (user?.portfolioWorks || []).reduce((sum, work) => sum + (Number(work?.size) || 0), 0)
   const breakdown = { models, parts, stones, frames, portfolio }
@@ -2347,10 +2610,14 @@ function ensureModelMetrics(model) {
 }
 
 function modelStorageBytes(model) {
-  return (Number(model?.size) || 0)
-    + (model?.parts || []).reduce((sum, part) => sum + (Number(part.size) || 0), 0)
-    + (Number(model?.stones?.size) || 0)
-    + (model?.viewFrames?.files || []).reduce((sum, item) => sum + (Number(item?.size) || 0), 0)
+  const seen = new Set()
+  let total = 0
+  forEachModelFileEntry(model, (_category, name, size) => {
+    if (seen.has(name)) return
+    seen.add(name)
+    total += size
+  })
+  return total
 }
 
 function modelCounts(model) {
@@ -4196,6 +4463,7 @@ app.get('/api/me/export', requireUser, (req, res) => {
       stats: model.stats,
       meshCheck: model.meshCheck,
       smoothing: model.smoothing !== false,
+      ...publicModelVersionMeta(model),
       tags: modelTagsForOutput(model),
       metrics: modelMetricsSnapshot(model),
       stones: model.stones
@@ -4716,6 +4984,7 @@ async function createModel(req, res) {
     const liveOwner = db.users.find((u) => u.id === req.user.id && !u.blocked)
     if (!liveOwner) throw new Error('account_unavailable')
 
+    const now = new Date().toISOString()
     const model = {
       id,
       ownerId: req.user.id,
@@ -4727,6 +4996,11 @@ async function createModel(req, res) {
       stats: sanitizeStats(stats),
       meshCheck: sanitizeMeshCheck(meshCheck),
       smoothing: smoothing !== false,
+      versions: [],
+      currentVersionId: crypto.randomUUID(),
+      versionCreatedAt: now,
+      versionLabel: 'Версия 1',
+      versionNote: '',
       parts: savedParts,
       stones: null,
       stonesTable: [],
@@ -4748,8 +5022,8 @@ async function createModel(req, res) {
       strictModeRequestedAt: null,
       portfolioOfferSeenAt: null,
       viewFrames: null,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: now,
+      updatedAt: now,
       comments: [],
       events: [],
       visitors: {},
@@ -4888,7 +5162,7 @@ app.get('/api/models/:id/stream', requireUser, (req, res) => {
 app.delete('/api/models/:id', requireUser, async (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
-  if (uploadLocks.has(req.user.id) || stonesLocks.has(model.id) || viewFramesLocks.has(model.id)) {
+  if (uploadLocks.has(req.user.id) || stonesLocks.has(model.id) || viewFramesLocks.has(model.id) || versionLocks.has(model.id)) {
     return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения загрузки перед удалением модели' })
   }
   model.deletedAt = new Date().toISOString()
@@ -4947,7 +5221,10 @@ app.post('/api/models/:id/duplicate', requireUser, async (req, res) => {
       return res.status(409).json({ error: 'too_many_models', message: `Достигнут лимит моделей (макс. ${MAX_MODELS_PER_USER})` })
     }
     const usage = userStorageUsage(req.user.id)
-    if (usage.usedBytes + modelStorageBytes(source) > MAX_USER_STORAGE_BYTES) {
+    const sourceCurrentBytes = (Number(source.size) || 0)
+      + (source.parts || []).reduce((sum, part) => sum + (Number(part.size) || 0), 0)
+      + (Number(source.stones?.size) || 0)
+    if (usage.usedBytes + sourceCurrentBytes > MAX_USER_STORAGE_BYTES) {
       const limitMb = Math.round(MAX_USER_STORAGE_BYTES / (1024 * 1024))
       return res.status(413).json({
         error: 'storage_quota',
@@ -5010,6 +5287,11 @@ app.post('/api/models/:id/duplicate', requireUser, async (req, res) => {
       stats: sanitizeStats(source.stats),
       meshCheck: sanitizeMeshCheck(source.meshCheck),
       smoothing: source.smoothing !== false,
+      versions: [],
+      currentVersionId: crypto.randomUUID(),
+      versionCreatedAt: now,
+      versionLabel: 'Версия 1',
+      versionNote: '',
       parts,
       stones,
       stonesTable: sanitizeStonesTable(source.stonesTable),
@@ -5058,13 +5340,417 @@ app.post('/api/models/:id/duplicate', requireUser, async (req, res) => {
   }
 })
 
+app.post('/api/models/:id/versions/presign', requireUser, async (req, res) => {
+  if (DEMO_READONLY && isDemoUser(req.user)) {
+    return res.status(403).json({ error: 'demo_readonly', message: 'В демо-режиме нельзя изменять модель.' })
+  }
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+  if (!isS3Configured()) {
+    return res.status(409).json({ error: 'direct_upload_unavailable', message: 'Прямая загрузка недоступна: S3/R2 не настроен' })
+  }
+  if (!checkRateLimit(`version-presign:${req.user.id}`, 120, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'rate_limited', message: 'Слишком много загрузок. Попробуйте позже.' })
+  }
+  const size = Number(req.body?.size)
+  if (!Number.isInteger(size) || size <= 0) {
+    return res.status(400).json({ error: 'bad_file', message: 'Некорректный размер файла' })
+  }
+  if (size > 150 * 1024 * 1024) {
+    return res.status(413).json({ error: 'too_large', message: 'Файл слишком большой (макс. 150 МБ)' })
+  }
+  if (modelVersionSnapshots(model).length + 1 >= MAX_MODEL_VERSIONS) {
+    return res.status(409).json({ error: 'too_many_versions', message: `Достигнут лимит версий модели (макс. ${MAX_MODEL_VERSIONS})` })
+  }
+  const { usedBytes } = userStorageUsage(req.user.id)
+  if (usedBytes >= MAX_USER_STORAGE_BYTES) {
+    return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище. Удалите старые модели или версии.' })
+  }
+  const pending = pendingUploadStats(req.user.id)
+  if (pending.count >= MAX_PENDING_UPLOADS || pending.bytes + size > MAX_PENDING_UPLOAD_BYTES) {
+    return res.status(429).json({
+      error: 'too_many_pending_uploads',
+      message: 'Слишком много незавершённых загрузок. Дождитесь их окончания или попробуйте позже.',
+    })
+  }
+  if (usedBytes + pending.bytes + size > MAX_USER_STORAGE_BYTES) {
+    return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище. Удалите старые модели или версии.' })
+  }
+  const key = `${directKeyPrefix(req.user.id)}-${crypto.randomUUID()}.stl`
+  trackPendingUpload(req.user.id, key, size)
+  try {
+    const uploadUrl = await presignS3Put(key, 300, size)
+    res.json({
+      key,
+      uploadUrl,
+      method: 'PUT',
+      headers: { 'Content-Type': 'model/stl' },
+      expiresIn: 300,
+    })
+  } catch (error) {
+    forgetPendingUpload(key)
+    console.error('Не удалось подготовить presigned URL для версии:', error.message)
+    res.status(502).json({ error: 'storage_unavailable', message: 'Не удалось подготовить загрузку в хранилище' })
+  }
+})
+
+app.post('/api/models/:id/versions', requireUser, versionUploadGate, jsonUpload, async (req, res) => {
+  try {
+    await createModelVersion(req, res)
+  } finally {
+    req.releaseVersionUpload?.()
+  }
+})
+
+async function createModelVersion(req, res) {
+  const model = req.versionModel
+  if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+  if (DEMO_READONLY && isDemoUser(req.user)) {
+    return res.status(403).json({ error: 'demo_readonly', message: 'В демо-режиме нельзя изменять модель.' })
+  }
+  const existingVersions = Array.isArray(model.versions) ? model.versions : []
+  if (modelVersionSnapshots(model).length + 1 >= MAX_MODEL_VERSIONS) {
+    return res.status(409).json({ error: 'too_many_versions', message: `Достигнут лимит версий модели (макс. ${MAX_MODEL_VERSIONS})` })
+  }
+  const { fileName, dataBase64, directKey, stats, meshCheck, smoothing, parts, label, note, thumbnail } = req.body || {}
+  const cleanFileName = String(fileName || 'model.stl').replace(/[\\/:*?"<>|]/g, '_').slice(0, 200) || 'model.stl'
+  const partInputs = Array.isArray(parts) ? parts : []
+  if (partInputs.length > 40) {
+    return res.status(400).json({ error: 'too_many_parts', message: 'Слишком много деталей (макс. 40)' })
+  }
+  const directMode = typeof directKey === 'string' && directKey.length > 0
+  const ownedDirectKeys = []
+  const cleanupDirectUploads = async () => {
+    const keys = ownedDirectKeys.splice(0)
+    if (keys.length === 0) return
+    await Promise.allSettled(keys.map((key) => discardPendingUpload(key)))
+  }
+
+  if (directMode) {
+    if (!isS3Configured()) {
+      return res.status(400).json({ error: 'direct_upload_unavailable', message: 'Прямая загрузка недоступна: S3/R2 не настроен' })
+    }
+    const requestedKeys = [String(directKey)]
+    for (let index = 0; index < partInputs.length; index += 1) {
+      const part = partInputs[index] || {}
+      const partKey = typeof part.storedKey === 'string' ? part.storedKey : ''
+      if (!partKey) {
+        return res.status(400).json({ error: 'bad_file', message: `Деталь ${index + 1}: не передан ключ загрузки` })
+      }
+      requestedKeys.push(partKey)
+    }
+    const seenKeys = new Set()
+    for (let index = 0; index < requestedKeys.length; index += 1) {
+      const key = requestedKeys[index]
+      if (!isValidDirectKey(req.user.id, key)) {
+        return res.status(400).json({
+          error: 'bad_key',
+          message: index === 0 ? 'Некорректный ключ загруженного файла' : `Деталь ${index}: некорректный ключ`,
+        })
+      }
+      if (seenKeys.has(key)) {
+        return res.status(400).json({ error: 'bad_key', message: 'Ключи файлов не должны повторяться' })
+      }
+      if (modelReferencesDirectKey(key)) {
+        return res.status(400).json({ error: 'bad_key', message: 'Этот файл уже используется другой моделью' })
+      }
+      seenKeys.add(key)
+    }
+    ownedDirectKeys.push(...requestedKeys)
+  }
+
+  let buffer = null
+  let storedName = null
+  let mainSize = 0
+  const decodedParts = []
+
+  if (directMode) {
+    storedName = String(directKey)
+    const info = await inspectDirectStl(storedName)
+    if (info.error === 'missing') {
+      await cleanupDirectUploads()
+      return res.status(400).json({ error: 'upload_not_found', message: 'Загруженный файл не найден в хранилище' })
+    }
+    if (info.error === 'too_large') {
+      await cleanupDirectUploads()
+      return res.status(413).json({ error: 'too_large', message: 'Файл слишком большой (макс. 150 МБ)' })
+    }
+    if (info.error === 'bad_file') {
+      await cleanupDirectUploads()
+      return res.status(400).json({ error: 'bad_file', message: 'Файл не похож на STL' })
+    }
+    mainSize = info.size
+  } else {
+    const decoded = decodeBase64Strict(dataBase64, 150 * 1024 * 1024)
+    if (decoded.error === 'too_large') {
+      return res.status(413).json({ error: 'too_large', message: 'Файл слишком большой (макс. 150 МБ)' })
+    }
+    if (!decoded.buffer) {
+      return res.status(400).json({ error: 'no_file', message: 'Не передан корректный файл модели' })
+    }
+    buffer = decoded.buffer
+    if (!looksLikeStl(buffer)) {
+      return res.status(400).json({ error: 'bad_file', message: 'Файл не похож на STL' })
+    }
+    mainSize = buffer.length
+  }
+
+  let totalSize = mainSize
+  for (let index = 0; index < partInputs.length; index += 1) {
+    const part = partInputs[index] || {}
+    if (directMode) {
+      const partKey = String(part.storedKey)
+      const info = await inspectDirectStl(partKey)
+      if (info.error === 'missing') {
+        await cleanupDirectUploads()
+        return res.status(400).json({ error: 'upload_not_found', message: `Деталь ${index + 1} не найдена в хранилище` })
+      }
+      if (info.error === 'too_large') {
+        await cleanupDirectUploads()
+        return res.status(413).json({ error: 'too_large', message: `Деталь ${index + 1} слишком большая` })
+      }
+      if (info.error === 'bad_file') {
+        await cleanupDirectUploads()
+        return res.status(400).json({ error: 'bad_file', message: `Деталь ${index + 1} не похожа на STL` })
+      }
+      totalSize += info.size
+      if (totalSize > MAX_MODEL_VERSION_FILES_BYTES) {
+        await cleanupDirectUploads()
+        return res.status(413).json({ error: 'too_large', message: 'Суммарный размер модели и деталей больше 200 МБ' })
+      }
+      decodedParts.push({ part, index, storedKey: partKey, size: info.size })
+      continue
+    }
+    if (typeof part.dataBase64 !== 'string' || part.dataBase64.length < 100) continue
+    const decodedPart = decodeBase64Strict(part.dataBase64, 150 * 1024 * 1024)
+    if (decodedPart.error === 'too_large') {
+      return res.status(413).json({ error: 'too_large', message: 'Деталь слишком большая' })
+    }
+    if (!decodedPart.buffer || !looksLikeStl(decodedPart.buffer)) {
+      return res.status(400).json({ error: 'bad_file', message: `Деталь ${index + 1} не похожа на STL` })
+    }
+    totalSize += decodedPart.buffer.length
+    if (totalSize > MAX_MODEL_VERSION_FILES_BYTES) {
+      return res.status(413).json({ error: 'too_large', message: 'Суммарный размер модели и деталей больше 200 МБ' })
+    }
+    decodedParts.push({ part, index, buffer: decodedPart.buffer, size: decodedPart.buffer.length })
+  }
+  const usedBytes = userStorageUsage(req.user.id).usedBytes
+  if (usedBytes + totalSize > MAX_USER_STORAGE_BYTES) {
+    await cleanupDirectUploads()
+    const limitMb = Math.round(MAX_USER_STORAGE_BYTES / (1024 * 1024))
+    return res.status(413).json({
+      error: 'storage_quota',
+      message: `Недостаточно места в хранилище (лимит ${limitMb} МБ на аккаунт). Удалите старые модели или версии.`,
+    })
+  }
+
+  const accountOwner = db.users.find((u) => u.id === req.user.id)
+  if (!accountOwner || accountOwner.blocked) {
+    await cleanupDirectUploads()
+    return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт недоступен', reason: accountOwner?.blockedReason || '' })
+  }
+
+  const versionId = crypto.randomUUID()
+  const snapshotId = model.currentVersionId || crypto.randomUUID()
+  const now = new Date().toISOString()
+  const cleanLabel = cleanVersionText(label, 80) || `Версия ${existingVersions.length + 2}`
+  const cleanNote = cleanVersionText(note, 400)
+  const snapshotViewFrames = model.viewFrames && Array.isArray(model.viewFrames.files) && model.viewFrames.files.length
+    ? {
+        width: model.viewFrames.width,
+        height: model.viewFrames.height,
+        updatedAt: model.viewFrames.updatedAt || null,
+        ...(model.viewFrames.projectionCounts ? { projectionCounts: { ...model.viewFrames.projectionCounts } } : {}),
+        ...(model.viewFrames.orbit ? { orbit: { ...model.viewFrames.orbit } } : {}),
+        aiProtection: model.viewFrames.aiProtection !== false,
+        files: model.viewFrames.files
+          .filter((item) => item?.storedName)
+          .map((item) => ({
+            storedName: item.storedName,
+            size: Number(item.size) || 0,
+            mime: item.mime || 'image/webp',
+          })),
+      }
+    : null
+  const snapshot = {
+    id: snapshotId,
+    label: currentVersionLabelOf(model),
+    note: cleanVersionText(model.versionNote, 400),
+    createdAt: currentVersionCreatedAtOf(model),
+    savedAt: now,
+    fileName: model.fileName,
+    storedName: model.storedName,
+    size: Number(model.size) || 0,
+    stats: cloneJsonValue(model.stats),
+    meshCheck: cloneJsonValue(model.meshCheck),
+    smoothing: model.smoothing !== false,
+    parts: (model.parts || []).map((part) => ({
+      id: part.id,
+      name: part.name,
+      fileName: part.fileName,
+      storedName: part.storedName,
+      size: Number(part.size) || 0,
+      stats: cloneJsonValue(part.stats),
+      meshCheck: cloneJsonValue(part.meshCheck),
+    })),
+    stones: model.stones?.storedName
+      ? {
+          storedName: model.stones.storedName,
+          fileName: model.stones.fileName,
+          size: Number(model.stones.size) || 0,
+          createdAt: model.stones.createdAt || null,
+        }
+      : null,
+    stonesTable: sanitizeStonesTable(model.stonesTable),
+    viewFrames: snapshotViewFrames,
+  }
+
+  const savedNewFiles = []
+  const previous = {
+    versions: model.versions,
+    currentVersionId: model.currentVersionId,
+    versionLabel: model.versionLabel,
+    versionNote: model.versionNote,
+    versionCreatedAt: model.versionCreatedAt,
+    fileName: model.fileName,
+    storedName: model.storedName,
+    size: model.size,
+    stats: model.stats,
+    meshCheck: model.meshCheck,
+    smoothing: model.smoothing,
+    parts: model.parts,
+    viewFrames: model.viewFrames,
+    thumbnail: model.thumbnail,
+    updatedAt: model.updatedAt,
+  }
+  let committed = false
+  try {
+    if (!directMode) {
+      storedName = `${model.id}-v-${versionId}.stl`
+      await saveUploadFile(storedName, buffer)
+      savedNewFiles.push(storedName)
+    }
+
+    const newParts = []
+    for (const item of decodedParts) {
+      const { part, index } = item
+      const partId = crypto.randomUUID()
+      let partStoredName
+      if (directMode) {
+        partStoredName = item.storedKey
+      } else {
+        partStoredName = `${model.id}-v-${versionId}-part-${partId}.stl`
+        await saveUploadFile(partStoredName, item.buffer)
+        savedNewFiles.push(partStoredName)
+      }
+      const partFileName = String(part.fileName || `part-${index + 1}.stl`).replace(/[\\/:*?"<>|]/g, '_').slice(0, 200)
+      const partName = String(part.name || partFileName.replace(/\.stl$/i, '') || `Деталь ${index + 1}`).trim().slice(0, 160)
+      newParts.push({
+        id: partId,
+        name: partName,
+        fileName: partFileName,
+        storedName: partStoredName,
+        size: item.size,
+        stats: sanitizeStats(part.stats),
+        meshCheck: sanitizeMeshCheck(part.meshCheck),
+      })
+    }
+
+    const liveOwner = db.users.find((u) => u.id === req.user.id && !u.blocked)
+    if (!liveOwner) throw new Error('account_unavailable')
+
+    model.versions = [...existingVersions, snapshot]
+    model.currentVersionId = versionId
+    model.versionLabel = cleanLabel
+    model.versionNote = cleanNote
+    model.versionCreatedAt = now
+    model.fileName = cleanFileName
+    model.storedName = storedName
+    model.size = mainSize
+    model.stats = sanitizeStats(stats)
+    model.meshCheck = sanitizeMeshCheck(meshCheck)
+    if (typeof smoothing === 'boolean') model.smoothing = smoothing
+    model.parts = newParts
+    model.viewFrames = null
+    if (typeof thumbnail === 'string' && thumbnail) {
+      const nextThumbnail = sanitizeImageDataUrl(thumbnail, MAX_THUMBNAIL_LENGTH)
+      if (nextThumbnail) model.thumbnail = nextThumbnail
+    }
+    model.updatedAt = now
+    for (const key of ownedDirectKeys) forgetPendingUpload(key)
+    save()
+    committed = true
+    try {
+      await flushRemoteSave()
+    } catch (error) {
+      console.error('Не удалось сохранить версию модели в Postgres (будет повтор):', error.message)
+    }
+    broadcastModel(model, { kind: 'model-updated' })
+    res.json({ ok: true, model: publicModel(model, req.user) })
+  } catch (error) {
+    if (!committed) {
+      Object.assign(model, previous)
+      if (previous.versions === undefined) delete model.versions
+      await Promise.allSettled(savedNewFiles.map((name) => deleteUploadFile(name)))
+      await cleanupDirectUploads()
+    }
+    console.error('Не удалось сохранить версию модели:', error.message)
+    if (!res.headersSent) {
+      const blocked = error.message === 'account_unavailable'
+      const blockedUser = db.users.find((u) => u.id === req.user?.id)
+      res.status(blocked ? 403 : 500).json(blocked
+        ? { error: 'account_blocked', message: 'Аккаунт недоступен', reason: blockedUser?.blockedReason || '' }
+        : { error: 'server_error', message: 'Не удалось сохранить версию модели' })
+    }
+  }
+}
+
+app.delete('/api/models/:id/versions/:versionId', requireUser, async (req, res) => {
+  if (DEMO_READONLY && isDemoUser(req.user)) {
+    return res.status(403).json({ error: 'demo_readonly', message: 'В демо-режиме нельзя изменять модель.' })
+  }
+  const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
+  if (!model) return res.status(404).json({ error: 'not_found', message: 'Модель не найдена' })
+  const versionId = String(req.params.versionId || '')
+  if (versionId === currentVersionIdOf(model)) {
+    return res.status(400).json({ error: 'cannot_delete_current', message: 'Нельзя удалить текущую версию модели' })
+  }
+  const snapshots = Array.isArray(model.versions) ? model.versions : []
+  const snapshotIndex = snapshots.findIndex((item) => item?.id === versionId)
+  if (snapshotIndex < 0) return res.status(404).json({ error: 'version_not_found', message: 'Версия не найдена' })
+  if (uploadLocks.has(req.user.id) || versionLocks.has(model.id) || viewFramesLocks.has(model.id) || stonesLocks.has(model.id)) {
+    return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения операции с моделью' })
+  }
+  versionLocks.add(model.id)
+  try {
+    const [removed] = model.versions.splice(snapshotIndex, 1)
+    model.updatedAt = new Date().toISOString()
+    save()
+    const candidates = versionDataStoredFiles(snapshotVersionData(removed))
+    const toDelete = candidates.filter((name) => !storedFileReferenced(name))
+    broadcastModel(model, { kind: 'model-updated' })
+    await Promise.allSettled(toDelete.map((name) => deleteUploadFile(name)))
+    try {
+      await flushRemoteSave()
+    } catch (error) {
+      console.error('Не удалось сохранить удаление версии в Postgres:', error.message)
+    }
+    res.json({ ok: true, model: publicModel(model, req.user) })
+  } finally {
+    versionLocks.delete(model.id)
+  }
+})
+
 app.get('/api/models/:id/model', requireUser, async (req, res) => {
   if (DEMO_READONLY && isDemoUser(req.user)) {
     return res.status(403).json({ error: 'demo_readonly', message: 'В демо-режиме исходный файл из кабинета недоступен — используйте публичную демо-ссылку.' })
   }
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
-  const resolved = resolveModelFile(model, req.query.part)
+  const selectedVersion = resolveModelVersion(model, req.query.version)
+  if (!selectedVersion) return res.status(404).json({ error: 'version_not_found', message: 'Версия не найдена' })
+  const resolved = resolveModelFile(selectedVersion.data, req.query.part)
   if (!resolved) return res.status(404).json({ error: 'part_not_found' })
   const localFile = await ensureLocalFile(resolved.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing' })
@@ -5197,7 +5883,8 @@ app.post('/api/models/:id/view-frames', requireUser, viewFramesGate, jsonFrames,
     model.updatedAt = model.viewFrames.updatedAt
     save()
     broadcastModel(model, { kind: 'model-updated' })
-    await Promise.allSettled(oldFiles.map((name) => deleteUploadFile(name)))
+    const removableOldFiles = oldFiles.filter((name) => !storedFileReferenced(name))
+    await Promise.allSettled(removableOldFiles.map((name) => deleteUploadFile(name)))
     res.json({
       ok: true,
       viewFrames: modelViewFramesSummary(model),
@@ -5249,6 +5936,7 @@ app.get('/api/models/:id/export/archive', requireUser, async (req, res) => {
   }
 
   const parts = []
+  const versions = []
   let mainEntryName = ''
   let stonesEntry = null
   try {
@@ -5274,6 +5962,54 @@ app.get('/api/models/:id/export/archive', requireUser, async (req, res) => {
         createdAt: model.stones.createdAt || null,
         archivePath,
       }
+    }
+    const rawVersions = Array.isArray(model.versions) ? model.versions : []
+    for (let index = 0; index < rawVersions.length; index += 1) {
+      const snapshot = rawVersions[index]
+      if (!snapshot || typeof snapshot !== 'object' || !snapshot.id) continue
+      const safeVersionId = /^[A-Za-z0-9_-]{1,80}$/.test(String(snapshot.id)) ? String(snapshot.id) : `version-${index + 1}`
+      const versionPrefix = `versions/${safeVersionId}`
+      const versionParts = []
+      const versionEntry = {
+        id: snapshot.id,
+        label: snapshot.label || `Версия ${index + 1}`,
+        note: snapshot.note || '',
+        isCurrent: false,
+        createdAt: snapshot.createdAt || null,
+        savedAt: snapshot.savedAt || null,
+        fileName: snapshot.fileName,
+        size: snapshot.size,
+        smoothing: snapshot.smoothing !== false,
+        stats: snapshot.stats || null,
+        meshCheck: snapshot.meshCheck || null,
+        parts: versionParts,
+        stones: null,
+        stonesTable: sanitizeStonesTable(snapshot.stonesTable),
+        archivePath: await addSourceFile(`${versionPrefix}/files`, snapshot.storedName, snapshot.fileName, 'model.stl'),
+      }
+      for (let partIndex = 0; partIndex < (snapshot.parts || []).length; partIndex += 1) {
+        const part = snapshot.parts[partIndex] || {}
+        const archivePath = await addSourceFile(`${versionPrefix}/parts`, part.storedName, part.fileName, `part-${partIndex + 1}.stl`)
+        versionParts.push({
+          id: part.id,
+          name: part.name,
+          fileName: part.fileName,
+          size: part.size,
+          stats: part.stats || null,
+          meshCheck: part.meshCheck || null,
+          archivePath,
+        })
+      }
+      if (snapshot.stones?.storedName) {
+        const archivePath = await addSourceFile(`${versionPrefix}/stones`, snapshot.stones.storedName, snapshot.stones.fileName, 'stones.stl')
+        versionEntry.stones = {
+          fileName: snapshot.stones.fileName,
+          size: snapshot.stones.size,
+          createdAt: snapshot.stones.createdAt || null,
+          archivePath,
+        }
+      }
+      versions.push(versionEntry)
     }
   } catch (error) {
     if (error?.code === 'file_missing') {
@@ -5330,6 +6066,11 @@ app.get('/api/models/:id/export/archive', requireUser, async (req, res) => {
       parts,
       stones: stonesEntry,
       stonesTable: sanitizeStonesTable(model.stonesTable),
+      currentVersionId: currentVersionIdOf(model),
+      versionLabel: currentVersionLabelOf(model),
+      versionNote: cleanVersionText(model.versionNote, 400),
+      versionCreatedAt: currentVersionCreatedAtOf(model),
+      versions,
       counts: modelCounts(model),
       metrics: modelMetricsSnapshot(model),
       share: {
@@ -5357,6 +6098,7 @@ app.get('/api/models/:id/export/archive', requireUser, async (req, res) => {
     '- files/ — исходный STL модели;',
     '- parts/ — исходные STL деталей (если есть);',
     '- stones/ — исходный STL камней (если загружен);',
+    '- versions/ — исходные STL предыдущих версий модели (если есть);',
     '- comments/ — рисунки к правкам (если есть).',
     '',
     'Файлы STL в архиве — исходные: без водяных знаков и без компенсации усадки.',
@@ -5395,11 +6137,14 @@ app.get('/api/models/:id/stones', requireUser, async (req, res) => {
   }
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
-  if (!model.stones?.storedName) return res.status(404).json({ error: 'stones_not_found', message: 'Камни не загружены' })
-  const localFile = await ensureLocalFile(model.stones.storedName)
+  const selectedVersion = resolveModelVersion(model, req.query.version)
+  if (!selectedVersion) return res.status(404).json({ error: 'version_not_found', message: 'Версия не найдена' })
+  const selectedStones = selectedVersion.data.stones
+  if (!selectedStones?.storedName) return res.status(404).json({ error: 'stones_not_found', message: 'Камни не загружены' })
+  const localFile = await ensureLocalFile(selectedStones.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл камней не найден' })
   res.setHeader('Content-Type', 'model/stl')
-  res.setHeader('Content-Disposition', contentDisposition(model.stones.fileName || 'stones.stl', true))
+  res.setHeader('Content-Disposition', contentDisposition(selectedStones.fileName || 'stones.stl', true))
   res.sendFile(localFile)
 })
 
@@ -5420,7 +6165,11 @@ app.post('/api/models/:id/stones/presign', requireUser, async (req, res) => {
     return res.status(413).json({ error: 'too_large', message: `Файл камней слишком большой (макс. ${Math.round(MAX_STONES_BYTES / (1024 * 1024))} МБ)` })
   }
   const { usedBytes } = userStorageUsage(req.user.id)
-  const usedWithoutOld = Math.max(0, usedBytes - (Number(model.stones?.size) || 0))
+  const oldStonesName = model.stones?.storedName || null
+  const oldStonesBytes = oldStonesName && !storedFileReferenced(oldStonesName, { ignoreCurrentStonesOf: model })
+    ? (Number(model.stones?.size) || 0)
+    : 0
+  const usedWithoutOld = Math.max(0, usedBytes - oldStonesBytes)
   if (usedWithoutOld >= MAX_USER_STORAGE_BYTES) {
     return res.status(413).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище. Удалите старые модели.' })
   }
@@ -5517,7 +6266,11 @@ app.post('/api/models/:id/stones', requireUser, stonesUploadGate, jsonStones, as
       return res.status(404).json({ error: 'not_found', message: 'Модель или аккаунт уже удалены' })
     }
     const { usedBytes } = userStorageUsage(req.user.id)
-    const usedWithoutOld = Math.max(0, usedBytes - (Number(model.stones?.size) || 0))
+    const previousStonesName = model.stones?.storedName || null
+    const previousStonesBytes = previousStonesName && !storedFileReferenced(previousStonesName, { ignoreCurrentStonesOf: model })
+      ? (Number(model.stones?.size) || 0)
+      : 0
+    const usedWithoutOld = Math.max(0, usedBytes - previousStonesBytes)
     if (usedWithoutOld + size > MAX_USER_STORAGE_BYTES) {
       await cleanupNew()
       const limitMb = Math.round(MAX_USER_STORAGE_BYTES / (1024 * 1024))
@@ -5537,7 +6290,7 @@ app.post('/api/models/:id/stones', requireUser, stonesUploadGate, jsonStones, as
     if (directMode) forgetPendingUpload(storedName)
     save()
     committed = true
-    if (oldStoredName && oldStoredName !== model.stones.storedName) {
+    if (oldStoredName && oldStoredName !== model.stones.storedName && !storedFileReferenced(oldStoredName)) {
       try {
         await deleteUploadFile(oldStoredName)
       } catch (error) {
@@ -5569,7 +6322,7 @@ app.delete('/api/models/:id/stones', requireUser, async (req, res) => {
     model.updatedAt = new Date().toISOString()
     save()
     broadcastModel(model, { kind: 'model-updated' })
-    if (storedName) {
+    if (storedName && !storedFileReferenced(storedName)) {
       try {
         await deleteUploadFile(storedName)
       } catch (error) {
@@ -6341,23 +7094,62 @@ function strictModelDimensions(model) {
   return { x, y, z }
 }
 
-function strictPublicModelPayload(model, { includeComments = true } = {}) {
+function strictPublicModelPayload(model, { includeComments = true, version = null } = {}) {
   // Производные габариты/объём/проверка сетки в защищённом 2D-режиме не нужны
   // просмотрщику и не должны раскрывать размеры изделия.
+  const selected = version || resolveModelVersion(model)
+  const data = selected?.data || currentVersionData(model)
   return {
     name: model.name,
     createdAt: model.createdAt,
     ownerName: model.ownerName,
-    smoothing: model.smoothing !== false,
+    smoothing: data.smoothing !== false,
     downloadsDisabled: true,
     strictMode: true,
     aiProtection: model.shareAiProtection !== false,
-    dimensions: strictModelDimensions(model),
-    hasStones: Boolean(model.stones),
-    stonesTable: sanitizeStonesTable(model.stonesTable),
-    viewFrames: modelViewFramesSummary(model),
+    dimensions: strictModelDimensions(data),
+    hasStones: Boolean(data.stones),
+    stonesTable: sanitizeStonesTable(data.stonesTable),
+    viewFrames: modelViewFramesSummary({ viewFrames: data.viewFrames }),
     strictRequested: Boolean(model.strictModeRequestedAt),
+    ...publicModelVersionMeta(model, { strict: true }),
+    selectedVersionId: selected?.id || currentVersionIdOf(model),
     ...(includeComments ? { comments: strictPublicComments(model) } : {}),
+  }
+}
+
+function publicMetaModelPayload(model, selectedVersion, { token, portfolioView = false } = {}) {
+  const data = selectedVersion.data
+  return {
+    name: model.name,
+    fileName: data.fileName,
+    size: data.size,
+    stats: data.stats,
+    meshCheck: data.meshCheck,
+    createdAt: model.createdAt,
+    ownerName: model.ownerName,
+    ownerId: portfolioView ? model.ownerId : undefined,
+    smoothing: data.smoothing !== false,
+    downloadsDisabled: Boolean(model.shareDownloadsDisabled),
+    hasStones: Boolean(data.stones),
+    stones: data.stones
+      ? { fileName: data.stones.fileName, size: data.stones.size, createdAt: data.stones.createdAt }
+      : null,
+    stonesTable: sanitizeStonesTable(data.stonesTable),
+    fileUrl: `/api/public/${token}/model`,
+    parts: (data.parts || []).map((part) => ({
+      id: part.id,
+      name: part.name,
+      fileName: part.fileName,
+      size: part.size,
+      stats: part.stats,
+      meshCheck: part.meshCheck,
+    })),
+    comments: portfolioView
+      ? []
+      : (model.comments || []).filter((comment) => !comment.hidden).map(publicComment),
+    ...publicModelVersionMeta(model),
+    selectedVersionId: selectedVersion.id,
   }
 }
 
@@ -6379,6 +7171,10 @@ app.get('/api/public/:token', async (req, res) => {
     || !checkRateLimit(`public-meta-model:${model.id}`, 3000, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
+  const selectedVersion = resolveModelVersion(model, req.query.version)
+  if (!selectedVersion) {
+    return res.status(404).json({ error: 'version_not_found', message: 'Версия не найдена' })
+  }
   if (preview || portfolioView || ownerPreview) {
     if (model.shareStrictMode) {
       return res.json({
@@ -6388,7 +7184,7 @@ app.get('/api/public/:token', async (req, res) => {
         portfolioView: portfolioView || undefined,
         ownerPreview: ownerPreview || undefined,
         framesToken: createFramesToken(model, visitorId),
-        model: strictPublicModelPayload(model, { includeComments: !portfolioView }),
+        model: strictPublicModelPayload(model, { includeComments: !portfolioView, version: selectedVersion }),
         visitor: null,
       })
     }
@@ -6404,35 +7200,10 @@ app.get('/api/public/:token', async (req, res) => {
       adminPreview: preview || undefined,
       portfolioView: portfolioView || undefined,
       ownerPreview: ownerPreview || undefined,
-      model: {
-        name: model.name,
-        fileName: model.fileName,
-        size: model.size,
-        stats: model.stats,
-        meshCheck: model.meshCheck,
-        createdAt: model.createdAt,
-        ownerName: model.ownerName,
-        ownerId: portfolioView ? model.ownerId : undefined,
-        smoothing: model.smoothing !== false,
-        downloadsDisabled: Boolean(model.shareDownloadsDisabled),
-        hasStones: Boolean(model.stones),
-        stones: model.stones
-          ? { fileName: model.stones.fileName, size: model.stones.size, createdAt: model.stones.createdAt }
-          : null,
-        stonesTable: sanitizeStonesTable(model.stonesTable),
-        fileUrl: `/api/public/${req.params.token}/model`,
-        parts: (model.parts || []).map((part) => ({
-          id: part.id,
-          name: part.name,
-          fileName: part.fileName,
-          size: part.size,
-          stats: part.stats,
-          meshCheck: part.meshCheck,
-        })),
-        comments: portfolioView
-          ? []
-          : (model.comments || []).filter((comment) => !comment.hidden).map(publicComment),
-      },
+      model: publicMetaModelPayload(model, selectedVersion, {
+        token: req.params.token,
+        portfolioView,
+      }),
       visitor: null,
     })
   }
@@ -6453,7 +7224,7 @@ app.get('/api/public/:token', async (req, res) => {
       strictMode: true,
       demoLink: isDemoLinkModel(model),
       framesToken: createFramesToken(model, visitorId),
-      model: strictPublicModelPayload(model),
+      model: strictPublicModelPayload(model, { version: selectedVersion }),
       visitor: visitor ? { label: visitor.label } : null,
     })
   }
@@ -6467,32 +7238,7 @@ app.get('/api/public/:token', async (req, res) => {
     viewerToken,
     stonesToken,
     demoLink: isDemoLinkModel(model),
-    model: {
-      name: model.name,
-      fileName: model.fileName,
-      size: model.size,
-      stats: model.stats,
-      meshCheck: model.meshCheck,
-      createdAt: model.createdAt,
-      ownerName: model.ownerName,
-      smoothing: model.smoothing !== false,
-      downloadsDisabled: Boolean(model.shareDownloadsDisabled),
-      hasStones: Boolean(model.stones),
-      stones: model.stones
-        ? { fileName: model.stones.fileName, size: model.stones.size, createdAt: model.stones.createdAt }
-        : null,
-      stonesTable: sanitizeStonesTable(model.stonesTable),
-      fileUrl: `/api/public/${model.shareToken}/model`,
-      parts: (model.parts || []).map((part) => ({
-        id: part.id,
-        name: part.name,
-        fileName: part.fileName,
-        size: part.size,
-        stats: part.stats,
-        meshCheck: part.meshCheck,
-      })),
-      comments: (model.comments || []).filter((comment) => !comment.hidden).map(publicComment),
-    },
+    model: publicMetaModelPayload(model, selectedVersion, { token: model.shareToken || req.params.token }),
     visitor: visitor ? { label: visitor.label } : null,
   })
 })
@@ -6518,7 +7264,11 @@ app.get('/api/public/:token/view/:index', async (req, res) => {
     || (visitorId && !checkRateLimit(`public-view-visitor:${model.id}:${visitorId}`, 360, 10 * 60 * 1000))) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
-  const frames = Array.isArray(model.viewFrames?.files) ? model.viewFrames.files : []
+  const selectedVersion = resolveModelVersion(model, req.query.version)
+  if (!selectedVersion) {
+    return res.status(404).json({ error: 'version_not_found', message: 'Версия не найдена' })
+  }
+  const frames = Array.isArray(selectedVersion.data.viewFrames?.files) ? selectedVersion.data.viewFrames.files : []
   const index = Number(req.params.index)
   if (!Number.isInteger(index) || index < 0 || index >= frames.length) {
     return res.status(404).json({ error: 'frame_not_found', message: 'Кадр не найден' })
@@ -6631,9 +7381,13 @@ app.get('/api/public/:token/model', async (req, res) => {
       return res.status(429).json({ error: 'rate_limited', message: 'Слишком много скачиваний. Попробуйте позже.' })
     }
   }
+  const selectedVersion = resolveModelVersion(model, req.query.version)
+  if (!selectedVersion) {
+    return res.status(404).json({ error: 'version_not_found', message: 'Версия не найдена' })
+  }
   const viewerToken = downloadRequested ? null : requireViewerSession(req, res, model, visitorId)
   if (!downloadRequested && !viewerToken) return
-  const resolved = resolveModelFile(model, req.query.part)
+  const resolved = resolveModelFile(selectedVersion.data, req.query.part)
   if (!resolved) return res.status(404).json({ error: 'part_not_found' })
   const localFile = await ensureLocalFile(resolved.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing' })
@@ -6671,7 +7425,12 @@ app.get('/api/public/:token/stones', async (req, res) => {
   if (!checkRateLimit(`public-stones:${req.ip}`, 600, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' })
   }
-  if (!model.stones?.storedName) {
+  const selectedVersion = resolveModelVersion(model, req.query.version)
+  if (!selectedVersion) {
+    return res.status(404).json({ error: 'version_not_found', message: 'Версия не найдена' })
+  }
+  const selectedStones = selectedVersion.data.stones
+  if (!selectedStones?.storedName) {
     return res.status(404).json({ error: 'stones_not_found', message: 'Камни не загружены' })
   }
   const previewView = req.publicAccess === 'preview'
@@ -6688,7 +7447,7 @@ app.get('/api/public/:token/stones', async (req, res) => {
   }
   const viewerToken = requireViewerSession(req, res, model, visitorId, 'stones')
   if (!viewerToken) return
-  const localFile = await ensureLocalFile(model.stones.storedName)
+  const localFile = await ensureLocalFile(selectedStones.storedName)
   if (!localFile) return res.status(404).json({ error: 'file_missing', message: 'Файл камней не найден' })
   const previewMark = `JewelCast preview | visitor:${visitorId.slice(0, 16)} | link:${req.params.token.slice(0, 8)}${ownerPreview ? ' | owner-preview' : ''} | stones`
   await streamProtectedPreview(res, localFile, viewerToken, previewMark)
@@ -7767,7 +8526,7 @@ app.use('/api/admin', requireAdmin, createAdminRouter({
   closeModelStreams,
   checkRateLimit,
   revokeUserSecrets: (user) => revokeUserPendingSecrets(user),
-  isModelUploadBusy: (model) => uploadLocks.has(model.ownerId) || stonesLocks.has(model.id) || viewFramesLocks.has(model.id) || activeLargeUploads.has(model.ownerId),
+  isModelUploadBusy: (model) => uploadLocks.has(model.ownerId) || stonesLocks.has(model.id) || viewFramesLocks.has(model.id) || versionLocks.has(model.id) || activeLargeUploads.has(model.ownerId),
   getDiagnostics: adminDiagnostics,
   runMaintenance,
   sendAdminTestEmail,

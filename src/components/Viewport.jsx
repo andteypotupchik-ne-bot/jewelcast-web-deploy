@@ -709,6 +709,12 @@ function Viewport({
   onExportError = null,
 }) {
   const modelUrl = useStore((s) => s.modelUrl)
+  const compareModelUrl = useStore((s) => s.compareModelUrl)
+  const compareInfo = useStore((s) => s.compareInfo)
+  const compareMix = useStore((s) => s.compareMix)
+  const setCompareMix = useStore((s) => s.setCompareMix)
+  const clearCompare = useStore((s) => s.clearCompare)
+  const modelMeshCheck = useStore((s) => s.modelMeshCheck)
   const stonesUrl = useStore((s) => s.stonesUrl)
   const viewMode = useStore((s) => s.viewMode)
   const activeTool = useStore((s) => s.activeTool)
@@ -718,9 +724,27 @@ function Viewport({
   const clippingAxis = useStore((s) => s.clippingAxis)
   const clippingInverted = useStore((s) => s.clippingInverted)
   const resetCamera = useStore((s) => s.resetCamera)
-  const modelStats = useStore((s) => s.modelStats)
   const dfmHeatmap = useStore((s) => s.dfmHeatmap)
   const modelGeometryState = useSTLGeometry(modelUrl)
+  const compareGeometryState = useSTLGeometry(compareModelUrl)
+  const compareDiff = useMemo(() => {
+    if (!compareInfo || !compareModelUrl) return null
+    const curVol = Number(modelStats?.volume) || 0
+    const oldVol = Number(compareInfo?.stats?.volume) || 0
+    const mat = materials.find((m) => m.id === activeMaterialId) || materials[0]
+    const density = Number(mat?.density) || 10.4
+    const curW = (curVol / 1000) * density
+    const oldW = (oldVol / 1000) * density
+    const curWall = Number(modelMeshCheck?.minWallThickness)
+    const oldWall = Number(compareInfo?.meshCheck?.minWallThickness)
+    return {
+      label: compareInfo.label || 'Прошлая версия',
+      volDelta: curVol > 0 && oldVol > 0 ? curVol - oldVol : null,
+      weightDelta: curVol > 0 && oldVol > 0 ? curW - oldW : null,
+      oldWall: Number.isFinite(oldWall) && oldWall > 0 ? oldWall : null,
+      curWall: Number.isFinite(curWall) && curWall > 0 ? curWall : null,
+    }
+  }, [compareInfo, compareModelUrl, modelStats, modelMeshCheck, materials, activeMaterialId])
   const stonesGeometryState = useSTLGeometry(stonesUrl)
   const modelGeometry = modelGeometryState.geometry
   const stonesGeometry = stonesGeometryState.geometry
@@ -772,6 +796,43 @@ function Viewport({
         </div>
       )}
 
+      {compareModelUrl && (
+        <div className="absolute left-1/2 -translate-x-1/2 z-20 w-[min(92vw,420px)] rounded-xl border border-border bg-panel/95 backdrop-blur-md px-3.5 py-2.5 shadow-xl" style={{ bottom: 'calc(96px + env(safe-area-inset-bottom, 0px))' }}>
+          <div className="flex items-center justify-between gap-2 text-[11px] text-muted mb-1">
+            <span className="text-amber-300 font-medium truncate">Было{compareDiff?.label ? ` (${compareDiff.label})` : ''}</span>
+            <span className="text-sky-300 font-medium shrink-0">Стало</span>
+            <button
+              type="button"
+              onClick={() => clearCompare?.()}
+              className="px-2 py-0.5 rounded border border-border text-[10px] text-muted hover:text-white hover:border-silver/40 transition shrink-0"
+            >
+              Скрыть
+            </button>
+          </div>
+          <input
+            type="range"
+            min="0"
+            max="100"
+            value={Number(compareMix) || 50}
+            onChange={(event) => setCompareMix?.(Number(event.target.value))}
+            aria-label="Смешение Было / Стало"
+            className="w-full h-9 accent-sky-400 cursor-pointer"
+          />
+          {compareDiff && (compareDiff.weightDelta != null || (compareDiff.oldWall != null && compareDiff.curWall != null)) && (
+            <div className="mt-1 flex items-center justify-center gap-3 flex-wrap text-[11px] text-muted">
+              {compareDiff.weightDelta != null && (
+                <span>Вес: <strong className="text-silver">{compareDiff.weightDelta >= 0 ? '+' : ''}{compareDiff.weightDelta.toFixed(2)} г</strong></span>
+              )}
+              {compareDiff.volDelta != null && (
+                <span>Объём: <strong className="text-silver">{compareDiff.volDelta >= 0 ? '+' : ''}{compareDiff.volDelta.toFixed(1)} мм³</strong></span>
+              )}
+              {compareDiff.oldWall != null && compareDiff.curWall != null && (
+                <span>Мин. стенка: <strong className="text-silver">{compareDiff.oldWall.toFixed(2)} → {compareDiff.curWall.toFixed(2)} мм</strong></span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       <ViewportBoundary onRetry={restartCanvas}>
         <Canvas
           key={canvasEpoch}
@@ -801,7 +862,7 @@ function Viewport({
 
           <Center>
             {modelUrl ? (
-              modelGeometry ? (
+              modelGeometry && !compareModelUrl ? (
                 <ModelViewer
                   geometry={modelGeometry}
                   stonesGeometry={stonesGeometry}
@@ -820,7 +881,18 @@ function Viewport({
                   dfmThickness={dfmState.status === 'ready' ? dfmState.thickness : null}
                 />
               ) : null
-            ) : fallbackTestObject ? (
+            ) : null}
+            {compareModelUrl && compareGeometryState.geometry ? (
+              <mesh geometry={compareGeometryState.geometry}>
+                <meshStandardMaterial color="#f59e0b" transparent opacity={Math.max(0.12, (100 - (Number(compareMix) || 50)) / 100)} depthWrite={false} />
+              </mesh>
+            ) : null}
+            {compareModelUrl && modelGeometry ? (
+              <mesh geometry={modelGeometry}>
+                <meshStandardMaterial color="#38bdf8" transparent opacity={Math.max(0.12, (Number(compareMix) || 50) / 100)} depthWrite={false} />
+              </mesh>
+            ) : null}
+            {!modelUrl && fallbackTestObject ? (
               <TestObject
                 viewMode={viewMode}
                 clippingEnabled={clippingEnabled}
@@ -1093,8 +1165,6 @@ function ModelViewer({
   dfmThickness = null,
 }) {
   const invalidate = useThree((s) => s.invalidate)
-  const activeMaterialId = useStore((s) => s.activeMaterialId)
-  const materials = useStore((s) => s.materials)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
   const color = activeMaterial?.color || '#C0C5CE'
 

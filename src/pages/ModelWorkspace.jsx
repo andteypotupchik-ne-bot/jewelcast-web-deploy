@@ -19,17 +19,20 @@ import AnalyticsPanel from '../components/viewer/AnalyticsPanel'
 import ModelInfoPanel from '../components/viewer/ModelInfoPanel'
 import ViewerDock from '../components/viewer/ViewerDock'
 import PartSwitcher from '../components/viewer/PartSwitcher'
+import { VersionsPanel, VersionUploadModal } from '../components/viewer/VersionsPanel'
 import { Badge, Spinner } from '../components/ui/Bits'
 import { downloadSTL, shrinkFactor } from '../utils'
 import {
   ArrowLeftIcon, LinkIcon, DownloadIcon, TrashIcon, MessageIcon, EyeIcon, ChartIcon,
   CloseIcon, RulerIcon, HomeIcon, CheckIcon, MoreIcon, DiamondIcon, CopyIcon, CubeIcon, ChevronDownIcon,
+  ClockIcon,
 } from '../components/ui/icons'
 
 const TABS = [
   { id: 'info', label: 'Модель', icon: HomeIcon },
   { id: 'comments', label: 'Правки', icon: MessageIcon },
   { id: 'analytics', label: 'Аналитика', icon: ChartIcon },
+  { id: 'versions', label: 'Версии', icon: ClockIcon },
 ]
 
 function isShareAlive(model) {
@@ -108,6 +111,9 @@ export default function ModelWorkspace() {
   const setExportInkSaver = useStore((s) => s.setExportInkSaver)
   const setExportFormat = useStore((s) => s.setExportFormat)
   const setClippingEnabled = useStore((s) => s.setClippingEnabled)
+  const setCompareModelUrl = useStore((s) => s.setCompareModelUrl)
+  const setCompareInfo = useStore((s) => s.setCompareInfo)
+  const clearCompare = useStore((s) => s.clearCompare)
   const activeMaterialId = useStore((s) => s.activeMaterialId)
   const materials = useStore((s) => s.materials)
   const activeMaterial = materials.find((m) => m.id === activeMaterialId)
@@ -159,6 +165,13 @@ export default function ModelWorkspace() {
   const [analytics, setAnalytics] = useState(null)
   const [analyticsLoading, setAnalyticsLoading] = useState(false)
   const [analyticsError, setAnalyticsError] = useState('')
+  const [viewVersionId, setViewVersionId] = useState('')
+  const [compareVersionId, setCompareVersionId] = useState('')
+  const [versionUploadOpen, setVersionUploadOpen] = useState(false)
+  const [busyVersionId, setBusyVersionId] = useState('')
+  const [versionToDelete, setVersionToDelete] = useState(null)
+  const [versionDeleteBusy, setVersionDeleteBusy] = useState(false)
+  const [versionDeleteError, setVersionDeleteError] = useState('')
 
   const model = data?.model
   dataRef.current = data
@@ -166,12 +179,23 @@ export default function ModelWorkspace() {
   const archiveUrl = !demoReadOnly && model?.id
     ? `/api/models/${encodeURIComponent(model.id)}/export/archive`
     : null
-  const stonesFileUrl = model?.stones
-    ? `/api/models/${model.id}/stones?v=${encodeURIComponent(model.stones.createdAt || model.stones.size || '')}`
+  const modelVersions = Array.isArray(model?.versions) ? model.versions : []
+  const currentVersionId = model?.currentVersionId || 'current'
+  const viewingVersion = viewVersionId && viewVersionId !== currentVersionId
+    ? modelVersions.find((version) => version.id === viewVersionId) || null
     : null
-  const activePart = selectedPart === 'assembly' ? null : parts.find((part) => part.id === selectedPart) || null
-  const activeStats = activePart?.stats || model?.stats
-  const activeMesh = activePart?.meshCheck || model?.meshCheck
+  const viewingHistorical = Boolean(viewingVersion)
+  const compareVersion = compareVersionId && compareVersionId !== currentVersionId
+    ? modelVersions.find((version) => version.id === compareVersionId) || null
+    : null
+  const viewParts = viewingHistorical ? (viewingVersion.parts || []) : parts
+  const viewingStones = viewingHistorical ? viewingVersion.stones : model?.stones
+  const stonesFileUrl = model?.id && viewingStones
+    ? `/api/models/${model.id}/stones?v=${encodeURIComponent(viewingStones.createdAt || viewingStones.size || '')}${viewingHistorical ? `&version=${encodeURIComponent(viewVersionId)}` : ''}`
+    : null
+  const activePart = selectedPart === 'assembly' ? null : viewParts.find((part) => part.id === selectedPart) || null
+  const activeStats = activePart?.stats || (viewingHistorical ? viewingVersion.stats : model?.stats)
+  const activeMesh = activePart?.meshCheck || (viewingHistorical ? viewingVersion.meshCheck : model?.meshCheck)
   const activePartName = activePart?.name || ''
   const activeComments = useMemo(
     () => (model?.comments || []).filter((comment) => (comment.partId || 'assembly') === selectedPart),
@@ -225,6 +249,14 @@ export default function ModelWorkspace() {
         setPartsOpen(false)
         setTagsOpen(false)
         setDuplicating(false)
+        setViewVersionId('')
+        setCompareVersionId('')
+        setVersionUploadOpen(false)
+        setBusyVersionId('')
+        setVersionToDelete(null)
+        setVersionDeleteBusy(false)
+        setVersionDeleteError('')
+        clearCompare()
         setFatal({
           message: describeRequestError(err, status === 404 ? 'Модель не найдена' : 'Модель недоступна'),
           retryable: false,
@@ -273,11 +305,19 @@ export default function ModelWorkspace() {
     setTagsOpen(false)
     setDuplicating(false)
     setSharing(false)
+    setViewVersionId('')
+    setCompareVersionId('')
+    setVersionUploadOpen(false)
+    setBusyVersionId('')
+    setVersionToDelete(null)
+    setVersionDeleteBusy(false)
+    setVersionDeleteError('')
+    clearCompare()
     load()
     return () => {
       loadSeqRef.current += 1
     }
-  }, [id, load, setStonesTable])
+  }, [id, load, setStonesTable, clearCompare])
 
   const retryLoad = () => {
     if (loading) return
@@ -488,21 +528,26 @@ export default function ModelWorkspace() {
       setSelectedPart('assembly')
       return undefined
     }
-    const part = selectedPart === 'assembly' ? null : (model.parts || []).find((item) => item.id === selectedPart)
+    const sourceParts = viewingHistorical ? (viewingVersion.parts || []) : (model.parts || [])
+    const part = selectedPart === 'assembly' ? null : sourceParts.find((item) => item.id === selectedPart)
+    const versionQuery = viewingHistorical ? `version=${encodeURIComponent(viewVersionId)}` : ''
     const url = part
-      ? `/api/models/${model.id}/model?part=${encodeURIComponent(part.id)}`
-      : `/api/models/${model.id}/model`
+      ? `/api/models/${model.id}/model?part=${encodeURIComponent(part.id)}${versionQuery ? `&${versionQuery}` : ''}`
+      : viewingHistorical
+        ? `/api/models/${model.id}/model?${versionQuery}`
+        : `/api/models/${model.id}/model`
     setModel(
       url,
       part ? `${model.name} · ${part.name}` : model.name,
-      part?.stats || model.stats,
-      part?.meshCheck || model.meshCheck,
+      part?.stats || (viewingHistorical ? viewingVersion.stats : model.stats),
+      part?.meshCheck || (viewingHistorical ? viewingVersion.meshCheck : model.meshCheck),
       {
-        fileName: part?.fileName || model.fileName || model.name,
+        fileName: part?.fileName || (viewingHistorical ? viewingVersion.fileName : model.fileName) || model.name,
         ownerName: model.ownerName || '',
-        partsCount: (model.parts || []).length,
+        partsCount: sourceParts.length,
         stonesUrl: part ? null : stonesFileUrl,
-        stonesTable: model.stonesTable || [],
+        stonesTable: (viewingHistorical ? viewingVersion.stonesTable : model.stonesTable) || [],
+        versionLabel: viewingHistorical ? (viewingVersion.label || '') : (model.versionLabel || ''),
       },
     )
     return () => {
@@ -515,7 +560,7 @@ export default function ModelWorkspace() {
     // stonesFileUrl намеренно не входит в зависимости: обновление файла камней
     // не должно пересоздавать модель и сбрасывать измерения.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model?.id, selectedPart])
+  }, [model?.id, selectedPart, viewVersionId, viewingHistorical])
 
   useEffect(() => {
     setStonesUrl(activePart ? null : stonesFileUrl)
@@ -1030,6 +1075,58 @@ export default function ModelWorkspace() {
     }
   }
 
+
+  useEffect(() => {
+    if (!compareVersionId || !model?.id || !compareVersion) {
+      clearCompare()
+      return
+    }
+    setCompareModelUrl(`/api/models/${model.id}/model?version=${encodeURIComponent(compareVersionId)}`)
+    setCompareInfo(compareVersion)
+  }, [compareVersionId, compareVersion, model?.id, setCompareModelUrl, setCompareInfo, clearCompare])
+
+  const handleViewVersion = (versionId) => {
+    setViewVersionId(versionId || '')
+    if (versionId) setCompareVersionId('')
+    setSelectedPart('assembly')
+  }
+
+  const handleCompareVersion = (versionId) => {
+    setCompareVersionId(versionId || '')
+    if (versionId) setViewVersionId('')
+  }
+
+  const handleVersionUploaded = (nextModel) => {
+    if (nextModel) {
+      setData((prev) => (prev ? { ...prev, model: nextModel } : prev))
+    } else {
+      void load()
+    }
+    setViewVersionId('')
+    setCompareVersionId('')
+    setVersionUploadOpen(false)
+    clearCompare()
+  }
+
+  const deleteVersion = async () => {
+    if (!versionToDelete || !model?.id || versionDeleteBusy) return
+    setVersionDeleteBusy(true)
+    setVersionDeleteError('')
+    setBusyVersionId(versionToDelete.id)
+    try {
+      const result = await api.deleteModelVersion(model.id, versionToDelete.id)
+      if (result?.model) setData((prev) => (prev ? { ...prev, model: result.model } : prev))
+      if (viewVersionId === versionToDelete.id) setViewVersionId('')
+      if (compareVersionId === versionToDelete.id) setCompareVersionId('')
+      setVersionToDelete(null)
+    } catch (err) {
+      setVersionDeleteError(err?.message || 'Не удалось удалить версию')
+    } finally {
+      setVersionDeleteBusy(false)
+      setBusyVersionId('')
+    }
+  }
+
   return (
     <div className="brand-bg viewport-shell flex flex-col bg-bg text-text overflow-hidden">
       <header className="safe-header relative z-40 bg-panel border-b border-border flex items-center justify-between gap-2 shrink-0">
@@ -1441,6 +1538,20 @@ export default function ModelWorkspace() {
                 onRetry={() => { void loadAnalytics() }}
               />
             )}
+            {tab === 'versions' && (
+              <VersionsPanel
+                model={model}
+                viewVersionId={viewVersionId}
+                compareVersionId={compareVersionId}
+                isHistorical={viewingHistorical}
+                demoReadOnly={demoReadOnly}
+                busyVersionId={busyVersionId}
+                onView={handleViewVersion}
+                onCompare={handleCompareVersion}
+                onDelete={(version) => { setVersionDeleteError(''); setVersionToDelete(version) }}
+                onUpload={() => setVersionUploadOpen(true)}
+              />
+            )}
           </div>
         </aside>
         )}
@@ -1464,7 +1575,7 @@ export default function ModelWorkspace() {
             </div>
             <div className="px-4 pb-2 flex items-center justify-between shrink-0">
               <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted">
-                {tab === 'comments' ? 'Правки' : tab === 'analytics' ? 'Аналитика' : 'Модель'}
+                {tab === 'comments' ? 'Правки' : tab === 'analytics' ? 'Аналитика' : tab === 'versions' ? 'Версии' : 'Модель'}
               </span>
               <div className="flex items-center gap-1">
                 {!demoReadOnly && (
@@ -1536,6 +1647,20 @@ export default function ModelWorkspace() {
                   onRetry={() => { void loadAnalytics() }}
                 />
               )}
+            {tab === 'versions' && (
+              <VersionsPanel
+                model={model}
+                viewVersionId={viewVersionId}
+                compareVersionId={compareVersionId}
+                isHistorical={viewingHistorical}
+                demoReadOnly={demoReadOnly}
+                busyVersionId={busyVersionId}
+                onView={handleViewVersion}
+                onCompare={handleCompareVersion}
+                onDelete={(version) => { setVersionDeleteError(''); setVersionToDelete(version) }}
+                onUpload={() => setVersionUploadOpen(true)}
+              />
+            )}
             </div>
           </div>
         </div>
@@ -1800,13 +1925,55 @@ export default function ModelWorkspace() {
           )}
         </div>
       )}
+      <VersionUploadModal
+        open={versionUploadOpen}
+        model={model}
+        material={activeMaterial}
+        onClose={() => setVersionUploadOpen(false)}
+        onUploaded={handleVersionUploaded}
+      />
+
+      <Modal
+        open={Boolean(versionToDelete)}
+        onClose={versionDeleteBusy ? undefined : () => { setVersionToDelete(null); setVersionDeleteError('') }}
+        title="Удалить версию?"
+        subtitle={versionToDelete?.label ? `«${versionToDelete.label}» будет удалена из истории.` : 'Версия будет удалена из истории.'}
+        busy={versionDeleteBusy}
+        footer={
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={deleteVersion}
+              disabled={versionDeleteBusy}
+              className="flex-1 h-11 rounded-lg bg-danger text-white text-sm font-semibold hover:opacity-90 transition disabled:opacity-50 inline-flex items-center justify-center gap-2"
+            >
+              {versionDeleteBusy && <Spinner className="w-4 h-4" />}
+              Удалить версию
+            </button>
+            <button
+              type="button"
+              onClick={() => { setVersionToDelete(null); setVersionDeleteError('') }}
+              disabled={versionDeleteBusy}
+              className="flex-1 h-11 rounded-lg border border-border text-sm font-medium hover:bg-panelLight transition disabled:opacity-50"
+            >
+              Отмена
+            </button>
+          </div>
+        }
+      >
+        {versionDeleteError && (
+          <div role="alert" className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 leading-relaxed">
+            {versionDeleteError}
+          </div>
+        )}
+      </Modal>
     </div>
   )
 }
 
 function PanelTabs({ tab, setTab, commentsCount = 0 }) {
   return (
-    <div role="tablist" aria-label="Разделы панели модели" className="grid grid-cols-3 border-b border-border shrink-0">
+    <div role="tablist" aria-label="Разделы панели модели" className="grid grid-cols-4 border-b border-border shrink-0">
       {TABS.map((item) => {
         const active = tab === item.id
         return (
@@ -2089,5 +2256,6 @@ function ModelTagsModal({ open, model, onClose, onSave }) {
         )}
       </div>
     </Modal>
+
   )
 }

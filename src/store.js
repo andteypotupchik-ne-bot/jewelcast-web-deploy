@@ -13,6 +13,10 @@ const VIEWER_SESSION_DEFAULTS = {
   modelFileName: null,
   modelOwnerName: '',
   modelPartsCount: 0,
+  modelVersionLabel: '',
+  compareModelUrl: null,
+  compareInfo: null,
+  compareMix: 50,
   stonesUrl: null,
   stonesTable: [],
   stonesVolume: null,
@@ -82,6 +86,7 @@ export const useStore = create((set) => ({
       modelFileName: meta.fileName || name,
       modelOwnerName: meta.ownerName || '',
       modelPartsCount: Number.isFinite(Number(meta.partsCount)) ? Number(meta.partsCount) : 0,
+      modelVersionLabel: meta.versionLabel || '',
       stonesUrl: meta.stonesUrl || null,
       stonesTable: Array.isArray(meta.stonesTable) ? meta.stonesTable : [],
       stonesVolume: null,
@@ -96,11 +101,23 @@ export const useStore = create((set) => ({
       modelFileName: null,
       modelOwnerName: '',
       modelPartsCount: 0,
+      modelVersionLabel: '',
+      compareModelUrl: null,
+      compareInfo: null,
+      compareMix: 50,
       stonesUrl: null,
       stonesTable: [],
       stonesVolume: null,
       ...resetModelViewState(),
     }),
+
+  setCompareModelUrl: (url) => set({ compareModelUrl: url || null }),
+  setCompareInfo: (info) => set({ compareInfo: info && typeof info === 'object' ? info : null }),
+  setCompareMix: (value) => {
+    const number = Number(value)
+    set({ compareMix: Number.isFinite(number) ? Math.min(100, Math.max(0, Math.round(number))) : 50 })
+  },
+  clearCompare: () => set({ compareModelUrl: null, compareInfo: null, compareMix: 50 }),
 
   materials: MATERIALS,
 

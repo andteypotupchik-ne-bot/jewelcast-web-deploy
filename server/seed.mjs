@@ -124,6 +124,11 @@ function newDemoModel(user, buffer) {
     stats: structuredClone(DEMO_STATS),
     meshCheck: { ...DEMO_MESH },
     smoothing: true,
+    versions: [],
+    currentVersionId: crypto.randomUUID(),
+    versionCreatedAt: now,
+    versionLabel: 'Версия 1',
+    versionNote: '',
     parts: [],
     stones: null,
     stonesTable: [],
@@ -164,6 +169,11 @@ function demoStrictModelFields(user, buffer, frames, now) {
     stats: structuredClone(DEMO_STATS),
     meshCheck: { ...DEMO_MESH },
     smoothing: true,
+    versions: [],
+    currentVersionId: crypto.randomUUID(),
+    versionCreatedAt: now,
+    versionLabel: 'Версия 1',
+    versionNote: '',
     parts: [],
     stones: null,
     stonesTable: [],
@@ -321,6 +331,11 @@ export async function seedDemo() {
     if (!Array.isArray(model.events)) model.events = []
     if (!model.visitors || typeof model.visitors !== 'object') model.visitors = {}
     if (!model.deletedFor || typeof model.deletedFor !== 'object') model.deletedFor = {}
+    if (!Array.isArray(model.versions)) model.versions = []
+    if (!model.currentVersionId) model.currentVersionId = crypto.randomUUID()
+    if (!model.versionCreatedAt) model.versionCreatedAt = model.createdAt || model.updatedAt
+    if (!model.versionLabel) model.versionLabel = 'Версия 1'
+    if (typeof model.versionNote !== 'string') model.versionNote = ''
 
     // Постоянная демо-ссылка строгого 2D-просмотра (3 проекции, анти-ИИ кадры).
     const strictFrames = readDemoStrictFrames()
