@@ -489,6 +489,12 @@ test('backend API: auth, security, SSE and public link flow', async (t) => {
         assert.match(homeHtml, /application\/ld\+json/)
         assert.match(homeHtml, /"@type":"FAQPage"|"@type": "FAQPage"/)
         assert.match(homeHtml, /"@type":"SoftwareApplication"|"@type": "SoftwareApplication"/)
+        // SEO-контент лендинга пререндерен в HTML и доступен без выполнения JavaScript.
+        assert.match(homeHtml, /data-jc-prerender="landing"/)
+        assert.ok(homeHtml.includes('Что умеет JewelCast'))
+        assert.ok(homeHtml.includes('Частые вопросы о JewelCast'))
+        assert.ok(homeHtml.includes('Нужна ли регистрация клиенту?'))
+        assert.equal((homeHtml.match(/<h1\b/g) || []).length, 1)
       }
     }
   })

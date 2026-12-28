@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { Component, Suspense, lazy, useEffect, useId, useRef, useState } from 'react'
 import { Navigate, useNavigate } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import { api } from '../api'
@@ -7,84 +7,39 @@ import { Spinner } from '../components/ui/Bits'
 import CaptchaField, { useCaptcha } from '../components/ui/CaptchaField'
 import TurnstileField, { useTurnstile } from '../components/ui/TurnstileField'
 import { EyeIcon, EyeOffIcon } from '../components/ui/icons'
+import SandboxPreview from '../components/SandboxPreview'
+import {
+  LANDING_ABOUT,
+  LANDING_HERO,
+  SEO_FAQ,
+  SEO_FEATURES,
+  SEO_STEPS,
+  WELCOME_BULLETS,
+  WELCOME_FEATURES_TITLE,
+} from '../landingContent'
 
-const bullets = [
-  'Хранение всех проектов в одном месте',
-  'Пароль и 2FA: код на email или приложение-аутентификатор',
-  'Ссылка клиенту без регистрации: 3D-просмотр и правки',
-  'Параметры модели, вес по металлу и техкарта',
-  'Пароль и срок действия ссылки; скачивание STL и техкарты разрешено по умолчанию и отключается в настройках',
-  'Портфолио дизайнера: авторские рендеры и фото работ с водяным знаком JewelCast, а не 3D-модели',
-]
+// Песочница с three.js грузится отдельным чанком после первого экрана:
+// стартовый бандл лендинга остаётся лёгким.
+const LandingSandbox = lazy(() => import('../components/LandingSandbox'))
 
-const SEO_FEATURES = [
-  {
-    title: '3D-просмотр украшения в металле',
-    text: 'Модель кольца, серег, подвески или браслета открывается в браузере в выбранном металле: её можно вращать, приближать, включать сечение и измерять размеры.',
-  },
-  {
-    title: 'Правки клиента без регистрации',
-    text: 'Клиент открывает ссылку на телефоне или компьютере и оставляет правки точками, текстом или рисунком. Дизайнер видит их в кабинете и получает уведомление в Telegram.',
-  },
-  {
-    title: 'Защищённый 2D-режим',
-    text: 'Для чувствительных моделей включается защищённый просмотр: три 2D-проекции, свободный обзор и защита от ИИ с переключаемым зерном — без передачи STL и 3D-геометрии.',
-  },
-  {
-    title: 'Вес, усадка и техкарта',
-    text: 'Сервис считает объём, вес по плотности выбранного металла и габариты, учитывает усадку при экспорте STL и формирует технологическую карту для производства.',
-  },
-  {
-    title: 'Ссылка для заказчика',
-    text: 'Каноническая ссылка /v/…, QR-код и отправка в Telegram или WhatsApp. Можно задать пароль, одноразовый пароль, срок действия и запрет скачивания.',
-  },
-  {
-    title: 'Публичное портфолио',
-    text: 'Отдельная страница дизайнера с обложкой, описанием, ссылками и галереей работ. Из 2D-кадров модели можно выбрать до 10 фото для портфолио в пару кликов.',
-  },
-]
+class SandboxBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { failed: false }
+  }
 
-const SEO_STEPS = [
-  {
-    title: 'Загрузите STL-модель',
-    text: 'Добавьте сборку и детали в STL до 150 МБ. JewelCast проверит геометрию, посчитает объём, вес, габариты и подготовит превью.',
-  },
-  {
-    title: 'Отправьте ссылку клиенту',
-    text: 'Настройте безопасность ссылки: обычный 3D-просмотр, запрет скачивания или защищённый 2D-режим с паролем и сроком действия.',
-  },
-  {
-    title: 'Получите правки и согласуйте',
-    text: 'Клиент оставляет замечания прямо на модели, а вы отвечаете, вносите изменения и выгружаете обновлённый STL с учётом усадки.',
-  },
-]
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
 
-const SEO_FAQ = [
-  {
-    question: 'Что такое JewelCast?',
-    answer: 'JewelCast — онлайн-сервис для ювелирных дизайнеров: загрузка 3D-моделей в STL, просмотр украшения в металле, ссылка для клиента и согласование правок.',
-  },
-  {
-    question: 'Нужна ли регистрация клиенту?',
-    answer: 'Нет. Клиент открывает ссылку в браузере на компьютере или телефоне, может вращать 3D-модель и оставлять правки без создания аккаунта.',
-  },
-  {
-    question: 'Можно ли запретить скачивание STL?',
-    answer: 'Да. По умолчанию скачивание STL и техкарты разрешено; дизайнер может запретить его в настройках ссылки. В защищённом 2D-режиме 3D-геометрия, STL и камни не передаются.',
-  },
-  {
-    question: 'Как защитить модель от копирования?',
-    answer: 'Включите защищённый 2D-режим: клиент увидит только защищённые кадры трёх проекций и свободный обзор, а не 3D-геометрию. Тумблер «Защита от ИИ» добавляет или убирает зерно и шум на кадрах.',
-  },
-  {
-    question: 'Какие форматы поддерживаются?',
-    answer: 'Для загрузки — STL (бинарный и ASCII), до 150 МБ на файл. Для портфолио — JPEG, PNG и WebP. Ссылку можно открыть в любом современном браузере.',
-  },
-  {
-    question: 'Есть ли портфолио у дизайнера?',
-    answer: 'Да, у дизайнера есть публичная страница портфолио с работами, обложкой и ссылками; её можно отправить заказчику.',
-  },
-]
+  componentDidCatch(error, info) {
+    console.error('JewelCast sandbox:', error, info)
+  }
+
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children
+  }
+}
 
 const RESEND_COOLDOWN_SEC = 60
 const DEFAULT_CODE_TTL_SEC = 600
@@ -730,43 +685,52 @@ export default function Landing() {
             <>
               <section className="relative overflow-hidden brand-card rounded-2xl border border-border bg-panel/60 p-5 sm:p-8 lg:p-10">
                 <div className="pointer-events-none absolute -right-24 -top-24 h-64 w-64 rounded-full bg-silver/[0.05] blur-3xl" aria-hidden="true" />
-                <div className="relative max-w-3xl">
-                  <div className="text-[11px] uppercase tracking-[0.16em] text-muted mb-2.5">Добро пожаловать в JewelCast</div>
-                  <h1 className="brand-metal-text text-4xl md:text-5xl lg:text-[56px] leading-[1.02] font-extrabold tracking-tight drop-shadow-[0_2px_22px_rgba(192,197,206,0.12)]">
-                    JEWELCAST
-                  </h1>
-                  <p className="text-silver/90 text-lg md:text-xl mt-3 md:mt-4 max-w-xl leading-snug">
-                    Веб-сервис для передачи, хранения и анализа 3D моделей
-                  </p>
-                  <p className="mt-3 max-w-2xl text-sm md:text-base leading-relaxed text-silver/80">
-                    Показывайте ювелирные модели клиентам в металле, собирайте правки прямо на модели
-                    и передавайте STL с техкартой в производство. Клиенту регистрация не нужна — достаточно ссылки.
-                  </p>
-                  <div className="mt-5 flex flex-col min-[380px]:flex-row gap-3">
-                    <button
-                      type="button"
-                      onClick={() => openAuth('login')}
-                      className="w-full min-[380px]:flex-1 min-h-12 rounded-lg bg-silver text-bg font-semibold text-sm hover:opacity-90 transition inline-flex items-center justify-center px-4"
-                    >
-                      Войти в кабинет
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openAuth('register')}
-                      className="w-full min-[380px]:flex-1 min-h-12 rounded-lg border border-border bg-panel/60 text-silver font-semibold text-sm hover:border-silver/50 hover:text-white transition inline-flex items-center justify-center px-4"
-                    >
-                      Создать кабинет
-                    </button>
+                <div className="relative grid gap-6 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] lg:gap-8 lg:items-center">
+                  <div className="min-w-0">
+                    <div className="text-[11px] uppercase tracking-[0.16em] text-muted mb-2.5">{LANDING_HERO.kicker}</div>
+                    <h1 className="brand-metal-text text-4xl md:text-5xl lg:text-[56px] leading-[1.02] font-extrabold tracking-tight drop-shadow-[0_2px_22px_rgba(192,197,206,0.12)]">
+                      {LANDING_HERO.title}
+                      <span className="sr-only">{LANDING_HERO.titleSuffix}</span>
+                    </h1>
+                    <p className="text-silver/90 text-lg md:text-xl mt-3 md:mt-4 max-w-xl leading-snug">
+                      {LANDING_HERO.tagline}
+                    </p>
+                    <p className="mt-3 max-w-2xl text-sm md:text-base leading-relaxed text-silver/80">
+                      {LANDING_HERO.description}
+                    </p>
+                    <div className="mt-5 flex flex-col min-[380px]:flex-row gap-3">
+                      <button
+                        type="button"
+                        onClick={() => openAuth('login')}
+                        className="w-full min-[380px]:flex-1 min-h-12 rounded-lg bg-silver text-bg font-semibold text-sm hover:opacity-90 transition inline-flex items-center justify-center px-4"
+                      >
+                        {LANDING_HERO.loginCta}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openAuth('register')}
+                        className="w-full min-[380px]:flex-1 min-h-12 rounded-lg border border-border bg-panel/60 text-silver font-semibold text-sm hover:border-silver/50 hover:text-white transition inline-flex items-center justify-center px-4"
+                      >
+                        {LANDING_HERO.registerCta}
+                      </button>
+                    </div>
+                    <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
+                      <span>{LANDING_HERO.demoHint}</span>
+                      <button
+                        type="button"
+                        onClick={fillDemo}
+                        className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center text-silver/85 hover:text-silver underline underline-offset-2 transition-colors"
+                      >
+                        {LANDING_HERO.demoCta}
+                      </button>
+                    </div>
                   </div>
-                  <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
-                    <span>Хотите сначала посмотреть?</span>
-                    <button
-                      type="button"
-                      onClick={fillDemo}
-                      className="min-h-11 desktop:min-h-6 px-2 -mx-2 rounded-lg inline-flex items-center text-silver/85 hover:text-silver underline underline-offset-2 transition-colors"
-                    >
-                      Демо-доступ
-                    </button>
+                  <div className="min-w-0">
+                    <SandboxBoundary fallback={<SandboxPreview loading={false} />}>
+                      <Suspense fallback={<SandboxPreview />}>
+                        <LandingSandbox />
+                      </Suspense>
+                    </SandboxBoundary>
                   </div>
                 </div>
               </section>
@@ -774,10 +738,10 @@ export default function Landing() {
               <section id="welcome-features" aria-labelledby="welcome-features-heading" className="mt-6 md:mt-8">
                 <div className="mb-3">
                   <div className="text-[11px] uppercase tracking-[0.16em] text-muted mb-1">Коротко о сервисе</div>
-                  <h2 id="welcome-features-heading" className="text-lg md:text-xl font-bold text-white">Что умеет JewelCast</h2>
+                  <h2 id="welcome-features-heading" className="text-lg md:text-xl font-bold text-white">{WELCOME_FEATURES_TITLE}</h2>
                 </div>
                 <ul className="grid grid-cols-1 min-[380px]:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                  {bullets.map((item, index) => (
+                  {WELCOME_BULLETS.map((item, index) => (
                     <li key={item} className="flex items-start gap-2.5 rounded-xl border border-border bg-panel/70 px-3.5 py-3">
                       <span className="w-6 h-6 mt-px rounded-md bg-panelLight border border-border text-silver text-[11px] font-bold flex items-center justify-center shrink-0">
                         {index + 1}
@@ -807,7 +771,7 @@ export default function Landing() {
             </p>
 
             <ol className="hidden lg:block mt-8 space-y-3 max-w-2xl">
-              {bullets.map((item, index) => (
+              {WELCOME_BULLETS.map((item, index) => (
                 <li key={item} className="brand-card flex items-center gap-4 bg-panel/70 border border-border rounded-xl px-4 py-3.5 hover:border-silver/40 transition-colors">
                   <span className="brand-chip w-8 h-8 rounded-lg bg-panelLight border border-border text-silver text-xs font-bold flex items-center justify-center shrink-0">
                     {index + 1}
@@ -1220,7 +1184,7 @@ export default function Landing() {
           <section className="lg:hidden -mt-1 min-w-0">
             <div className="text-[11px] uppercase tracking-[0.16em] text-muted mb-2">Что умеет JewelCast</div>
             <ul className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-2">
-              {bullets.map((item, index) => (
+              {WELCOME_BULLETS.map((item, index) => (
                 <li key={item} className="flex items-start gap-2.5 rounded-xl border border-border bg-panel/70 px-3 py-2.5">
                   <span className="w-5 h-5 mt-px rounded-md bg-panelLight border border-border text-silver text-[10px] font-bold flex items-center justify-center shrink-0">
                     {index + 1}
@@ -1235,16 +1199,12 @@ export default function Landing() {
 
           <section aria-labelledby="about-jewelcast-heading" className="mt-10 border-t border-border/60 pt-8 md:mt-12 md:pt-10 space-y-8">
           <div className="max-w-3xl">
-            <div className="text-[11px] uppercase tracking-[0.16em] text-muted mb-2">Ювелирный 3D-дизайн онлайн</div>
+            <div className="text-[11px] uppercase tracking-[0.16em] text-muted mb-2">{LANDING_ABOUT.kicker}</div>
             <h2 id="about-jewelcast-heading" className="text-xl md:text-2xl font-bold text-white leading-tight">
-              3D-просмотр ювелирных моделей и согласование правок с заказчиком
+              {LANDING_ABOUT.title}
             </h2>
             <p className="mt-3 text-sm leading-relaxed text-silver/85">
-              JewelCast — онлайн-сервис для ювелирных дизайнеров и мастерских. Загрузите STL-модель
-              кольца, серьги или подвески, отправьте клиенту ссылку и получите правки прямо на модели —
-              без пересылки тяжёлых файлов в мессенджерах. Клиенту не нужна регистрация: он открывает
-              ссылку в браузере на компьютере или смартфоне, вращает украшение в металле, измеряет
-              размеры и оставляет комментарии.
+              {LANDING_ABOUT.text}
             </p>
           </div>
 
