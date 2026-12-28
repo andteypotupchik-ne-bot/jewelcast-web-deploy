@@ -4,7 +4,7 @@
  * cache-first; навигации — network-first с откатом на кешированный index.html.
  */
 
-const SW_VERSION = 'v1'
+const SW_VERSION = 'v2'
 const CACHE_PREFIX = 'jewelcast-'
 const STATIC_CACHE = `${CACHE_PREFIX}static-${SW_VERSION}`
 const RUNTIME_CACHE = `${CACHE_PREFIX}runtime-${SW_VERSION}`
@@ -41,7 +41,7 @@ self.addEventListener('install', (event) => {
           }
         }),
       )
-      // Не вызываем skipWaiting() сами: ждём кнопку «Обновить» от пользователя.
+      await self.skipWaiting()
     })(),
   )
 })

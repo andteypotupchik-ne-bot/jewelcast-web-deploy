@@ -87,15 +87,6 @@ export default class ErrorBoundary extends Component {
     this.setState({ error: null, reference: null, copied: false, copyFailed: false, ...extra })
   }
 
-  handleRetry = () => {
-    try {
-      this.props.onReset?.()
-    } catch {
-      // колбэк не должен мешать повторной попытке
-    }
-    this.resetState({ attempt: this.state.attempt + 1 })
-  }
-
   handleReload = () => {
     window.location.reload()
   }
@@ -171,7 +162,7 @@ export default class ErrorBoundary extends Component {
                 Обновить страницу
               </button>
             ) : (
-              <button type="button" onClick={this.handleRetry} className={primaryClass}>
+              <button type="button" onClick={this.handleReload} className={primaryClass}>
                 Попробовать снова
               </button>
             )}
@@ -182,7 +173,7 @@ export default class ErrorBoundary extends Component {
 
           <div className="mt-2.5 flex flex-wrap justify-center gap-1">
             {chunkError ? (
-              <button type="button" onClick={this.handleRetry} className={linkButtonClass}>
+              <button type="button" onClick={this.handleReload} className={linkButtonClass}>
                 Попробовать снова
               </button>
             ) : null}
