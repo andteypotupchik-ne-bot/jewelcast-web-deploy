@@ -45,3 +45,40 @@ test('Viewport and ModelViewer subscribe to modelStats, materials and activeMate
     assert.match(modelViewer, new RegExp('const ' + key + ' = useStore\\('), 'ModelViewer must read ' + key + ' from the store')
   }
 })
+
+test('every useStore selector in src references an existing store field or action', () => {
+  const store = fs.readFileSync(path.join(ROOT, 'src', 'store.js'), 'utf8')
+  const keys = new Set()
+  for (const m of store.matchAll(/^\s{2}([A-Za-z0-9_]+):/gm)) keys.add(m[1])
+  assert.ok(keys.has('meshCheck') && keys.has('modelStats') && keys.has('clearCompare'))
+  const bad = []
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) { walk(full); continue }
+      if (!/\.(?:jsx?|mjs)$/.test(entry.name)) continue
+      const text = fs.readFileSync(full, 'utf8')
+      for (const m of text.matchAll(/useStore\(\(s\) => s\.([A-Za-z0-9_]+)\)/g)) {
+        if (!keys.has(m[1])) bad.push(`${path.relative(ROOT, full)}: s.${m[1]}`)
+      }
+      for (const m of text.matchAll(/useStore\.getState\(\)\.([A-Za-z0-9_]+)/g)) {
+        if (!keys.has(m[1])) bad.push(`${path.relative(ROOT, full)}: getState().${m[1]}`)
+      }
+    }
+  }
+  walk(path.join(ROOT, 'src'))
+  assert.deepEqual(bad, [], 'Unknown store keys:\n' + bad.join('\n'))
+})
+
+test('ModelWorkspace main component calls no hooks after early returns', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'src', 'pages', 'ModelWorkspace.jsx'), 'utf8').replace(/\r\n/g, '\n')
+  const start = src.indexOf('export default function ModelWorkspace')
+  const end = src.indexOf('\nfunction PanelTabs', start)
+  assert.ok(start >= 0 && end > start)
+  const body = src.slice(start, end)
+  const earlyReturn = body.search(/\n  if \(!model[^\n]*\) \{\n    return \(/)
+  assert.ok(earlyReturn > 0, 'expected a top-level loading early return')
+  const tail = body.slice(earlyReturn)
+  const hooks = [...tail.matchAll(/\n  (use[A-Z][A-Za-z]*)\(/g)].map((m) => m[1])
+  assert.deepEqual(hooks, [], 'Hooks after early return:\n' + hooks.join('\n'))
+})

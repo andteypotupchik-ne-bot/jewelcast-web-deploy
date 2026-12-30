@@ -714,7 +714,7 @@ function Viewport({
   const compareMix = useStore((s) => s.compareMix)
   const setCompareMix = useStore((s) => s.setCompareMix)
   const clearCompare = useStore((s) => s.clearCompare)
-  const modelMeshCheck = useStore((s) => s.modelMeshCheck)
+  const modelMeshCheck = useStore((s) => s.meshCheck)
   const stonesUrl = useStore((s) => s.stonesUrl)
   const viewMode = useStore((s) => s.viewMode)
   const activeTool = useStore((s) => s.activeTool)

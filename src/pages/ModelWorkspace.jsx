@@ -566,6 +566,15 @@ export default function ModelWorkspace() {
     setStonesUrl(activePart ? null : stonesFileUrl)
   }, [activePart, stonesFileUrl, setStonesUrl])
 
+  useEffect(() => {
+    if (!compareVersionId || !model?.id || !compareVersion) {
+      clearCompare()
+      return
+    }
+    setCompareModelUrl(`/api/models/${model.id}/model?version=${encodeURIComponent(compareVersionId)}`)
+    setCompareInfo(compareVersion)
+  }, [compareVersionId, compareVersion, model?.id, setCompareModelUrl, setCompareInfo, clearCompare])
+
   const annotations = activeComments
   const unresolvedCount = annotations.filter((comment) => !comment.resolved && !comment.hidden).length
 
@@ -1075,15 +1084,6 @@ export default function ModelWorkspace() {
     }
   }
 
-
-  useEffect(() => {
-    if (!compareVersionId || !model?.id || !compareVersion) {
-      clearCompare()
-      return
-    }
-    setCompareModelUrl(`/api/models/${model.id}/model?version=${encodeURIComponent(compareVersionId)}`)
-    setCompareInfo(compareVersion)
-  }, [compareVersionId, compareVersion, model?.id, setCompareModelUrl, setCompareInfo, clearCompare])
 
   const handleViewVersion = (versionId) => {
     setViewVersionId(versionId || '')
