@@ -167,3 +167,11 @@ export const DiamondIcon = (props) => (
     <path d="M3 9h18" /><path d="m9 4-3 5 6 11 6-11-3-5" />
   </svg>
 )
+export const JournalIcon = (props) => (
+  <svg {...base} {...props}>
+    <path d="M9 6h11" /><path d="M9 12h11" /><path d="M9 18h11" />
+    <circle cx="4.5" cy="6" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="4.5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="4.5" cy="18" r="1.2" fill="currentColor" stroke="none" />
+  </svg>
+)

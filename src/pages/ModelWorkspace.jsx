@@ -20,12 +20,13 @@ import ModelInfoPanel from '../components/viewer/ModelInfoPanel'
 import ViewerDock from '../components/viewer/ViewerDock'
 import PartSwitcher from '../components/viewer/PartSwitcher'
 import { VersionsPanel, VersionUploadModal } from '../components/viewer/VersionsPanel'
+import HistoryPanel from '../components/viewer/HistoryPanel'
 import { Badge, Spinner } from '../components/ui/Bits'
 import { downloadSTL, shrinkFactor } from '../utils'
 import {
   ArrowLeftIcon, LinkIcon, DownloadIcon, TrashIcon, MessageIcon, EyeIcon, ChartIcon,
   CloseIcon, RulerIcon, HomeIcon, CheckIcon, MoreIcon, DiamondIcon, CopyIcon, CubeIcon, ChevronDownIcon,
-  ClockIcon,
+  ClockIcon, JournalIcon,
 } from '../components/ui/icons'
 
 const TABS = [
@@ -33,6 +34,7 @@ const TABS = [
   { id: 'comments', label: 'Правки', icon: MessageIcon },
   { id: 'analytics', label: 'Аналитика', icon: ChartIcon },
   { id: 'versions', label: 'Версии', icon: ClockIcon },
+  { id: 'history', label: 'Журнал', icon: JournalIcon },
 ]
 
 function isShareAlive(model) {
@@ -1096,9 +1098,20 @@ export default function ModelWorkspace() {
     if (versionId) setViewVersionId('')
   }
 
+  const mergeModelFromResponse = (prev, nextModel) => {
+    if (!prev) return prev
+    if (!nextModel) return prev
+    const merged = { ...prev.model, ...nextModel }
+    if (!Array.isArray(nextModel.history) && Array.isArray(prev.model?.history)) {
+      merged.history = prev.model.history
+    }
+    return { ...prev, model: merged }
+  }
+
   const handleVersionUploaded = (nextModel) => {
     if (nextModel) {
-      setData((prev) => (prev ? { ...prev, model: nextModel } : prev))
+      setData((prev) => mergeModelFromResponse(prev, nextModel))
+      void load()
     } else {
       void load()
     }
@@ -1115,7 +1128,7 @@ export default function ModelWorkspace() {
     setBusyVersionId(versionToDelete.id)
     try {
       const result = await api.deleteModelVersion(model.id, versionToDelete.id)
-      if (result?.model) setData((prev) => (prev ? { ...prev, model: result.model } : prev))
+      if (result?.model) setData((prev) => mergeModelFromResponse(prev, result.model))
       if (viewVersionId === versionToDelete.id) setViewVersionId('')
       if (compareVersionId === versionToDelete.id) setCompareVersionId('')
       setVersionToDelete(null)
@@ -1552,6 +1565,9 @@ export default function ModelWorkspace() {
                 onUpload={() => setVersionUploadOpen(true)}
               />
             )}
+            {tab === 'history' && (
+              <HistoryPanel model={model} onRefresh={load} />
+            )}
           </div>
         </aside>
         )}
@@ -1575,7 +1591,7 @@ export default function ModelWorkspace() {
             </div>
             <div className="px-4 pb-2 flex items-center justify-between shrink-0">
               <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted">
-                {tab === 'comments' ? 'Правки' : tab === 'analytics' ? 'Аналитика' : tab === 'versions' ? 'Версии' : 'Модель'}
+                {tab === 'comments' ? 'Правки' : tab === 'analytics' ? 'Аналитика' : tab === 'versions' ? 'Версии' : tab === 'history' ? 'Журнал' : 'Модель'}
               </span>
               <div className="flex items-center gap-1">
                 {!demoReadOnly && (
@@ -1660,6 +1676,9 @@ export default function ModelWorkspace() {
                 onDelete={(version) => { setVersionDeleteError(''); setVersionToDelete(version) }}
                 onUpload={() => setVersionUploadOpen(true)}
               />
+            )}
+            {tab === 'history' && (
+              <HistoryPanel model={model} onRefresh={load} />
             )}
             </div>
           </div>
@@ -1973,25 +1992,29 @@ export default function ModelWorkspace() {
 
 function PanelTabs({ tab, setTab, commentsCount = 0 }) {
   return (
-    <div role="tablist" aria-label="Разделы панели модели" className="grid grid-cols-4 border-b border-border shrink-0">
+    <div role="tablist" aria-label="Разделы панели модели" className="grid grid-cols-5 border-b border-border shrink-0">
       {TABS.map((item) => {
         const active = tab === item.id
+        const badge = item.id === 'comments' && commentsCount > 0 ? commentsCount : null
         return (
           <button
             key={item.id}
             type="button"
             role="tab"
             aria-selected={active}
+            aria-label={badge ? `${item.label}, новых: ${badge}` : item.label}
             onClick={() => setTab(item.id)}
-            className={`h-12 flex items-center justify-center gap-1.5 text-[11px] font-medium border-b-2 transition-colors ${
+            className={`h-12 min-w-0 flex flex-col items-center justify-center gap-0.5 px-1 text-[10px] font-medium leading-none border-b-2 transition-colors ${
               active ? 'brand-tab-active border-silver text-white bg-panelLight/40' : 'border-transparent text-muted hover:text-silver'
             }`}
           >
-            <item.icon className="w-3.5 h-3.5" />
-            {item.label}
-            {item.id === 'comments' && commentsCount > 0 && (
-              <Badge tone="danger">{commentsCount}</Badge>
-            )}
+            <item.icon className="w-4 h-4 shrink-0" />
+            <span className="max-w-full truncate inline-flex items-center gap-1">
+              {item.label}
+              {badge && (
+                <Badge tone="danger" className="px-1.5 py-0 leading-[14px] text-[9px]">{badge}</Badge>
+              )}
+            </span>
           </button>
         )
       })}

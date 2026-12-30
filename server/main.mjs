@@ -43,6 +43,7 @@ import {
   markLinkExpiryNotified,
 } from './reminders.mjs'
 import { sanitizeVisitorId, sanitizeImageDataUrl, sanitizeHttpUrl, safeThumbnail, sanitizeStonesTable, decodeBase64Strict, looksLikeStl, looksLikeStlPrefix, isValidEmailAddress } from './validation.mjs'
+import { appendModelHistory, materializeModelHistory, modelHistoryFor } from './history.mjs'
 import { isS3Configured, headS3File, getS3FileRange, presignS3Put } from './s3.mjs'
 import {
   initTelegram,
@@ -2018,6 +2019,79 @@ function cleanVersionText(value, maxLength) {
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .trim()
     .slice(0, maxLength)
+}
+
+function historyActorName(req, fallback = 'Дизайнер') {
+  return cleanVersionText(req?.user?.name, 80) || fallback
+}
+
+function versionHistorySnapshot(stats, meshCheck) {
+  const cleanStats = sanitizeStats(stats)
+  const cleanMesh = sanitizeMeshCheck(meshCheck)
+  return {
+    volume: cleanStats.volume,
+    bbox: { ...cleanStats.bbox },
+    minWallThickness: cleanMesh.minWallThickness ?? null,
+  }
+}
+
+function historyVersionContext(model) {
+  return {
+    versionId: currentVersionIdOf(model),
+    versionLabel: currentVersionLabelOf(model),
+  }
+}
+
+function commentHistoryDetail(comment) {
+  const text = cleanVersionText(comment?.text, 300)
+  if (text) return text
+  return comment?.sketch ? 'Рисунок без текста' : 'Без текста'
+}
+
+function shareHistorySnapshot(model) {
+  return {
+    expiresAt: model?.shareExpiresAt || null,
+    downloadsDisabled: Boolean(model?.shareDownloadsDisabled),
+    strictMode: Boolean(model?.shareStrictMode),
+    aiProtection: model?.shareAiProtection !== false,
+    hasPassword: Boolean(model?.sharePasswordHash),
+    passwordOneTime: Boolean(model?.sharePasswordOneTime),
+    passwordRotatedAt: model?.sharePasswordRotatedAt || null,
+  }
+}
+
+function describeShareHistoryChanges(before, after) {
+  const changes = []
+  if (before.hasPassword && !after.hasPassword) changes.push('пароль удалён')
+  else if (!before.hasPassword && after.hasPassword) {
+    changes.push(after.passwordOneTime ? 'установлен одноразовый пароль' : 'установлен пароль')
+  } else if (after.hasPassword && before.passwordRotatedAt !== after.passwordRotatedAt) {
+    changes.push('пароль изменён')
+  }
+  if (before.hasPassword === after.hasPassword && before.passwordOneTime !== after.passwordOneTime) {
+    changes.push(after.passwordOneTime ? 'одноразовый пароль включён' : 'одноразовый пароль выключен')
+  }
+  if (before.strictMode !== after.strictMode) {
+    changes.push(after.strictMode ? 'защищённый режим включён' : 'защищённый режим выключен')
+  }
+  if (before.downloadsDisabled !== after.downloadsDisabled) {
+    changes.push(after.downloadsDisabled ? 'скачивание STL отключено' : 'скачивание STL включено')
+  }
+  if (before.aiProtection !== after.aiProtection) {
+    changes.push(after.aiProtection ? 'защита от ИИ включена' : 'защита от ИИ выключена')
+  }
+  if ((before.expiresAt || null) !== (after.expiresAt || null)) {
+    if (!after.expiresAt) {
+      changes.push('срок действия ссылки снят')
+    } else {
+      const date = new Date(after.expiresAt)
+      const text = Number.isFinite(date.getTime())
+        ? date.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' })
+        : String(after.expiresAt).slice(0, 10)
+      changes.push(`срок действия до ${text}`)
+    }
+  }
+  return changes
 }
 
 function currentVersionIdOf(model) {
@@ -5006,6 +5080,7 @@ async function createModel(req, res) {
       stonesTable: [],
       thumbnail: sanitizeImageDataUrl(thumbnail, MAX_THUMBNAIL_LENGTH),
       tags: [],
+      history: [],
       metrics: emptyModelMetrics(),
       metricsVersion: 1,
       shareToken: null,
@@ -5030,6 +5105,18 @@ async function createModel(req, res) {
       deletedFor: {},
       deletedAt: null,
     }
+    appendModelHistory(model, {
+      type: 'model-create',
+      actorType: 'designer',
+      actorName: historyActorName(req, model.ownerName),
+      summary: 'Модель загружена',
+      detail: model.versionNote || '',
+      versionId: model.currentVersionId,
+      versionLabel: model.versionLabel,
+      legacyRef: `legacy:create:${model.currentVersionId}`,
+      meta: { after: versionHistorySnapshot(model.stats, model.meshCheck) },
+      at: now,
+    })
     db.models.push(model)
     insertedModel = model
     for (const key of ownedDirectKeys) forgetPendingUpload(key)
@@ -5081,6 +5168,7 @@ app.get('/api/models/:id', requireUser, (req, res) => {
       events,
       counts: modelCounts(model),
       metrics: modelMetricsSnapshot(model),
+      history: modelHistoryFor(model),
     },
   })
 })
@@ -5109,6 +5197,12 @@ app.patch('/api/models/:id', requireUser, (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
   const body = req.body || {}
+  materializeModelHistory(model)
+  const beforeName = model.name || ''
+  const beforeSmoothing = model.smoothing !== false
+  const beforeTags = JSON.stringify(modelTagsForOutput(model))
+  const beforeStonesTable = JSON.stringify(sanitizeStonesTable(model.stonesTable))
+  const beforeParts = JSON.stringify((model.parts || []).map((part) => [part.id, part.name || '']))
   const hasStonesTable = Object.prototype.hasOwnProperty.call(body, 'stonesTable')
   let nextStonesTable = null
   if (hasStonesTable) {
@@ -5140,7 +5234,67 @@ app.patch('/api/models/:id', requireUser, (req, res) => {
       return part
     })
   }
-  model.updatedAt = new Date().toISOString()
+  const changedAt = new Date().toISOString()
+  const actorName = historyActorName(req, model.ownerName)
+  const historyEntries = []
+  if (model.name !== beforeName) {
+    historyEntries.push({
+      type: 'rename',
+      actorType: 'designer',
+      actorName,
+      summary: 'Модель переименована',
+      detail: `«${cleanVersionText(beforeName, 160)}» → «${cleanVersionText(model.name, 160)}»`,
+      at: changedAt,
+    })
+  }
+  if ((model.smoothing !== false) !== beforeSmoothing) {
+    historyEntries.push({
+      type: 'smoothing',
+      actorType: 'designer',
+      actorName,
+      summary: model.smoothing !== false ? 'Сглаживание при экспорте включено' : 'Сглаживание при экспорте выключено',
+      at: changedAt,
+    })
+  }
+  if (JSON.stringify(sanitizeStonesTable(model.stonesTable)) !== beforeStonesTable) {
+    const rows = sanitizeStonesTable(model.stonesTable)
+    historyEntries.push({
+      type: 'stones-table',
+      actorType: 'designer',
+      actorName,
+      summary: 'Таблица камней обновлена',
+      detail: rows.length ? `Позиций: ${rows.length}` : 'Таблица очищена',
+      meta: { rows: rows.length },
+      at: changedAt,
+    })
+  }
+  if (JSON.stringify(modelTagsForOutput(model)) !== beforeTags) {
+    const nextTags = modelTagsForOutput(model)
+    historyEntries.push({
+      type: 'tags',
+      actorType: 'designer',
+      actorName,
+      summary: nextTags.length ? 'Теги модели обновлены' : 'Теги модели удалены',
+      detail: nextTags.map((tag) => `#${tag}`).join(' '),
+      meta: { count: nextTags.length },
+      at: changedAt,
+    })
+  }
+  const nextPartsKey = JSON.stringify((model.parts || []).map((part) => [part.id, part.name || '']))
+  if (nextPartsKey !== beforeParts) {
+    const nextParts = model.parts || []
+    historyEntries.push({
+      type: 'parts',
+      actorType: 'designer',
+      actorName,
+      summary: 'Детали модели изменены',
+      detail: nextParts.map((part) => cleanVersionText(part.name, 80)).filter(Boolean).join(', ').slice(0, 300),
+      meta: { count: nextParts.length },
+      at: changedAt,
+    })
+  }
+  for (const entry of historyEntries) appendModelHistory(model, entry)
+  model.updatedAt = changedAt
   save()
   broadcastModel(model, { kind: 'model-updated' })
   res.json({ model: publicModel(model, req.user) })
@@ -5165,9 +5319,17 @@ app.delete('/api/models/:id', requireUser, async (req, res) => {
   if (uploadLocks.has(req.user.id) || stonesLocks.has(model.id) || viewFramesLocks.has(model.id) || versionLocks.has(model.id)) {
     return res.status(409).json({ error: 'upload_in_progress', message: 'Дождитесь завершения загрузки перед удалением модели' })
   }
+  materializeModelHistory(model)
   model.deletedAt = new Date().toISOString()
   model.shareRevokedAt = model.shareRevokedAt || model.deletedAt
   model.updatedAt = model.deletedAt
+  appendModelHistory(model, {
+    type: 'model-delete',
+    actorType: 'designer',
+    actorName: historyActorName(req, model.ownerName),
+    summary: 'Модель перемещена в корзину',
+    at: model.deletedAt,
+  })
   // Файлы сохраняем на время корзины (DELETED_MODEL_RETENTION_DAYS), чтобы работало
   // восстановление; окончательно их удаляет purgeExpiredDeletedModels().
   save()
@@ -5196,8 +5358,17 @@ app.post('/api/models/:id/restore', requireUser, (req, res) => {
   if (usage.usedBytes + modelStorageBytes(model) > MAX_USER_STORAGE_BYTES) {
     return res.status(409).json({ error: 'storage_quota', message: 'Недостаточно места в хранилище. Удалите старые модели.' })
   }
+  materializeModelHistory(model)
+  const restoredAt = new Date().toISOString()
   model.deletedAt = null
-  model.updatedAt = new Date().toISOString()
+  model.updatedAt = restoredAt
+  appendModelHistory(model, {
+    type: 'model-restore',
+    actorType: 'designer',
+    actorName: historyActorName(req, model.ownerName),
+    summary: 'Модель восстановлена из корзины',
+    at: restoredAt,
+  })
   save()
   broadcastModel(model, { kind: 'model-updated' })
   res.json({ ok: true, model: publicModel(model, req.user) })
@@ -5321,7 +5492,20 @@ app.post('/api/models/:id/duplicate', requireUser, async (req, res) => {
       visitors: {},
       deletedFor: {},
       deletedAt: null,
+      history: [],
     }
+    appendModelHistory(copy, {
+      type: 'model-create',
+      actorType: 'designer',
+      actorName: cleanVersionText(liveOwner.name, 80) || 'Дизайнер',
+      summary: 'Создана копия модели',
+      detail: `Копия модели «${cleanVersionText(source.name, 160) || 'Модель'}»`,
+      versionId: copy.currentVersionId,
+      versionLabel: copy.versionLabel,
+      legacyRef: `legacy:create:${copy.currentVersionId}`,
+      meta: { after: versionHistorySnapshot(copy.stats, copy.meshCheck), copiedFrom: source.id },
+      at: now,
+    })
     db.models.push(copy)
     inserted = copy
     save()
@@ -5551,6 +5735,8 @@ async function createModelVersion(req, res) {
     return res.status(403).json({ error: 'account_blocked', message: 'Аккаунт недоступен', reason: accountOwner?.blockedReason || '' })
   }
 
+  materializeModelHistory(model)
+  const beforeVersionHistory = versionHistorySnapshot(model.stats, model.meshCheck)
   const versionId = crypto.randomUUID()
   const snapshotId = model.currentVersionId || crypto.randomUUID()
   const now = new Date().toISOString()
@@ -5623,6 +5809,7 @@ async function createModelVersion(req, res) {
     viewFrames: model.viewFrames,
     thumbnail: model.thumbnail,
     updatedAt: model.updatedAt,
+    history: model.history,
   }
   let committed = false
   try {
@@ -5678,6 +5865,21 @@ async function createModelVersion(req, res) {
       if (nextThumbnail) model.thumbnail = nextThumbnail
     }
     model.updatedAt = now
+    appendModelHistory(model, {
+      type: 'version-upload',
+      actorType: 'designer',
+      actorName: historyActorName(req, model.ownerName),
+      summary: `Загружена версия «${cleanLabel}»`,
+      detail: cleanNote,
+      versionId,
+      versionLabel: cleanLabel,
+      legacyRef: `legacy:version:${versionId}`,
+      meta: {
+        before: beforeVersionHistory,
+        after: versionHistorySnapshot(model.stats, model.meshCheck),
+      },
+      at: now,
+    })
     for (const key of ownedDirectKeys) forgetPendingUpload(key)
     save()
     committed = true
@@ -5687,11 +5889,15 @@ async function createModelVersion(req, res) {
       console.error('Не удалось сохранить версию модели в Postgres (будет повтор):', error.message)
     }
     broadcastModel(model, { kind: 'model-updated' })
-    res.json({ ok: true, model: publicModel(model, req.user) })
+    res.json({
+      ok: true,
+      model: { ...publicModel(model, req.user), history: modelHistoryFor(model) },
+    })
   } catch (error) {
     if (!committed) {
       Object.assign(model, previous)
       if (previous.versions === undefined) delete model.versions
+      if (previous.history === undefined) delete model.history
       await Promise.allSettled(savedNewFiles.map((name) => deleteUploadFile(name)))
       await cleanupDirectUploads()
     }
@@ -5724,8 +5930,22 @@ app.delete('/api/models/:id/versions/:versionId', requireUser, async (req, res) 
   }
   versionLocks.add(model.id)
   try {
+    materializeModelHistory(model)
     const [removed] = model.versions.splice(snapshotIndex, 1)
-    model.updatedAt = new Date().toISOString()
+    const removedAt = new Date().toISOString()
+    const removedData = snapshotVersionData(removed)
+    model.updatedAt = removedAt
+    appendModelHistory(model, {
+      type: 'version-delete',
+      actorType: 'designer',
+      actorName: historyActorName(req, model.ownerName),
+      summary: `Удалена версия «${cleanVersionText(removed?.label, 80) || 'Версия'}»`,
+      detail: cleanVersionText(removed?.note, 400),
+      versionId: removed?.id || versionId,
+      versionLabel: cleanVersionText(removed?.label, 80),
+      meta: { before: versionHistorySnapshot(removedData?.stats, removedData?.meshCheck) },
+      at: removedAt,
+    })
     save()
     const candidates = versionDataStoredFiles(snapshotVersionData(removed))
     const toDelete = candidates.filter((name) => !storedFileReferenced(name))
@@ -5736,7 +5956,10 @@ app.delete('/api/models/:id/versions/:versionId', requireUser, async (req, res) 
     } catch (error) {
       console.error('Не удалось сохранить удаление версии в Postgres:', error.message)
     }
-    res.json({ ok: true, model: publicModel(model, req.user) })
+    res.json({
+      ok: true,
+      model: { ...publicModel(model, req.user), history: modelHistoryFor(model) },
+    })
   } finally {
     versionLocks.delete(model.id)
   }
@@ -5864,6 +6087,7 @@ app.post('/api/models/:id/view-frames', requireUser, viewFramesGate, jsonFrames,
       savedNames.push(storedName)
       files.push({ storedName, size: frame.buffer.length, mime: frame.mime })
     }
+    materializeModelHistory(model)
     const oldFiles = modelViewFrameFiles(model)
     model.viewFrames = {
       width,
@@ -5880,6 +6104,15 @@ app.post('/api/models/:id/view-frames', requireUser, viewFramesGate, jsonFrames,
     if (model.shareStrictMode && (model.shareAiProtection !== false) !== aiProtection) {
       model.shareAiProtection = aiProtection
     }
+    appendModelHistory(model, {
+      type: 'frames-update',
+      actorType: 'designer',
+      actorName: historyActorName(req, model.ownerName),
+      summary: 'Обновлены 2D-кадры для защищённого режима',
+      detail: `Кадров: ${files.length} · защита от ИИ ${aiProtection ? 'включена' : 'выключена'}`,
+      meta: { frames: files.length, aiProtection },
+      at: model.viewFrames.updatedAt,
+    })
     model.updatedAt = model.viewFrames.updatedAt
     save()
     broadcastModel(model, { kind: 'model-updated' })
@@ -6279,14 +6512,25 @@ app.post('/api/models/:id/stones', requireUser, stonesUploadGate, jsonStones, as
         message: `Недостаточно места в хранилище (лимит ${limitMb} МБ на аккаунт). Удалите старые модели.`,
       })
     }
+    materializeModelHistory(model)
     const oldStoredName = model.stones?.storedName || null
+    const stonesAt = new Date().toISOString()
     model.stones = {
       storedName,
       fileName: cleanFileName,
       size,
-      createdAt: new Date().toISOString(),
+      createdAt: stonesAt,
     }
-    model.updatedAt = new Date().toISOString()
+    model.updatedAt = stonesAt
+    appendModelHistory(model, {
+      type: 'stones-upload',
+      actorType: 'designer',
+      actorName: historyActorName(req, model.ownerName),
+      summary: oldStoredName ? 'Файл камней заменён' : 'Импортированы камни',
+      detail: cleanFileName,
+      meta: { size, replaced: Boolean(oldStoredName) },
+      at: stonesAt,
+    })
     if (directMode) forgetPendingUpload(storedName)
     save()
     committed = true
@@ -6317,9 +6561,20 @@ app.delete('/api/models/:id/stones', requireUser, async (req, res) => {
   stonesLocks.add(model.id)
   try {
     if (!model.stones) return res.status(404).json({ error: 'no_stones', message: 'Камни не загружены' })
+    materializeModelHistory(model)
     const storedName = model.stones.storedName
+    const stonesFileName = cleanVersionText(model.stones.fileName, 200)
+    const stonesRemovedAt = new Date().toISOString()
     model.stones = null
-    model.updatedAt = new Date().toISOString()
+    model.updatedAt = stonesRemovedAt
+    appendModelHistory(model, {
+      type: 'stones-delete',
+      actorType: 'designer',
+      actorName: historyActorName(req, model.ownerName),
+      summary: 'Камни удалены',
+      detail: stonesFileName,
+      at: stonesRemovedAt,
+    })
     save()
     broadcastModel(model, { kind: 'model-updated' })
     if (storedName && !storedFileReferenced(storedName)) {
@@ -6584,6 +6839,39 @@ function broadcastShareUpdate(model, prepared, { createdLink = false } = {}) {
   }
 }
 
+function recordShareHistory(model, req, before, { newLink = false } = {}) {
+  const actorName = historyActorName(req, model.ownerName)
+  const at = new Date().toISOString()
+  if (newLink) {
+    const changes = describeShareHistoryChanges(before, shareHistorySnapshot(model))
+    appendModelHistory(model, {
+      type: 'share-create',
+      actorType: 'designer',
+      actorName,
+      summary: 'Создана публичная ссылка',
+      detail: changes.join(' · '),
+      meta: { strictMode: Boolean(model.shareStrictMode), hasPassword: Boolean(model.sharePasswordHash) },
+      at,
+    })
+    return
+  }
+  const changes = describeShareHistoryChanges(before, shareHistorySnapshot(model))
+  if (!changes.length) return
+  appendModelHistory(model, {
+    type: 'share-update',
+    actorType: 'designer',
+    actorName,
+    summary: 'Настройки публичной ссылки изменены',
+    detail: changes.join(' · '),
+    meta: {
+      strictMode: Boolean(model.shareStrictMode),
+      downloadsDisabled: Boolean(model.shareDownloadsDisabled),
+      aiProtection: model.shareAiProtection !== false,
+    },
+    at,
+  })
+}
+
 app.post('/api/models/:id/share', requireUser, async (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
@@ -6592,6 +6880,8 @@ app.post('/api/models/:id/share', requireUser, async (req, res) => {
   if (!prepared.ok) {
     return res.status(prepared.status || 400).json({ error: prepared.error, message: prepared.message })
   }
+  materializeModelHistory(model)
+  const beforeShare = shareHistorySnapshot(model)
   if (newLink) {
     model.shareToken = crypto.randomBytes(20).toString('hex')
     model.shareRevokedAt = null
@@ -6602,6 +6892,7 @@ app.post('/api/models/:id/share', requireUser, async (req, res) => {
     model.shareDownloadsDisabled = prepared.values.downloadsDisabled
   }
   commitShareUpdate(model, prepared)
+  recordShareHistory(model, req, beforeShare, { newLink })
   save()
   broadcastShareUpdate(model, prepared, { createdLink: newLink })
   res.json(shareSettingsResponse(model))
@@ -6615,7 +6906,10 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
   if (!prepared.ok) {
     return res.status(prepared.status || 400).json({ error: prepared.error, message: prepared.message })
   }
+  materializeModelHistory(model)
+  const beforeShare = shareHistorySnapshot(model)
   commitShareUpdate(model, prepared)
+  recordShareHistory(model, req, beforeShare)
   save()
   broadcastShareUpdate(model, prepared)
   res.json(shareSettingsResponse(model))
@@ -6624,8 +6918,16 @@ app.patch('/api/models/:id/share', requireUser, async (req, res) => {
 app.post('/api/models/:id/share/revoke', requireUser, (req, res) => {
   const model = db.models.find((m) => m.id === req.params.id && m.ownerId === req.user.id && !m.deletedAt)
   if (!model) return res.status(404).json({ error: 'not_found' })
+  materializeModelHistory(model)
   model.shareRevokedAt = new Date().toISOString()
   model.updatedAt = model.shareRevokedAt
+  appendModelHistory(model, {
+    type: 'share-revoke',
+    actorType: 'designer',
+    actorName: historyActorName(req, model.ownerName),
+    summary: 'Публичная ссылка отозвана',
+    at: model.shareRevokedAt,
+  })
   save()
   broadcastModel(model, { kind: 'model-updated' })
   closeModelStreams(model.id)
@@ -6666,6 +6968,7 @@ app.post('/api/models/:id/comments', requireUser, (req, res) => {
   if (!ensureSketchQuota(model, sketch)) {
     return res.status(413).json({ error: 'sketch_quota', message: 'Слишком много рисунков в правках. Удалите старые правки или оставьте текстовый комментарий.' })
   }
+  materializeModelHistory(model)
   const comment = {
     id: crypto.randomUUID(),
     authorType: 'designer',
@@ -6679,6 +6982,21 @@ app.post('/api/models/:id/comments', requireUser, (req, res) => {
   }
   model.comments.push(comment)
   model.updatedAt = comment.createdAt
+  appendModelHistory(model, {
+    type: 'comment-add',
+    actorType: 'designer',
+    actorName: historyActorName(req, model.ownerName),
+    summary: 'Дизайнер добавил правку',
+    detail: commentHistoryDetail(comment),
+    legacyRef: `legacy:comment-add:${comment.id}`,
+    meta: {
+      commentId: comment.id,
+      partId: comment.partId || 'assembly',
+      hasSketch: Boolean(comment.sketch),
+      ...historyVersionContext(model),
+    },
+    at: comment.createdAt,
+  })
   addEvent(model, null, 'comment', { kind: 'designer' })
   save()
   broadcastModel(model, { kind: 'comment-added', commentId: comment.id, authorType: 'designer' })
@@ -6690,17 +7008,72 @@ app.patch('/api/models/:id/comments/:commentId', requireUser, (req, res) => {
   if (!model) return res.status(404).json({ error: 'not_found' })
   const comment = (model.comments || []).find((c) => c.id === req.params.commentId)
   if (!comment) return res.status(404).json({ error: 'not_found' })
-  if (typeof req.body?.resolved === 'boolean') comment.resolved = req.body.resolved
+  materializeModelHistory(model)
+  const patchAt = new Date().toISOString()
+  const actorName = historyActorName(req, model.ownerName)
+  const beforeResolved = Boolean(comment.resolved)
+  const beforeHidden = Boolean(comment.hidden)
+  const beforeReply = comment.reply || ''
+  const historyChanges = []
+  if (typeof req.body?.resolved === 'boolean') {
+    comment.resolved = req.body.resolved
+    if (comment.resolved !== beforeResolved) {
+      if (comment.resolved) comment.resolvedAt = patchAt
+      historyChanges.push({
+        type: comment.resolved ? 'comment-resolve' : 'comment-reopen',
+        summary: comment.resolved ? 'Правка отмечена решённой' : 'Правка возвращена в работу',
+        legacyRef: comment.resolved ? `legacy:comment-resolve:${comment.id}` : null,
+      })
+    }
+  }
   if (typeof req.body?.hidden === 'boolean') {
     comment.hidden = req.body.hidden
-    comment.hiddenAt = req.body.hidden ? new Date().toISOString() : null
+    comment.hiddenAt = req.body.hidden ? patchAt : null
+    if (comment.hidden !== beforeHidden) {
+      historyChanges.push({
+        type: comment.hidden ? 'comment-hide' : 'comment-unhide',
+        summary: comment.hidden ? 'Правка скрыта от клиента' : 'Правка снова видна клиенту',
+        legacyRef: comment.hidden ? `legacy:comment-hide:${comment.id}` : null,
+      })
+    }
   }
   if (Object.prototype.hasOwnProperty.call(req.body || {}, 'reply')) {
     const raw = String(req.body.reply || '').trim().slice(0, 2000)
     comment.reply = raw || null
-    comment.repliedAt = raw ? new Date().toISOString() : null
+    comment.repliedAt = raw ? patchAt : null
+    if (raw !== beforeReply) {
+      if (raw) {
+        historyChanges.push({
+          type: 'comment-reply',
+          summary: beforeReply ? 'Дизайнер изменил ответ на правку' : 'Дизайнер ответил на правку',
+          detail: cleanVersionText(raw, 400),
+          legacyRef: `legacy:comment-reply:${comment.id}`,
+        })
+      } else {
+        historyChanges.push({
+          type: 'comment-reply-remove',
+          summary: 'Дизайнер удалил ответ на правку',
+          legacyRef: null,
+        })
+      }
+    }
   }
-  model.updatedAt = new Date().toISOString()
+  const commentMeta = {
+    commentId: comment.id,
+    partId: comment.partId || 'assembly',
+    ...historyVersionContext(model),
+  }
+  for (const change of historyChanges) {
+    appendModelHistory(model, {
+      ...change,
+      actorType: 'designer',
+      actorName,
+      detail: change.detail || commentHistoryDetail(comment),
+      meta: commentMeta,
+      at: patchAt,
+    })
+  }
+  model.updatedAt = patchAt
   save()
   broadcastModel(model, { kind: 'comment-updated', commentId: comment.id, authorType: 'designer' })
   res.json({ comment: publicComment(comment) })
@@ -6711,8 +7084,20 @@ app.delete('/api/models/:id/comments/:commentId', requireUser, (req, res) => {
   if (!model) return res.status(404).json({ error: 'not_found' })
   const index = (model.comments || []).findIndex((c) => c.id === req.params.commentId)
   if (index < 0) return res.status(404).json({ error: 'not_found' })
+  materializeModelHistory(model)
+  const removedComment = model.comments[index]
   model.comments.splice(index, 1)
-  model.updatedAt = new Date().toISOString()
+  const deletedAt = new Date().toISOString()
+  appendModelHistory(model, {
+    type: 'comment-delete',
+    actorType: 'designer',
+    actorName: historyActorName(req, model.ownerName),
+    summary: 'Дизайнер удалил правку',
+    detail: commentHistoryDetail(removedComment),
+    meta: { commentId: removedComment?.id || req.params.commentId, partId: removedComment?.partId || 'assembly' },
+    at: deletedAt,
+  })
+  model.updatedAt = deletedAt
   save()
   broadcastModel(model, { kind: 'comment-deleted', commentId: req.params.commentId, authorType: 'designer' })
   res.json({ ok: true })
@@ -7331,9 +7716,18 @@ app.post('/api/public/:token/request-3d', async (req, res) => {
       message: 'На эту модель уже отправлено максимум запросов 3D-правок за сутки. Попробуйте позже.',
     })
   }
+  materializeModelHistory(model)
   const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
   const requestedAt = new Date().toISOString()
   model.strictModeRequestedAt = requestedAt
+  appendModelHistory(model, {
+    type: 'request-3d',
+    actorType: 'client',
+    actorName: visitor?.label || 'Клиент',
+    summary: 'Клиент запросил 3D-правки',
+    detail: 'Защищённый режим открыт по запросу клиента',
+    at: requestedAt,
+  })
   addEvent(model, visitorId, 'request-3d')
   save()
   const owner = db.users.find((item) => item.id === model.ownerId)
@@ -7501,11 +7895,20 @@ app.post('/api/public/:token/events', async (req, res) => {
     kind: req.body?.kind ? String(req.body.kind).slice(0, 40) : null,
   })
   if (type === 'no-edits') {
+    materializeModelHistory(model)
     const finishedAt = new Date().toISOString()
     model.shareRevokedAt = finishedAt
     model.shareFinishedAt = finishedAt
     model.portfolioOfferSeenAt = null
     model.updatedAt = finishedAt
+    appendModelHistory(model, {
+      type: 'no-edits',
+      actorType: 'client',
+      actorName: visitor?.label || 'Клиент',
+      summary: 'Клиент закрыл ссылку — правок нет',
+      detail: 'Публичная ссылка завершена клиентом',
+      at: finishedAt,
+    })
     closeModelStreams(model.id)
     const owner = db.users.find((item) => item.id === model.ownerId)
     if (owner && !owner.blocked) {
@@ -7568,6 +7971,7 @@ app.post('/api/public/:token/comments', async (req, res) => {
   if (sketch && !ensureSketchQuota(model, sketch)) {
     return res.status(413).json({ error: 'sketch_quota', message: 'Слишком много рисунков в правках. Попробуйте позже.' })
   }
+  materializeModelHistory(model)
   const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
   const comment = {
     id: crypto.randomUUID(),
@@ -7586,6 +7990,21 @@ app.post('/api/public/:token/comments', async (req, res) => {
   }
   model.comments.push(comment)
   model.updatedAt = comment.createdAt
+  appendModelHistory(model, {
+    type: 'comment-add',
+    actorType: 'client',
+    actorName: visitor?.label || 'Клиент',
+    summary: 'Клиент оставил правку',
+    detail: commentHistoryDetail(comment),
+    legacyRef: `legacy:comment-add:${comment.id}`,
+    meta: {
+      commentId: comment.id,
+      partId: comment.partId || 'assembly',
+      hasSketch: Boolean(comment.sketch),
+      ...historyVersionContext(model),
+    },
+    at: comment.createdAt,
+  })
   addEvent(model, visitorId, 'comment', { kind: 'client' })
   save()
   broadcastModel(model, { kind: 'comment-added', commentId: comment.id, authorType: 'client' })
@@ -7623,8 +8042,20 @@ app.delete('/api/public/:token/comments/:commentId', async (req, res) => {
   if (model.comments[index].visitorId !== visitorId) {
     return res.status(403).json({ error: 'forbidden', message: 'Можно удалить только свою правку' })
   }
+  materializeModelHistory(model)
+  const removedComment = model.comments[index]
   model.comments.splice(index, 1)
-  model.updatedAt = new Date().toISOString()
+  const deletedAt = new Date().toISOString()
+  appendModelHistory(model, {
+    type: 'comment-delete',
+    actorType: 'client',
+    actorName: cleanVersionText(removedComment?.authorName, 80) || 'Клиент',
+    summary: 'Клиент удалил свою правку',
+    detail: commentHistoryDetail(removedComment),
+    meta: { commentId: removedComment?.id || req.params.commentId, partId: removedComment?.partId || 'assembly' },
+    at: deletedAt,
+  })
+  model.updatedAt = deletedAt
   save()
   broadcastModel(model, { kind: 'comment-deleted', commentId: req.params.commentId, authorType: 'client' })
   res.json({ ok: true })
@@ -7645,7 +8076,16 @@ app.post('/api/public/:token/delete', async (req, res) => {
   if (!setDeletedFor(model, visitorId)) {
     return res.status(429).json({ error: 'too_many_visitors', message: 'Слишком много гостей для этой ссылки' })
   }
-  ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
+  materializeModelHistory(model)
+  const visitor = ensureVisitor(model, visitorId, req.headers['user-agent'], req.headers['x-referrer'])
+  appendModelHistory(model, {
+    type: 'client-delete',
+    actorType: 'client',
+    actorName: visitor?.label || 'Клиент',
+    summary: 'Клиент удалил модель у себя',
+    detail: 'Модель скрыта для этого гостя по его запросу',
+    at: new Date().toISOString(),
+  })
   addEvent(model, visitorId, 'delete')
   const streamSet = modelStreams.get(model.id)
   if (streamSet) {
