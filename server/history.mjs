@@ -113,13 +113,16 @@ function toPublicEntry(entry) {
 
 export function appendModelHistory(model, rawEntry) {
   if (!model || typeof model !== 'object') return null
-  if (!Array.isArray(model.history)) model.history = []
   const entry = normalizeEntry(rawEntry)
   if (!entry) return null
-  model.history.push(entry)
-  if (model.history.length > MAX_MODEL_HISTORY) {
-    model.history.splice(0, model.history.length - MAX_MODEL_HISTORY)
+  // Новый массив, а не push: вызывающий код может держать снимок model.history
+  // для отката транзакции (например, при ошибке сохранения версии).
+  const next = Array.isArray(model.history) ? [...model.history] : []
+  next.push(entry)
+  if (next.length > MAX_MODEL_HISTORY) {
+    next.splice(0, next.length - MAX_MODEL_HISTORY)
   }
+  model.history = next
   return entry
 }
 

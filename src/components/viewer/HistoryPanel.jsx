@@ -126,6 +126,7 @@ function bboxText(bbox) {
   const y = Number(bbox.y)
   const z = Number(bbox.z)
   if (![x, y, z].every((value) => Number.isFinite(value) && value >= 0)) return ''
+  if (x === 0 && y === 0 && z === 0) return ''
   return `${fmtNumber(x, 1)} × ${fmtNumber(y, 1)} × ${fmtNumber(z, 1)} мм`
 }
 
@@ -241,9 +242,9 @@ function HistoryEntry({ entry, isLast }) {
           <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${meta.cls}`}>
             {meta.label}
           </span>
-          <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium ${actor.cls}`}>
-            {actor.label}
-            {showActorName ? <span className="ml-1 font-normal opacity-80">· {actorName}</span> : null}
+          <span className={`inline-flex items-center max-w-full min-w-0 rounded-full border px-2 py-0.5 text-[10px] font-medium ${actor.cls}`}>
+            <span className="shrink-0">{actor.label}</span>
+            {showActorName ? <span className="ml-1 font-normal opacity-80 truncate">· {actorName}</span> : null}
           </span>
           {entry.versionLabel ? (
             <span className="inline-flex items-center gap-1 rounded-full border border-border bg-panel px-2 py-0.5 text-[10px] text-muted max-w-full">

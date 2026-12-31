@@ -1,5 +1,5 @@
 import { SANDBOX_COPY } from '../landingContent'
-import { SANDBOX_FRAME_HEIGHT, SANDBOX_FRAME_WIDTH, SANDBOX_POSTER_URL } from '../sandboxRing'
+import { SANDBOX_FRAME_HEIGHT, SANDBOX_FRAME_WIDTH, SANDBOX_POSTER_URL } from '../sandboxModel'
 
 // Лёгкая статичная карточка песочницы: показывается, пока подгружается ленивый
 // 3D-чанк (Suspense) или если он не загрузился. Повторяет структуру статического

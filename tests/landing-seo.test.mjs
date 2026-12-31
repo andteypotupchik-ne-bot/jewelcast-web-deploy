@@ -18,7 +18,7 @@ import {
   WELCOME_BULLETS,
   WELCOME_FEATURES_TITLE,
 } from '../src/landingContent.js'
-import { SANDBOX_POSTER_URL } from '../src/sandboxRing.js'
+import { SANDBOX_POSTER_URL } from '../src/sandboxModel.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 

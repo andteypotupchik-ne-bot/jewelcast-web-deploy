@@ -237,6 +237,14 @@ test('history module: legacy synthesis, dedupe, sanitizing and limit', () => {
   assert.equal(capped.history[0].actorType, 'designer')
   assert.ok(capped.history[0].detail.length <= 600)
   assert.deepEqual(capped.history[0].meta, { value: 1.235, nested: { a: 1 } })
+
+  // Снимок истории для отката транзакции не меняется при добавлении записи.
+  const snapModel = { history: [] }
+  const snap = snapModel.history
+  appendModelHistory(snapModel, { type: 'note', summary: 'Новая запись' })
+  assert.equal(snap.length, 0)
+  assert.equal(snapModel.history.length, 1)
+  assert.notEqual(snapModel.history, snap)
 })
 
 test('Stage 5: owner-only model change journal records who/when/what across mutations', async () => {

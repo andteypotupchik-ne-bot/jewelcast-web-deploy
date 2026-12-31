@@ -7,78 +7,26 @@ import { analyzeGeometry } from '../../utils.js'
 import {
   SANDBOX_BASE_AZIMUTH_DEG,
   SANDBOX_ELEVATION_DEG,
-  SANDBOX_GEM_Y,
-  SANDBOX_RING_URL,
-} from '../../sandboxRing.js'
+  SANDBOX_MODEL_URL,
+} from '../../sandboxModel.js'
 
-// Огранка «бриллиант»: стол, корона, рундист и павильон с шале. Геометрия
-// неиндексированная, поэтому flatShading даёт отдельные грани-блики.
-function createBrilliantGeometry() {
-  const facets = 16
-  const girdleRadius = 3.25
-  const girdleHalf = 0.07
-  const crownHeight = 1.45
-  const pavilionDepth = 2.4
-  const tableRadius = girdleRadius * 0.56
+const modelBufferCache = new Map()
+const modelVolumeCache = new Map()
 
-  const ring = (radius, y) => {
-    const points = []
-    for (let i = 0; i < facets; i++) {
-      const angle = (i / facets) * Math.PI * 2
-      points.push([Math.cos(angle) * radius, y, Math.sin(angle) * radius])
-    }
-    return points
-  }
-  const girdleTop = ring(girdleRadius, girdleHalf)
-  const girdleBottom = ring(girdleRadius, -girdleHalf)
-  const table = ring(tableRadius, crownHeight)
-  const tableCenter = [0, crownHeight, 0]
-  const culet = [0, -pavilionDepth, 0]
-
-  const positions = []
-  const triangle = (a, b, c) => {
-    positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2])
-  }
-
-  for (let i = 0; i < facets; i++) {
-    const next = (i + 1) % facets
-    // Стол (нормаль вверх)
-    triangle(tableCenter, table[next], table[i])
-    // Корона: от рундиста к столу (нормали наружу и вверх)
-    triangle(girdleTop[i], table[i], table[next])
-    triangle(girdleTop[i], table[next], girdleTop[next])
-    // Рундист (нормали наружу)
-    triangle(girdleBottom[i], girdleTop[i], girdleTop[next])
-    triangle(girdleBottom[i], girdleTop[next], girdleBottom[next])
-    // Павильон к шале (нормали наружу и вниз)
-    triangle(culet, girdleBottom[i], girdleBottom[next])
-  }
-
-  const geometry = new THREE.BufferGeometry()
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
-  geometry.computeVertexNormals()
-  geometry.computeBoundingBox()
-  geometry.computeBoundingSphere()
-  return geometry
-}
-
-const ringBufferCache = new Map()
-const ringVolumeCache = new Map()
-
-function loadRingBuffer(url) {
-  if (!ringBufferCache.has(url)) {
+function loadModelBuffer(url) {
+  if (!modelBufferCache.has(url)) {
     const promise = fetch(url)
       .then(async (response) => {
         if (!response.ok) throw new Error(`Не удалось загрузить демо-модель (${response.status})`)
         return response.arrayBuffer()
       })
       .catch((error) => {
-        ringBufferCache.delete(url)
+        modelBufferCache.delete(url)
         throw error
       })
-    ringBufferCache.set(url, promise)
+    modelBufferCache.set(url, promise)
   }
-  return ringBufferCache.get(url)
+  return modelBufferCache.get(url)
 }
 
 function disposeMaterial(material) {
@@ -92,14 +40,14 @@ function disposeMaterial(material) {
 export async function createSandboxEngine({
   container,
   metal = null,
-  ringUrl = SANDBOX_RING_URL,
+  modelUrl = SANDBOX_MODEL_URL,
   preserveDrawingBuffer = false,
   pixelRatio = null,
   onPick = null,
 } = {}) {
   if (!container) throw new Error('Не передан контейнер для 3D-песочницы')
 
-  const ringBuffer = await loadRingBuffer(ringUrl)
+  const modelBuffer = await loadModelBuffer(modelUrl)
 
   let disposed = false
   let rafId = 0
@@ -125,7 +73,7 @@ export async function createSandboxEngine({
   canvas.style.height = '100%'
   canvas.tabIndex = 0
   canvas.setAttribute('role', 'img')
-  canvas.setAttribute('aria-label', 'Интерактивная 3D-модель демо-кольца. Вращайте перетаскиванием или стрелками клавиатуры.')
+  canvas.setAttribute('aria-label', 'Интерактивная 3D-модель JewelCast. Вращайте перетаскиванием или стрелками клавиатуры.')
 
   const scene = new THREE.Scene()
   scene.background = new THREE.Color('#0d0d11')
@@ -150,21 +98,21 @@ export async function createSandboxEngine({
     disposeMaterial(object.material)
   })
 
-  const rawGeometry = new STLLoader().parse(ringBuffer)
+  const rawGeometry = new STLLoader().parse(modelBuffer)
   if (!rawGeometry?.attributes?.position || rawGeometry.attributes.position.count < 3) {
     rawGeometry?.dispose?.()
     renderer.dispose()
     throw new Error('В демо-модели нет геометрии')
   }
-  let volume = ringVolumeCache.get(ringUrl)
+  let volume = modelVolumeCache.get(modelUrl)
   if (!Number.isFinite(volume)) {
     volume = analyzeGeometry(rawGeometry).volume
-    if (Number.isFinite(volume)) ringVolumeCache.set(ringUrl, volume)
+    if (Number.isFinite(volume)) modelVolumeCache.set(modelUrl, volume)
   }
   rawGeometry.computeBoundingBox()
   const center = rawGeometry.boundingBox.getCenter(new THREE.Vector3())
   rawGeometry.translate(-center.x, -center.y, -center.z)
-  const ringGeometry = toCreasedNormals(rawGeometry, THREE.MathUtils.degToRad(60))
+  const modelGeometry = toCreasedNormals(rawGeometry, THREE.MathUtils.degToRad(60))
   rawGeometry.dispose()
 
   const metalMaterial = new THREE.MeshStandardMaterial({
@@ -173,41 +121,12 @@ export async function createSandboxEngine({
     roughness: metal?.roughness ?? 0.2,
     envMapIntensity: metal?.envMapIntensity ?? 1.5,
   })
-  const ringMesh = new THREE.Mesh(ringGeometry, metalMaterial)
-  ringMesh.name = 'demo-ring'
+  const modelMesh = new THREE.Mesh(modelGeometry, metalMaterial)
+  modelMesh.name = 'jewelcast-demo-model'
+  scene.add(modelMesh)
+  modelMesh.updateMatrixWorld(true)
 
-  const gemGeometry = createBrilliantGeometry()
-  const gemMaterial = new THREE.MeshPhysicalMaterial({
-    color: '#ffffff',
-    metalness: 0,
-    roughness: 0.02,
-    ior: 2.42,
-    specularIntensity: 1,
-    specularColor: '#ffffff',
-    clearcoat: 1,
-    clearcoatRoughness: 0,
-    envMapIntensity: 2.4,
-    transmission: 0.9,
-    thickness: 2.1,
-    dispersion: 6,
-    attenuationColor: '#f2f7fa',
-    attenuationDistance: 3.6,
-    iridescence: 0.22,
-    iridescenceIOR: 1.6,
-    iridescenceThicknessRange: [120, 420],
-    flatShading: true,
-    side: THREE.DoubleSide,
-  })
-  const gemMesh = new THREE.Mesh(gemGeometry, gemMaterial)
-  gemMesh.position.set(-center.x, SANDBOX_GEM_Y - center.y, -center.z)
-  gemMesh.name = 'demo-gem'
-
-  const modelGroup = new THREE.Group()
-  modelGroup.add(ringMesh, gemMesh)
-  scene.add(modelGroup)
-  modelGroup.updateMatrixWorld(true)
-
-  const bounds = new THREE.Box3().setFromObject(modelGroup)
+  const bounds = new THREE.Box3().setFromObject(modelMesh)
   const sphere = bounds.getBoundingSphere(new THREE.Sphere())
   const modelRadius = Math.max(sphere.radius || 10, 1)
   const target = sphere.center.clone()
@@ -223,7 +142,7 @@ export async function createSandboxEngine({
   controls.maxPolarAngle = Math.PI - 0.12
   controls.target.copy(target)
   // На лендинге вертикальный свайп по вьюеру должен прокручивать страницу,
-  // а горизонтальный — вращать кольцо (OrbitControls в конструкторе ставит none).
+  // а горизонтальный — вращать модель (OrbitControls в конструкторе ставит none).
   canvas.style.touchAction = 'pan-y'
 
   let aspect = 1
@@ -232,7 +151,9 @@ export async function createSandboxEngine({
     const verticalFov = THREE.MathUtils.degToRad(camera.fov)
     const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * Math.max(aspect, 0.0001))
     const limitingFov = Math.max(0.0001, Math.min(verticalFov, horizontalFov))
-    return (modelRadius / Math.sin(limitingFov / 2)) * 1.07
+    // Модель JewelCast плоская и широкая: вписываем её по ширине кадра,
+    // чтобы она не терялась в пустом пространстве вокруг сферы габаритов.
+    return (modelRadius / Math.sin(limitingFov / 2)) * 0.8
   }
 
   function directionFor(azimuthDeg, elevationDeg) {
@@ -384,7 +305,7 @@ export async function createSandboxEngine({
     pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
     pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
     raycaster.setFromCamera(pointerNdc, camera)
-    const hit = raycaster.intersectObject(ringMesh, false)[0]
+    const hit = raycaster.intersectObject(modelMesh, false)[0]
     if (!hit) return
     pickHandler({ position: [hit.point.x, hit.point.y, hit.point.z] })
   }
@@ -458,10 +379,8 @@ export async function createSandboxEngine({
     markerSphere.dispose()
     markerFillMaterial.dispose()
     markerOutlineMaterial.dispose()
-    ringGeometry.dispose()
-    gemGeometry.dispose()
+    modelGeometry.dispose()
     metalMaterial.dispose()
-    gemMaterial.dispose()
     scene.environment = null
     envTarget.dispose()
     renderer.renderLists?.dispose?.()

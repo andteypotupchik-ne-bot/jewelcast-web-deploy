@@ -15,12 +15,12 @@ import {
   SANDBOX_FRAME_STEP_DEG,
   SANDBOX_FRAME_WIDTH,
   SANDBOX_METAL_IDS,
+  SANDBOX_MODEL_URL,
   SANDBOX_POSTER_URL,
-  SANDBOX_RING_URL,
   normalizeSandboxFrame,
   sandboxFrameAngleDeg,
   sandboxFrameUrl,
-} from '../src/sandboxRing.js'
+} from '../src/sandboxModel.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const PUBLIC_DIR = path.join(ROOT, 'public')
@@ -37,25 +37,26 @@ test('sandbox metal switcher uses valid library materials including default silv
   assert.ok(SANDBOX_METAL_IDS.includes('pt950'))
 })
 
-test('demo ring STL is small, has expected dimensions and weight estimates', () => {
-  const stlPath = path.join(PUBLIC_DIR, SANDBOX_RING_URL.replace(/^\//, ''))
-  assert.ok(fs.existsSync(stlPath), 'public/demo-ring.stl must exist')
+test('landing sandbox uses the JewelCast model STL with expected dimensions and weights', () => {
+  assert.equal(SANDBOX_MODEL_URL, '/test-model.stl')
+  const stlPath = path.join(PUBLIC_DIR, SANDBOX_MODEL_URL.replace(/^\//, ''))
+  assert.ok(fs.existsSync(stlPath), 'public/test-model.stl must exist')
   const buffer = fs.readFileSync(stlPath)
-  assert.ok(buffer.length < 400 * 1024, 'demo ring STL must stay lightweight')
+  assert.ok(buffer.length < 400 * 1024, 'demo model STL must stay lightweight')
   const arrayBuffer = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
   const geometry = new STLLoader().parse(arrayBuffer)
   const info = analyzeGeometry(geometry)
-  assert.equal(info.polygons, 5200)
-  assert.ok(Math.abs(info.volume - 247.46) < 0.5, `unexpected demo ring volume: ${info.volume}`)
-  assert.ok(info.bbox.x > 21 && info.bbox.x < 22)
-  assert.ok(info.bbox.y > 24.5 && info.bbox.y < 25)
-  assert.ok(info.bbox.z > 5.8 && info.bbox.z < 6)
+  assert.equal(info.polygons, 1490)
+  assert.ok(Math.abs(info.volume - 16009.52) < 1, `unexpected demo model volume: ${info.volume}`)
+  assert.ok(info.bbox.x > 59 && info.bbox.x < 60)
+  assert.ok(info.bbox.y > 8.9 && info.bbox.y < 9.1)
+  assert.ok(info.bbox.z > 88 && info.bbox.z < 89)
   const ag925 = MATERIALS.find((item) => item.id === 'ag925')
   const au585 = MATERIALS.find((item) => item.id === 'au585')
   const weightAg = calculateWeight(info.volume, ag925.density)
   const weightAu = calculateWeight(info.volume, au585.density)
-  assert.ok(Math.abs(weightAg - 2.57) < 0.01, `ag925 weight: ${weightAg}`)
-  assert.ok(Math.abs(weightAu - 3.34) < 0.01, `au585 weight: ${weightAu}`)
+  assert.ok(Math.abs(weightAg - 166.5) < 0.1, `ag925 weight: ${weightAg}`)
+  assert.ok(Math.abs(weightAu - 216.13) < 0.1, `au585 weight: ${weightAu}`)
   assert.ok(weightAu > weightAg, 'gold 585 must weigh more than silver 925')
 })
 
@@ -70,7 +71,7 @@ test('async 2D sandbox frames and poster assets exist as WebP images', () => {
   let totalBytes = 0
   for (let i = 0; i < SANDBOX_FRAME_COUNT; i++) {
     const url = sandboxFrameUrl(i)
-    assert.match(url, /^\/demo-ring\/frame-\d{2}\.webp$/)
+    assert.match(url, /^\/demo-jewelcast\/frame-\d{2}\.webp$/)
     const filePath = path.join(PUBLIC_DIR, url.replace(/^\//, ''))
     assert.ok(fs.existsSync(filePath), `missing frame asset: ${url}`)
     const bytes = fs.readFileSync(filePath)
@@ -97,21 +98,40 @@ test('sandbox frame index and angle helpers wrap around correctly', () => {
   assert.equal(normalizeSandboxFrame(-13), 11)
   assert.equal(normalizeSandboxFrame('52'), 4)
   assert.equal(normalizeSandboxFrame(undefined), 0)
-  assert.equal(sandboxFrameUrl(0), '/demo-ring/frame-00.webp')
-  assert.equal(sandboxFrameUrl(11), '/demo-ring/frame-11.webp')
-  assert.equal(sandboxFrameUrl(12), '/demo-ring/frame-00.webp')
-  assert.equal(sandboxFrameUrl(-1), '/demo-ring/frame-11.webp')
+  assert.equal(sandboxFrameUrl(0), '/demo-jewelcast/frame-00.webp')
+  assert.equal(sandboxFrameUrl(11), '/demo-jewelcast/frame-11.webp')
+  assert.equal(sandboxFrameUrl(12), '/demo-jewelcast/frame-00.webp')
+  assert.equal(sandboxFrameUrl(-1), '/demo-jewelcast/frame-11.webp')
   assert.equal(sandboxFrameAngleDeg(0), 22)
   assert.equal(sandboxFrameAngleDeg(11), 352)
   assert.equal(sandboxFrameAngleDeg(12), 22)
 })
 
-test('sandbox copy covers protection toggle and both demo links', () => {
+test('sandbox copy covers protection toggle, tech card and both demo links', () => {
   assert.equal(SANDBOX_COPY.protectionLabel, 'Защищённый 2D-режим')
   assert.equal(SANDBOX_COPY.protection3d, '3D-модель')
   assert.equal(SANDBOX_COPY.protection2d, '2D-кадры')
   assert.equal(SANDBOX_COPY.editLabel, 'Правка точкой')
+  assert.equal(SANDBOX_COPY.techCardLabel, 'Техкарта')
+  assert.match(SANDBOX_COPY.techCardHint, /PNG/)
+  assert.match(SANDBOX_COPY.techCardHint, /PDF/)
+  assert.match(SANDBOX_COPY.techCardAlt, /JewelCast/)
+  assert.match(SANDBOX_COPY.techCardTitle, /Техкарта/)
+  assert.match(SANDBOX_COPY.shortTitle, /JewelCast/)
+  assert.match(SANDBOX_COPY.text, /JewelCast/)
   assert.match(SANDBOX_COPY.text, /2D/)
   assert.match(SANDBOX_COPY.mode2dHint, /3D-геометрия/)
+  assert.doesNotMatch(`${SANDBOX_COPY.title} ${SANDBOX_COPY.text} ${SANDBOX_COPY.editsEmpty}`, /кольц/i)
   assert.ok(Array.isArray(SANDBOX_COPY.features) && SANDBOX_COPY.features.length >= 3)
+  assert.ok(SANDBOX_COPY.features.some((feature) => /Техкарта/.test(feature)))
+})
+
+test('tech card sheet constants and builders are exported for landing and workspace', async () => {
+  const techCard = await import('../src/techCard.js')
+  assert.equal(techCard.SHEET_W, 3508)
+  assert.equal(techCard.SHEET_H, 2480)
+  assert.equal(typeof techCard.drawSheet, 'function')
+  assert.equal(typeof techCard.buildTechCardCanvas, 'function')
+  assert.equal(typeof techCard.downloadTechCardCanvas, 'function')
+  assert.equal(typeof techCard.buildPdfFromJpeg, 'function')
 })

@@ -11,7 +11,9 @@ import {
   normalizeSandboxFrame,
   sandboxFrameAngleDeg,
   sandboxFrameUrl,
-} from '../sandboxRing'
+} from '../sandboxModel'
+import { RulerIcon } from './ui/icons'
+import SandboxTechCardModal from './SandboxTechCardModal'
 import { createSandboxEngine } from './sandbox/engine'
 
 const ROTATE_STEP = Math.PI / 12 // 15°
@@ -157,7 +159,7 @@ function Sandbox3DStage({ metal, editMode, edits, onPick, onVolume, onStatus, ap
         <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[#0d0d11]/55 px-4" role="status">
           <div className="brand-glass flex items-center gap-2.5 rounded-xl border border-border bg-panel/95 px-3.5 py-2.5 text-xs text-silver shadow-xl">
             <span className="inline-block h-4 w-4 rounded-full border-2 border-silver/30 border-t-silver animate-spin" aria-hidden="true" />
-            Загружаем 3D-кольцо…
+            Загружаем 3D-модель…
           </div>
         </div>
       )}
@@ -391,6 +393,7 @@ export default function LandingSandbox() {
   const [volume, setVolume] = useState(null)
   const [viewer3dStatus, setViewer3dStatus] = useState('loading')
   const [frameIndex, setFrameIndex] = useState(0)
+  const [cardOpen, setCardOpen] = useState(false)
   const nextIdRef = useRef(1)
   const viewerApiRef = useRef(null)
 
@@ -452,7 +455,7 @@ export default function LandingSandbox() {
     setFrameIndex(normalizeSandboxFrame(next))
   }, [])
 
-  // В защищённом 2D-режиме показываются только 2D-кадры демо-кольца в серебре 925:
+  // В защищённом 2D-режиме показываются только 2D-кадры модели JewelCast в серебре 925:
   // 3D-движок размонтируется, металл и вес не передаются.
   const toggleProtectedMode = () => {
     const next = !protectedMode
@@ -576,7 +579,7 @@ export default function LandingSandbox() {
               type="button"
               onClick={() => rotate3d(-ROTATE_STEP)}
               disabled={viewer3dStatus !== 'ready'}
-              aria-label="Повернуть кольцо влево"
+              aria-label="Повернуть модель влево"
               className="inline-flex h-11 w-11 min-h-11 min-w-11 items-center justify-center rounded-lg border border-border text-silver hover:border-silver/50 transition disabled:opacity-40"
             >
               <RotateIcon direction="left" />
@@ -585,7 +588,7 @@ export default function LandingSandbox() {
               type="button"
               onClick={() => rotate3d(ROTATE_STEP)}
               disabled={viewer3dStatus !== 'ready'}
-              aria-label="Повернуть кольцо вправо"
+              aria-label="Повернуть модель вправо"
               className="inline-flex h-11 w-11 min-h-11 min-w-11 items-center justify-center rounded-lg border border-border text-silver hover:border-silver/50 transition disabled:opacity-40"
             >
               <RotateIcon direction="right" />
@@ -657,6 +660,22 @@ export default function LandingSandbox() {
         })}
       </div>
 
+      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          disabled={protectedMode}
+          onClick={() => setCardOpen(true)}
+          title={protectedMode ? SANDBOX_COPY.techCardHidden2d : SANDBOX_COPY.techCardHint}
+          className="min-h-11 rounded-lg border border-border px-3 inline-flex items-center gap-2 text-xs font-semibold text-silver hover:border-silver/50 transition disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <RulerIcon className="h-4 w-4 shrink-0" />
+          {SANDBOX_COPY.techCardLabel}
+        </button>
+        <span className="text-[11px] leading-snug text-muted">
+          {protectedMode ? SANDBOX_COPY.techCardHidden2d : SANDBOX_COPY.techCardHint}
+        </span>
+      </div>
+
       <div className="mt-3 border-t border-border/70 pt-2">
         <div className="flex items-center justify-between gap-2">
           <div className="text-[10px] uppercase tracking-wider text-muted">
@@ -724,6 +743,13 @@ export default function LandingSandbox() {
           {SANDBOX_COPY.demoStrictLabel} →
         </a>
       </div>
+      {cardOpen && (
+        <SandboxTechCardModal
+          open={cardOpen}
+          onClose={() => setCardOpen(false)}
+          material={material}
+        />
+      )}
     </section>
   )
 }

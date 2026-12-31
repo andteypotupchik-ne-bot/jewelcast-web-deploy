@@ -185,7 +185,7 @@ test('link settings, model list and password list messages expose controls safel
     shareRevokedAt: null,
     shareStrictMode: true,
     shareDownloadsDisabled: true,
-    shareExpiresAt: '2026-12-31T10:00:00.000Z',
+    shareExpiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
     sharePasswordHash: 'hash',
     sharePasswordValue: 'p<&>',
     sharePasswordOneTime: true,

@@ -20,7 +20,7 @@ import {
   SANDBOX_FRAME_HEIGHT,
   SANDBOX_FRAME_WIDTH,
   SANDBOX_POSTER_URL,
-} from '../src/sandboxRing.js'
+} from '../src/sandboxModel.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 export const DIST_INDEX = path.join(ROOT, 'dist', 'index.html')
